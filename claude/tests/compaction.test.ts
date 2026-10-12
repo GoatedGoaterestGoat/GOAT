@@ -1,7 +1,8 @@
-// Offline tests of the mod's compaction module: `claude plugin test src/multiverse/harnesses/claude/mod`.
-// The test's hooks stand in for Claude's core (its own compaction beneath the
-// mod) and the host: the install process the mod spawns, the background
-// builder it runs, and the status line, notices and toasts it shows.
+// Offline tests of the compaction plugin's Claude hooks:
+// `claude plugin test src/multiverse/plugins/builtin/compaction/claude`.
+// The test's hooks stand in for Claude's core (its own compaction beneath this
+// plugin) and the host: the install process it spawns, the background builder
+// it runs, and the status line, notices and toasts it shows.
 import type { On, SessionMessage } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { oneOff, parseStatus } from '../hooks/compaction'
@@ -206,7 +207,7 @@ describe('status line', () => {
     expect(statusRuns(w.runs).length).toBe(2)
   })
 
-  test('a /compact reads the status again, and its progress shares the status slot', async ($, on) => {
+  test('a /compact reads the status again, and its progress shows in this plugin\'s own slot, cleared after', async ($, on) => {
     const w = world(on, success)
     await $.session.compact({ trigger: 'manual', messages: offered })
     await w.clock.settle()

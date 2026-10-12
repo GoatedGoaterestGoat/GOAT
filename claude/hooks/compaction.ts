@@ -1,6 +1,11 @@
 import type { EngineInterface, On, SessionCompactResult, SessionMessage } from 'claude-code'
-import { currentLine, setProgress } from './statusline'
 
+// The compaction plugin's Claude side: its own Claude plugin, loaded by every
+// bridged Claude launch where the compaction plugin is on. The launch sets
+// MV2_COMPACTION=1 (compaction enabled for this harness) and
+// MV2_COMPACTION_PLUGIN=1 (so the multiverse mod's copy of these hooks, kept for
+// launches from before this directory existed, stands aside).
+//
 // Multiverse tree compaction for this session, when its universe enables it
 // for the Claude harness (the launch sets MV2_COMPACTION=1).
 //
@@ -58,10 +63,9 @@ function readStatus(stdout: string) {
   known.status = parseStatus(stdout) ?? known.status
 }
 
-// Every status line write: a running /compact's progress wins the plugin's one slot.
+// A running /compact's progress: this plugin's own status slot, cleared when it ends.
 function showProgress($: EngineInterface, line: string | undefined) {
-  setProgress(line)
-  $.ui.status(currentLine())
+  $.ui.status(line)
 }
 type Message = { keep: string } | { role: 'user' | 'assistant'; text: string; toolUses: unknown[]; toolResults?: unknown[] }
 

@@ -1,4 +1,7 @@
-"""Entry points harness integrations run: `python -m multiverse.compaction ACTION --agent-dir DIR`.
+"""The compaction plugin's helper actions, which harness integrations run:
+`python -m multiverse.plugins run compaction ACTION --agent-dir DIR` (and, for
+sessions launched before compaction became a plugin, the forwarding stub
+`python -m multiverse.compaction ACTION --agent-dir DIR`).
 
 install     compact the session now: read the install trigger's request on
             stdin (its `instructions`, the compaction command's arguments,
@@ -15,7 +18,7 @@ status      print where the agent's compaction stands, as one JSON line: on or
 worker      the background builder itself
 guard       a harness's last line of defence: refuse its own compaction (exit 2)
 
-These are not `mv2` commands; people use `mv2 compaction` (tools/compaction.py).
+These are not `mv2` commands; people use `mv2 compaction` (command.py).
 """
 import argparse
 import json
@@ -26,10 +29,10 @@ import subprocess
 import sys
 import threading
 
-from ..runtime import native
+from ..support import open_agent as find_agent
 from . import config as settings_file
 from .build import Build, Cancelled, Reporter, json_lines
-from .pipeline import CompactionError, compact, conversation, open_agent, plan
+from .pipeline import CompactionError, compact, conversation, plan
 from .store import Store
 
 # A turn whose background build failed is not retried in the background for this long;
@@ -42,8 +45,7 @@ def _agent(directory: str):
     root = directory.parents[2] if len(directory.parents) > 2 else None
     if root is None or directory.parent.name != 'agents' or not (root / 'universe.json').is_file():
         raise ValueError(f'Not an agent directory: {directory}')
-    found, adapter, session, _ = native.context(root, directory.name)
-    return open_agent(root, found, adapter, session)
+    return find_agent(root, directory.name)
 
 
 def install(directory: str, request: dict, emit) -> int:
@@ -133,7 +135,8 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
         if agent.settings.builder.background and store.worker_holder() is None:
             store.directory.mkdir(parents=True, exist_ok=True)
             with (store.directory / 'build.log').open('a') as log:
-                subprocess.Popen([sys.executable, '-m', 'multiverse.compaction', 'worker', '--agent-dir', str(agent.directory)],
+                subprocess.Popen([sys.executable, '-m', 'multiverse.plugins', '-u', str(agent.root), 'run', 'compaction',
+                                  'worker', '--agent-dir', str(agent.directory)],
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
             started = True
     return status(agent, emit, building=started, marker=marker)
@@ -156,7 +159,7 @@ def line(facts: dict, compact_failed: bool = False) -> str:
 
 def show(agent, facts: dict):
     """Write the agent's `compaction` status-line item (state/agents/<id>/status-items/compaction.txt)."""
-    from ..plugins import harness as plugin_harness
+    from multiverse.plugins import harness as plugin_harness
     try:
         plugin_harness.write_item(agent.directory, 'compaction', line(facts, agent.store.status().get('compact_failed', False)))
     except OSError:
@@ -241,7 +244,7 @@ def guard(stdin_text: str) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog='python -m multiverse.compaction', description=__doc__,
+    parser = argparse.ArgumentParser(prog='python -m multiverse.plugins run compaction', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('action', choices=('install', 'background', 'status', 'worker', 'guard'))
     parser.add_argument('--agent-dir', default=os.environ.get('MV2_AGENT_DIR'))

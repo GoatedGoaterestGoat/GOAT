@@ -1,8 +1,8 @@
 """Dashboard screens for tree compaction: a universe's settings, and one agent's scheduler with a plan preview.
 
-The screens own presentation only. Reading and writing go through the backend
-(`compaction_overview`, `save_compaction`, `compaction_agent`,
-`set_compaction_scheduler`), always off the event loop. The fields and save
+The screens own presentation only. Reading and writing go through the plugin's
+command (`data`: overview, save_settings, agent_view, set_scheduler), always
+off the event loop. The fields and save
 rules come from ui/settings.py; this module knows which settings compaction has
 and which scheduler parameters apply.
 """
@@ -14,10 +14,12 @@ from textual import work
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import DataTable, Footer, Label, Static
 
-from ..compaction import config
-from ..display import clean, tokens
-from ..store import read
-from .settings import BOOL_OPTIONS, MISSING, Field, FieldScreen, convert, delete, field, lookup, put
+from multiverse.display import clean, tokens
+from multiverse.store import read
+from multiverse.ui.settings import BOOL_OPTIONS, MISSING, Field, FieldScreen, convert, delete, field, lookup, put
+
+from . import command
+from .engine import config
 
 GENERIC = config.describe(config.Settings())['builder']
 SCHEDULER_NAMES = tuple(config.SCHEDULERS)
@@ -152,6 +154,7 @@ def own_scheduler(fields, values, prefix):
 
 class SchedulerScreen(FieldScreen):
     """A field screen whose scheduler fields show only for the scheduler chosen in their group."""
+    data = command  # where the screens read and write; a test may give a stand-in with the same four functions
     def applies(self, item, values):
         return visible(item, values)
 
@@ -165,7 +168,7 @@ def universe_name(root):
 
 
 class CompactionScreen(SchedulerScreen):
-    """A scope's compaction.json, section by section, and its agents."""
+    """A scope's compaction settings, section by section, and its agents."""
 
     def __init__(self, root, backend, name=""):
         super().__init__(root, backend)
@@ -194,7 +197,7 @@ class CompactionScreen(SchedulerScreen):
     @work(group="compaction", exit_on_error=False)
     async def load(self):
         try:
-            overview = await asyncio.to_thread(self.backend.compaction_overview, self.root)
+            overview = await asyncio.to_thread(self.data.overview, self.root)
         except Exception as error:
             self.query_one("#compaction-loading", Static).update("Compaction unavailable.")
             self.error(str(error))
@@ -249,7 +252,7 @@ class CompactionScreen(SchedulerScreen):
         """Refresh the agents table after one changed; edits in the fields stay."""
         self.reloading = True
         try:
-            overview = await asyncio.to_thread(self.backend.compaction_overview, self.root)
+            overview = await asyncio.to_thread(self.data.overview, self.root)
         except Exception as error:
             self.reloading = False
             self.error(str(error))
@@ -273,7 +276,7 @@ class CompactionScreen(SchedulerScreen):
     @work(group="compaction-save", exit_on_error=False)
     async def persist(self, file):
         try:
-            await asyncio.to_thread(self.backend.save_compaction, self.root, file)
+            await asyncio.to_thread(self.data.save_settings, self.root, file)
         except Exception as error:
             self.saving = False
             self.error(str(error))
@@ -339,7 +342,7 @@ class AgentScreen(SchedulerScreen):
     @work(group="compaction", exit_on_error=False)
     async def load(self):
         try:
-            detail = await asyncio.to_thread(self.backend.compaction_agent, self.root, self.agent['id'])
+            detail = await asyncio.to_thread(self.data.agent_view, self.root, agent=self.agent['id'])
         except Exception as error:
             self.query_one("#agent-status", Static).update("Compaction unavailable for this agent.")
             self.error(str(error))
@@ -424,7 +427,7 @@ class AgentScreen(SchedulerScreen):
     @work(group="compaction-preview", exit_on_error=False)
     async def preview(self, scheduler, generation):
         try:
-            detail = await asyncio.to_thread(self.backend.compaction_agent, self.root, self.agent['id'],
+            detail = await asyncio.to_thread(self.data.agent_view, self.root, agent=self.agent['id'],
                                              scheduler=scheduler, preview=True)
             failure = None
         except Exception as error:
@@ -482,7 +485,7 @@ class AgentScreen(SchedulerScreen):
     @work(group="compaction-save", exit_on_error=False)
     async def persist(self, scheduler):
         try:
-            await asyncio.to_thread(self.backend.set_compaction_scheduler, self.root, self.agent['id'], scheduler)
+            await asyncio.to_thread(self.data.set_scheduler, self.root, agent=self.agent['id'], scheduler=scheduler)
         except Exception as error:
             self.saving = False
             self.error(str(error))

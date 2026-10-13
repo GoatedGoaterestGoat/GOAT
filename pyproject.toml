@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mv2-compaction"
+version = "1.0.0"
+description = "Tree compaction for Multiverse 2.0 (mv2) agents: per-turn summary trees in place of a harness's own summary"
+readme = "README.md"
+requires-python = ">=3.11"
+# Needs mv2 with plugin API 1.8 or later. mv2 is not declared, so installing this never replaces the mv2 you run.
+
+# mv2 finds the plugin through this entry point: a package whose directory holds plugin.json (located, not imported).
+[project.entry-points."multiverse.plugins"]
+compaction = "mv2_compaction"
+
+[tool.setuptools]
+package-dir = {"mv2_compaction" = "."}
+packages = ["mv2_compaction", "mv2_compaction.engine", "mv2_compaction.sources", "mv2_compaction.sources.claude"]
+
+[tool.setuptools.package-data]
+# `**` does not reach hidden directories, so the Claude directory's manifest is named on its own.
+mv2_compaction = ["plugin.json", "defaults/*.json", "claude/hooks/*", "claude/.claude-plugin/plugin.json"]

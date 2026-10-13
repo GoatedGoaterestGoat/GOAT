@@ -1,0 +1,7 @@
+# Claude Code writes these into any plugin directory it loads.
+claude/tsconfig.json
+claude/.claude-plugin/types/
+__pycache__/
+*.egg-info/
+build/
+dist/

@@ -11,9 +11,10 @@ tells it that a summary was made.
 The algorithm is Multiverse v1's (`multiverse-plugin/vendor/compaction`), with
 the same parser, merge prompts, schedulers and expansion. What changed is the
 delivery: v1 rewrote the live transcript, while mv2 answers the harness's own
-compaction (for Claude, a `session.compact` hook). It is the bundled
-`compaction` plugin (`src/multiverse/plugins/builtin/compaction/`): its engine
-(`engine/`) is independent of any harness, each harness family has a source
+compaction (for Claude, a `session.compact` hook). It is the `compaction`
+plugin, in its own repository (GOAT), which an mv2 checkout includes as its
+`plugins/compaction` submodule: its engine (`engine/`) is independent of any
+harness, each harness family has a source
 (`sources/`), and Claude Code is the first harness that supports it. It reaches
 mv2 only through the plugin API (`multiverse.plugins.api`, and
 `multiverse.plugins.ui` for its screens).

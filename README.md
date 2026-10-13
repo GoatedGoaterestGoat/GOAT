@@ -1,0 +1,56 @@
+# GOAT: tree compaction for mv2
+
+The `compaction` plugin for [Multiverse 2.0](https://github.com/GoatedGoaterestGoat/multiverse-v2) (mv2).
+When an agent's context fills, mv2 answers the harness's own compaction with a
+compacted conversation built from per-turn summary trees, in place of the
+harness's single summary. Claude Code is the first harness it supports.
+[docs/compaction.md](docs/compaction.md) explains the algorithm, the settings and
+the limits.
+
+## Using it
+
+- **With an mv2 checkout** (the usual way): this repository is mv2's
+  `plugins/compaction` submodule. Run `mv2 plugins install compaction`, or
+  `git submodule update --init plugins/compaction`, then turn it on for a
+  universe in `plugins.json` (or from the dashboard: `P`, then compaction).
+  mv2's commit pins the plugin's, and `mv2 update` moves it with the checkout.
+- **With mv2 installed by pip**: `pip install` this repository next to it; mv2
+  finds it through the `multiverse.plugins` entry point.
+
+While this repository has no hosted copy, the submodule's URL is a local path.
+Current Git refuses local submodule URLs by default, so initialize it with
+`git -c protocol.file.allow=always submodule update --init plugins/compaction`.
+
+It needs mv2 with plugin API 1.8 or later; mv2 refuses it with a reason otherwise.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `plugin.json`, `plugin.py` | The manifest and `register()`, which wires everything to mv2 |
+| `engine/` | The harness-independent algorithm: settings, schedulers, trees, building, compacting, the helper actions |
+| `sources/claude/` | Claude Code's source: reading its transcript, merges with `claude -p`, rendering the compacted conversation |
+| `claude/` | The Claude plugin directory mv2 loads into each Claude session: the `session.compact` hook, progress and the status-line triggers |
+| `command.py`, `screens.py` | `mv2 compaction` and the settings screens under the dashboard's `P` |
+| `defaults/settings.json` | The settings defaults (`plugin-settings/compaction.json` in a universe) |
+
+The plugin reaches mv2 only through `multiverse.plugins.api` and
+`multiverse.plugins.ui`.
+
+## Tests
+
+The tests run against mv2: the enclosing checkout when this is its submodule,
+else the `multiverse` package installed in the environment.
+
+```sh
+python -m unittest discover -s tests          # Python (the dashboard tests need an mv2 checkout)
+cd claude && claude plugin test .             # the Claude directory
+```
+
+mv2's own suite also runs these tests when the submodule is initialized.
+
+## History
+
+This repository was split out of mv2 with its history (`git filter-repo` over the
+plugin's current and earlier paths), so `git log` and `git blame` still explain
+the code from its first commit in mv2.

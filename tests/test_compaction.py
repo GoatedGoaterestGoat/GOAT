@@ -15,16 +15,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from multiverse.plugins import entry as plugin_entry, loader as plugin_loader
+from compaction_support import PLUGIN, BaseTest, compaction, plugin_path
 from multiverse.store import write
-from test_multiverse import BaseTest
-
-
-def compaction(name):
-    """A module of the bundled compaction plugin, as mv2 loads it (one copy per process)."""
-    package = plugin_loader.load(plugin_entry(None, 'compaction'), off=True).package
-    return importlib.import_module(f'{package}.{name}')
 
 
 entry, config, pipeline, schedule = (compaction(f'engine.{name}') for name in ('actions', 'config', 'pipeline', 'schedule'))
@@ -717,10 +709,16 @@ class EntryPointTest(BaseTest):
             self.assertEqual(entry.guard('not json'), 2)
         self.assertIn('build.log', err.getvalue())
 
-    def test_the_module_runs_from_the_command_line(self):
-        result = subprocess.run([sys.executable, '-m', 'multiverse.compaction', 'guard'], input='{}', text=True,
-                                capture_output=True, env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')})
-        self.assertEqual(result.returncode, 2)
+    def test_the_guard_runs_through_mv2s_helper_command(self):
+        # New launches' PreCompact guard: `python -m multiverse.plugins run compaction guard`.
+        import multiverse
+        from multiverse.plugins import config as plugins_config
+        plugins_config.set_enabled(self.root, 'compaction', True)
+        source = str(Path(multiverse.__file__).resolve().parents[1])
+        result = subprocess.run([sys.executable, '-m', 'multiverse.plugins', '-u', str(self.root), 'run', 'compaction', 'guard'],
+                                input='{}', text=True, capture_output=True,
+                                env={**os.environ, **plugin_path(), 'PYTHONPATH': source})
+        self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('blocked', result.stderr)
 
 

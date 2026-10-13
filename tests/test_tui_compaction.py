@@ -8,11 +8,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+from compaction_support import CHECKOUT, compaction
+if CHECKOUT is None:
+    raise unittest.SkipTest("the dashboard tests reuse an mv2 checkout's fakes: run them with this repository "
+                            "as an mv2 checkout's plugins/compaction")
 from textual.widgets import DataTable, Input, Static
-from multiverse.plugins import entry as plugin_entry, loader as plugin_loader
 from multiverse.ui.plugins_screen import PluginsScreen
 from multiverse.ui.settings import Choice, Field
 from multiverse.ui.tree import group_key
@@ -21,8 +21,8 @@ from multiverse.ui.app import MultiverseApp
 from tui_demo import DemoBackend
 from test_tui_plugins import FakeService
 
-# The screens are the bundled compaction plugin's, as mv2 loads it.
-screens = importlib.import_module(f"{plugin_loader.load(plugin_entry(None, 'compaction'), off=True).package}.screens")
+# The screens are this plugin's, as mv2 loads it.
+screens = compaction("screens")
 AgentScreen, CompactionScreen, apply_changes, sections = (screens.AgentScreen, screens.CompactionScreen,
                                                            screens.apply_changes, screens.sections)
 

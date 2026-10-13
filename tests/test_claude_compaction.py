@@ -11,19 +11,11 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from compaction_support import PLUGIN, BaseTest, compaction
 from multiverse import harnesses
 from multiverse.harnesses.claude import Transcript
 from multiverse.harnesses.types import LaunchContext, SessionHandle
-from multiverse.plugins import entry as plugin_entry, loader as plugin_loader
 from multiverse.store import read, write
-from test_multiverse import BaseTest
-
-
-def compaction(name):
-    """A module of the bundled compaction plugin, as mv2 loads it (one copy per process)."""
-    package = plugin_loader.load(plugin_entry(None, 'compaction'), off=True).package
-    return importlib.import_module(f'{package}.{name}')
 
 
 entry, config, pipeline = (compaction(f'engine.{name}') for name in ('actions', 'config', 'pipeline'))
@@ -538,7 +530,7 @@ class AdapterTest(Fixture):
         self.assertEqual(on.plugins['plugins']['compaction']['added'], ['claude_plugin_dirs', 'claude_settings', 'environment'])
         # Its own Claude directory answers /compact; the mod's transition copy stands aside.
         directories = [on.argv[i + 1] for i, value in enumerate(on.argv) if value == '--plugin-dir']
-        self.assertTrue(any(directory.endswith('plugins/builtin/compaction/claude') for directory in directories))
+        self.assertIn((PLUGIN / 'claude').resolve(), [Path(directory).resolve() for directory in directories])
         self.assertEqual(on.environment['MV2_COMPACTION_PLUGIN'], '1')
         # Its status-line item, which the mod reads from status-items/compaction.txt.
         self.assertIn({'name': 'compaction', 'plugin': 'compaction', 'claude': True, 'tmux': False}, on.plugins['status_items'])
@@ -583,22 +575,17 @@ class AdapterTest(Fixture):
         self.assertEqual(capability.state, 'unavailable')
         self.assertIn('inbox_bridge', capability.reason)
 
-    def test_every_bundled_plugins_claude_manifest_is_packaged(self):
-        # Without its hidden .claude-plugin/plugin.json an installed copy's Claude directory is refused, while the
+    def test_the_claude_directorys_hidden_manifest_is_packaged(self):
+        # Without its hidden .claude-plugin/plugin.json a pip-installed copy's Claude directory is refused, while the
         # launch still tells the mod to stand aside: nothing would answer /compact. `**` does not reach hidden
         # directories in package-data, so only an explicit pattern counts.
         import tomllib
         from pathlib import PurePosixPath
-        import multiverse
-        package = Path(multiverse.__file__).parent
-        pyproject = tomllib.loads((package.parent.parent / 'pyproject.toml').read_text())
-        patterns = [pattern for pattern in pyproject['tool']['setuptools']['package-data']['multiverse'] if '**' not in pattern]
-        manifests = sorted(package.glob('plugins/builtin/*/claude/.claude-plugin/plugin.json'))
-        self.assertIn('compaction', [manifest.parts[-4] for manifest in manifests])
-        for manifest in manifests:
-            relative = PurePosixPath(manifest.relative_to(package).as_posix())
-            with self.subTest(manifest=str(relative)):
-                self.assertTrue(any(relative.match(pattern) for pattern in patterns))
+        pyproject = tomllib.loads((PLUGIN / 'pyproject.toml').read_text())
+        patterns = pyproject['tool']['setuptools']['package-data']['mv2_compaction']
+        manifest = PurePosixPath('claude/.claude-plugin/plugin.json')
+        self.assertTrue((PLUGIN / manifest).is_file())
+        self.assertTrue(any(manifest.match(pattern) for pattern in patterns if '**' not in pattern))
 
     def test_mv2_plugins_migrate_turns_compaction_json_into_the_plugins_settings(self):
         from multiverse import plugins

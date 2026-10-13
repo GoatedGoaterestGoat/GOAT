@@ -1,23 +1,23 @@
 """The harnesses tree compaction supports: each family's compaction source, its builder settings, and agents.
 
 A source implements engine.protocol.CompactionSource for one harness family;
-SOURCES names its package and class. Everything else in the plugin reaches a
-harness through here.
+SOURCES maps the family to its module and class. Everything else in the plugin
+reaches a harness through here. The sources are imported here, at module level:
+a process that reloads the plugin (mv2's loader.reset) then never mixes one
+copy's engine with another copy's source.
 """
-from importlib import import_module
-
 from .engine import config, pipeline
+from .sources import claude
 
 # The api.Plugin that register() received; set before anything calls into the plugin.
 MV = None
 
-# Each harness family with a compaction source: its package (in sources/) and the class.
-SOURCES = {'claude': ('.sources.claude', 'ClaudeCompaction')}
+# Each harness family with a compaction source: its module (in sources/) and the class.
+SOURCES = {'claude': (claude, 'ClaudeCompaction')}
 
 
 def _module(family):
-    found = SOURCES.get(family)
-    return (import_module(found[0], __package__), found[1]) if found else (None, None)
+    return SOURCES.get(family, (None, None))
 
 
 def builder_support(family):

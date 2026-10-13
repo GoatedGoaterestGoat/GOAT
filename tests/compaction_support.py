@@ -35,9 +35,24 @@ def plugin_path():
     return {'MV2_PLUGIN_PATH': str(PLUGIN)}
 
 
+_modules = {}
+
+
 def compaction(name):
-    """A module of this plugin, as mv2 loads it (one copy per process; testing.plugin_module, API 1.9)."""
-    return plugin_module(PLUGIN, name)
+    """A module of this plugin, as mv2 loads it (testing.plugin_module, API 1.9).
+
+    Every module is imported on the first call and kept. In mv2's suite other tests reset mv2's plugin loader
+    (PluginTestCase does in each setUp), after which a new load is a fresh copy whose classes are not the ones
+    these tests imported at module level, and a Node from one copy fails the other's isinstance checks.
+    """
+    if not _modules:
+        for path in sorted(PLUGIN.glob('*.py')) + sorted(PLUGIN.glob('engine/**/*.py')) + sorted(PLUGIN.glob('sources/**/*.py')):
+            parts = list(path.relative_to(PLUGIN).with_suffix('').parts)
+            if parts[-1] == '__init__':
+                parts.pop()
+            if parts:
+                _modules['.'.join(parts)] = plugin_module(PLUGIN, '.'.join(parts))
+    return _modules[name]
 
 
 class BaseTest(unittest.TestCase):

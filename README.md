@@ -39,8 +39,9 @@ The plugin reaches mv2 only through `multiverse.plugins.api` and
 
 ## Tests
 
-The tests run against mv2: the enclosing checkout when this is its submodule,
-else the `multiverse` package installed in the environment.
+The tests run against mv2 (plugin API 1.9 or later, for its testing helpers): the
+enclosing checkout when this is its submodule, else the `multiverse` package
+installed in the environment.
 
 ```sh
 python -m unittest discover -s tests          # Python (the dashboard tests need an mv2 checkout)

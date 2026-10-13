@@ -6,7 +6,6 @@ always test this directory's plugin: MV2_PLUGIN_PATH comes before every other
 plugin source, so another copy named compaction (bundled, installed) is never
 the one loaded.
 """
-import importlib
 import os
 from pathlib import Path
 import sys
@@ -27,8 +26,7 @@ if CHECKOUT is not None:
         if str(path) not in sys.path:
             sys.path.append(str(path))
 
-from multiverse.plugins import entry as plugin_entry, loader as plugin_loader  # noqa: E402
-from multiverse.plugins.testing import CLEARED  # noqa: E402
+from multiverse.plugins.testing import CLEARED, plugin_module  # noqa: E402
 from multiverse.universe import templates  # noqa: E402
 
 
@@ -38,13 +36,8 @@ def plugin_path():
 
 
 def compaction(name):
-    """A module of this plugin, as mv2 loads it (one copy per process)."""
-    with mock.patch.dict(os.environ, plugin_path()):
-        found = plugin_entry(None, 'compaction')
-    if Path(found.directory).resolve() != PLUGIN:
-        raise RuntimeError(f'mv2 found compaction at {found.directory}, not {PLUGIN}')
-    package = plugin_loader.load(found, off=True).package
-    return importlib.import_module(f'{package}.{name}')
+    """A module of this plugin, as mv2 loads it (one copy per process; testing.plugin_module, API 1.9)."""
+    return plugin_module(PLUGIN, name)
 
 
 class BaseTest(unittest.TestCase):

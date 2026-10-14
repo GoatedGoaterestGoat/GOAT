@@ -39,13 +39,24 @@ def launch(info):
         return None
     settings, problem = state(info.universe, info.harness, info.family)
     if problem:
+        _clear_item(info)
         return api.Contribution(problem=f'Launched without compaction: {problem}', mode='without compaction')
     if settings is None or not settings.enabled:
+        _clear_item(info)
         return None
     # MV2_COMPACTION_PLUGIN: this launch loads the plugin's own Claude directory (claude/), so the
     # multiverse mod's transition copy of the hooks stands aside.
     return api.Contribution(environment={'MV2_COMPACTION': '1', 'MV2_COMPACTION_PLUGIN': '1'},
                             claude_settings={'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': GUARD}]}]}})
+
+
+def _clear_item(info):
+    """Compaction is off for this launch, so its hooks will not rewrite the agent's status-line item: remove the
+    one an earlier launch left ("trees 51/52 · building" would otherwise stay on the line)."""
+    try:
+        support.MV.statusline.write(Path(info.universe) / 'state' / 'agents' / info.agent_id, 'compaction', '')
+    except Exception:  # best effort: the launch goes on either way
+        pass
 
 
 def capability(mv, info):

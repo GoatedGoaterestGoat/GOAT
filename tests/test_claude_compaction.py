@@ -574,6 +574,25 @@ class AdapterTest(Fixture):
         configure(self.root, {'enabled': True, 'harnesses': {'claude': {'enabled': False}}})
         self.assertNotIn('hooks', self.settings(self.adapter.spawn(LaunchContext('spawn', self.values()))))
 
+    def test_a_launch_without_compaction_clears_the_item_an_earlier_launch_left(self):
+        # Its hooks stop early without MV2_COMPACTION, so nothing else would ever rewrite the old line.
+        item = self.agent_dir / 'status-items' / 'compaction.txt'
+
+        def launch():
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_text('trees 51/52 · building\n')
+            return self.adapter.spawn(LaunchContext('spawn', self.values()))
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        self.assertEqual(launch().environment['MV2_COMPACTION'], '1')
+        self.assertTrue(item.exists())  # on: the hooks rewrite it
+        configure(self.root, {'harnesses': {'claude': {'enabled': False}}})
+        self.assertNotIn('MV2_COMPACTION', launch().environment)
+        self.assertFalse(item.exists())
+        (self.root / 'plugin-settings' / 'compaction.json').unlink()
+        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})  # not converted yet
+        self.assertNotIn('MV2_COMPACTION', launch().environment)
+        self.assertFalse(item.exists())
+
     def test_unusable_settings_never_stop_a_launch_and_never_bring_the_guard(self):
         # mv2 leaves a plugin whose settings are unusable out of the launch and says why: no guard, so Claude
         # compacts on its own.

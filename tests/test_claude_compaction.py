@@ -637,9 +637,12 @@ class AdapterTest(Fixture):
                                 session_file=str(self.agent_dir / 'session.jsonl'))
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         self.assertEqual(compaction_capability(session).state, 'supported')
-        fell_back = replace(session, state='running', native_mode={'fallback_reason': 'Launched without compaction: x'})
-        capability = compaction_capability(fell_back)
-        self.assertEqual((capability.state, 'restart' in capability.reason), ('error', True))
+        # A launch with no plugins record is from before compaction became a plugin: no tree compaction until it restarts.
+        for native_mode in (None, {'fallback_reason': 'Launched without compaction: x'}):
+            capability = compaction_capability(replace(session, state='running', native_mode=native_mode))
+            self.assertEqual(capability.state, 'error')
+            self.assertEqual(capability.reason, 'this session was launched before compaction became a plugin; '
+                                                'restart the agent to use compaction')
         # A running launch is judged by compaction's own entry in its plugins record: its fallback note can hold
         # another plugin's problem or the harness's own note (a resume started fresh).
         loaded = {'plugins': {'plugins': {'compaction': {'state': 'loaded',

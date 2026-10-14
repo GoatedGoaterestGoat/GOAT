@@ -81,11 +81,12 @@ def _not_in_launch(info):
     """Why the running launch has no tree compaction, from compaction's own entry in its plugins record, or None.
 
     Its fallback note can hold other plugins' problems and the harness's own notes,
-    so it is read only for a launch recorded before plugins were.
+    so it is not read. A launch with no plugins record at all is from before
+    compaction became a plugin: it has no tree compaction until it restarts.
     """
     record = info.plugins.get('plugins') if isinstance(info.plugins, dict) else None
     if not isinstance(record, dict):
-        return (info.native_mode or {}).get('fallback_reason')
+        return 'this session was launched before compaction became a plugin'
     mine = record.get('compaction')
     if not isinstance(mine, dict):
         return 'compaction was not on when this session launched'

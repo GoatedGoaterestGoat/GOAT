@@ -476,6 +476,25 @@ class MergeTest(Fixture):
         self.assertFalse(call['thinking'])
         self.assertIn('[0] summary node (covers 2 leaves) | "I looked."\n  [1] asst_text | "done"', call['instruction'])
 
+    def test_the_first_steps_session_carries_no_recorded_usage(self):
+        # Claude Code sizes a resumed session from the last usage it finds: a turn from a session near its context
+        # limit would be refused as "Prompt is too long" before any request, however small the turn.
+        r, _ = conversation()
+        rows = [row for row in r.rows[:12]]
+        for row in rows:
+            if row['type'] == 'assistant':
+                row['message']['usage'] = {'input_tokens': 900, 'cache_read_input_tokens': 970000, 'output_tokens': 5}
+        self.write_transcript(rows)
+        source = self.source()
+        turn = source.turns()[0]
+        session = merge.session_from_rows(turn, source.rows_by_uuid, source.order, 's' * 36, '/tmp')
+        responses = [row for row in session if row.get('type') == 'assistant']
+        self.assertTrue(responses)
+        self.assertEqual([row['message']['usage'] for row in responses], [{}] * len(responses))
+        # The transcript's own rows are untouched.
+        self.assertTrue(all(row['message']['usage']['cache_read_input_tokens'] == 970000
+                            for row in source.rows_by_uuid.values() if row.get('type') == 'assistant'))
+
     def test_a_refused_merge_is_retried_unchanged_then_by_the_fallback_model(self):
         r, _ = conversation()
         self.write_transcript(r.rows[:12])

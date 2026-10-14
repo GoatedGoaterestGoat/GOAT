@@ -216,7 +216,13 @@ def model_of(turn, rows_by_uuid) -> str:
 
 
 def session_from_rows(turn, rows_by_uuid, order, session_id, cwd) -> list[dict]:
-    """The first step's session: the turn's own rows, verbatim, rechained as a fresh session."""
+    """The first step's session: the turn's own rows, verbatim, rechained as a fresh session.
+
+    What the model reads is unchanged, but each response's recorded token usage
+    is cleared: Claude Code sizes a resumed session from the last usage it finds,
+    and a turn from a session near its context limit would otherwise be refused
+    as "Prompt is too long" before any request, however small the turn.
+    """
     wanted = {ref for leaf in ([turn.prompt] if turn.prompt else []) + turn.leaves for ref in leaf.refs}
     rows, parent = [_metadata(session_id)], None
     for uuid in order:
@@ -225,6 +231,8 @@ def session_from_rows(turn, rows_by_uuid, order, session_id, cwd) -> list[dict]:
         row = {**rows_by_uuid[uuid], 'sessionId': session_id, 'cwd': cwd, 'parentUuid': parent}
         for key in ('isSidechain', 'logicalParentUuid'):
             row.pop(key, None)
+        if isinstance(row.get('message'), dict) and 'usage' in row['message']:
+            row['message'] = {**row['message'], 'usage': {}}
         rows.append(row)
         parent = row['uuid']
     return _close(rows, session_id, cwd, model_of(turn, rows_by_uuid))

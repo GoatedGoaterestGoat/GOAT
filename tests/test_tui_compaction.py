@@ -375,8 +375,9 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(screen.query_one("#compaction-dialog").region.bottom, 20)
             last = self.widget(screen, "claude.builder.rate_limit.wait_seconds.max")
             last.focus()
-            await pilot.pause(0.1)
-            self.assertTrue(last.region.height > 0 and last.region.bottom <= 20)
+            # Focus scrolls the field into view on a later refresh: under load that takes longer than a pause.
+            await self.until(pilot, lambda: last.region.height > 0 and last.region.bottom <= 20,
+                             "the last field scrolled into view")
             table = screen.query_one("#compaction-agents", DataTable)
             self.assertEqual(table.row_count, 1)
 

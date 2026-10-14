@@ -100,6 +100,11 @@ class ClaudeCompaction:
     def unset_env(self) -> tuple[str, ...]:
         return tuple(self.harness_info.unset_env)
 
+    def harness_env(self) -> dict[str, str]:
+        """The harness's own variables (its settings' `env`: an endpoint or an account, say)."""
+        env = self.harness_info.settings.get('env')
+        return {str(key): str(value) for key, value in env.items()} if isinstance(env, dict) else {}
+
     def call(self, argv, cwd, env, timeout):
         """Run one Claude call; `cancel()` from another thread stops it."""
         with self._lock:

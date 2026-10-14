@@ -64,6 +64,11 @@ def install(directory: str, request: dict, emit) -> int:
 
     try:
         agent = _agent(directory)
+    except settings_file.NotConverted as error:
+        # Fail closed, but toward the harness: this time it compacts on its own (the guard lets it).
+        emit({'event': 'unavailable', 'message': str(error)})
+        Store(directory).log(f'compaction unavailable: {error}')
+        return 0
     except (OSError, ValueError, KeyError, CompactionError) as error:
         return fail(str(error))
     if not agent.settings.enabled:
@@ -236,6 +241,11 @@ def guard(stdin_text: str) -> int:
     if isinstance(event, dict) and event.get('agent_id'):
         return 0
     where = os.environ.get('MV2_AGENT_DIR')
+    root = Path(where).resolve().parents[2] if where and len(Path(where).resolve().parents) > 2 else None
+    if root is not None and settings_file.not_converted(root):
+        print(f"mv2 compaction: {settings_file.NOT_CONVERTED}; the harness's own compaction runs until then.",
+              file=sys.stderr)
+        return 0
     log = f' See {Path(where) / "compaction" / "build.log"}.' if where else ''
     print('mv2 compaction is enabled for this session, but it did not install a compaction, so the '
           f"harness's own compaction was blocked.{log}", file=sys.stderr)
@@ -269,6 +279,14 @@ def main(argv=None) -> int:
         if args.action == 'status':
             return status(_agent(args.agent_dir), marker=args.turn_ended)
         return worker(args.agent_dir)
+    except settings_file.NotConverted as error:
+        # Nothing to build or show until the settings are converted; the status line drops the item.
+        json_lines()({'event': 'status', 'enabled': False, 'problem': str(error)})
+        try:
+            support.MV.statusline.write(Path(args.agent_dir), 'compaction', '')
+        except Exception:  # the status line is best effort
+            pass
+        return 0
     except (OSError, ValueError, KeyError, CompactionError) as error:
         print(f'mv2 compaction {args.action}: {error}', file=sys.stderr)
         return 1

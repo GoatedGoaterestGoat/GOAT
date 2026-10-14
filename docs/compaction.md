@@ -65,7 +65,7 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
 
 ## Configuration
 
-Compaction is the bundled `compaction` plugin. `plugins.json` turns it on or off
+Compaction is the `compaction` plugin. `plugins.json` turns it on or off
 for a universe or subverse (`mv2 plugins enable compaction`, or the dashboard's
 Plugins screen), and `plugin-settings/compaction.json` configures it. While it
 is on it applies to every harness that supports it (today Claude), and
@@ -115,14 +115,20 @@ refused: `plugins.json` is the switch.
 **Before the plugin: `compaction.json`.** Universes made before compaction
 became a plugin have `compaction.json` at their root (`"schema": 1`), with a
 top-level `enabled` (off by default) and `harnesses.<name>.enabled` deciding
-which harnesses compact. While that file is there and `plugins.json` says
-nothing about compaction, the plugin is on and reads it exactly as before.
-`mv2 plugins migrate` shows the conversion and `--apply` makes it: the plugin is
-turned on in `plugins.json` where the old file left compaction on for some
-harness; `plugin-settings/compaction.json` gets everything but `enabled` (keeping
+which harnesses compact. mv2 converts it once, the first time an `mv2` command
+or a plugin helper runs in that universe (or `mv2 update` runs, or `mv2 plugins
+migrate --apply`), with a one-line notice: the plugin is turned on in
+`plugins.json` where the old file left compaction on for some harness;
+`plugin-settings/compaction.json` gets everything but `enabled` (keeping
 `harnesses.<name>.enabled: false` for a harness that was off while another was
 on); and the old file goes to the universe's trash. A harness the old file did
-not name follows the plugin's switch from then on.
+not name follows the plugin's switch from then on. The plugin itself never
+reads `compaction.json`. Until it is converted (a conversion that failed, say,
+because the file is invalid), compaction fails closed in that universe: a launch
+runs without it, the guard and the `/compact` hook leave that compaction to the
+harness, saving settings is refused, and the launch, its capability and `mv2
+doctor` all say "compaction.json has not been converted: run mv2 plugins
+migrate". Its defaults never stand in for the real settings.
 
 Each agent can have its own scheduler; without one it follows the current
 default:

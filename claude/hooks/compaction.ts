@@ -43,6 +43,9 @@ import type { EngineInterface, On, SessionCompactResult, SessionMessage } from '
 const HELPER = ["-m", "multiverse.plugins", "run", "compaction"] as const
 
 type Event = { event: string; [key: string]: unknown }
+// install's answer when tree compaction cannot run for a reason that should not block the session (its
+// pre-plugin compaction.json is not converted yet): the hook hands the compaction to Claude.
+const NATIVE = Symbol("native")
 // What the compaction plugin's `status` helper action reports.
 export type Status = { enabled?: boolean; trees?: number; turns?: number; missing?: number; building?: boolean; failed?: number }
 
@@ -155,7 +158,7 @@ function failed($: EngineInterface, reason: string): SessionCompactResult {
 }
 
 async function install($: EngineInterface, trigger: string, instructions: string | undefined,
-                       messages: readonly SessionMessage[]): Promise<SessionCompactResult> {
+                       messages: readonly SessionMessage[]): Promise<SessionCompactResult | typeof NATIVE> {
   const { python, directory } = await config($)
   if (!python || !directory) return failed($, "MV2_PYTHON or MV2_AGENT_DIR is missing from this session")
   const offered = new Map<string, SessionMessage>()
@@ -168,7 +171,7 @@ async function install($: EngineInterface, trigger: string, instructions: string
   const child = $.process.spawn({
     argv: [python, ...HELPER, "install", "--agent-dir", directory], input: request })
   const returned: Message[] = []
-  let buffer = "", stderr = "", result: Event | undefined, failure: string | undefined
+  let buffer = "", stderr = "", result: Event | undefined, failure: string | undefined, unavailable: string | undefined
   const handle = (event: Event) => {
     if (event.event === "progress") {
       const line = progressLine(event)
@@ -188,6 +191,8 @@ async function install($: EngineInterface, trigger: string, instructions: string
       result = event
     } else if (event.event === "failed") {
       failure = String(event.message)
+    } else if (event.event === "unavailable") {
+      unavailable = String(event.message)
     }
   }
   for await (const { stream, text } of child) {
@@ -212,6 +217,10 @@ async function install($: EngineInterface, trigger: string, instructions: string
     }
   }
   const exit = await child.result
+  if (unavailable !== undefined && exit.code === 0) {
+    $.ui.log(`mv2 compaction: ${unavailable}; Claude compacts this time`)
+    return NATIVE
+  }
   if (failure !== undefined) return failed($, failure)
   if (result === undefined || exit.code !== 0) {
     const how = exit.signal ?? `exit ${exit.code}`
@@ -258,7 +267,7 @@ export function registerCompaction(on: On) {
     const { enabled } = await config($)
     if (!enabled || e.agentId !== undefined) return next(e)
     if (e.trigger === "precompute") return { skip: "mv2 compaction builds the compacted conversation itself" }
-    let answer: SessionCompactResult
+    let answer: SessionCompactResult | typeof NATIVE
     try {
       answer = await install($, e.trigger, e.instructions, e.messages)
     } catch (error) {
@@ -267,7 +276,7 @@ export function registerCompaction(on: On) {
       showProgress($, undefined)
     }
     $.clock.after(0, () => { refresh($).catch(() => undefined) })
-    return answer
+    return answer === NATIVE ? next(e) : answer
   }).catch(($, e, next) => {
     if (next.called) return undefined
     return { skip: `mv2 compaction: ${next.error.kind === "timeout" ? "the hook ran out of time" : next.error.message ?? "failed"}` }

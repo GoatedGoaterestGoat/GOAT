@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from compaction_support import PLUGIN, BaseTest, compaction
+from compaction_support import PLUGIN, BaseTest, compaction, configure
 from multiverse import harnesses
 from multiverse.harnesses.claude import Transcript
 from multiverse.harnesses.types import LaunchContext, SessionHandle
@@ -148,7 +148,7 @@ def conversation():
 class Fixture(BaseTest):
     def setUp(self):
         super().setUp()
-        # These tests write compaction.json (schema 1); the template ships the plugin's file, which would win.
+        # These start from no settings file (the template ships one) and configure as a converted universe does.
         (self.root / 'plugin-settings' / 'compaction.json').unlink(missing_ok=True)
         self.config = self.work / 'claude-config'
         self.enterContext(patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.config), 'FAKE_LOG': str(self.work / 'fake.log')}))
@@ -519,7 +519,7 @@ class AdapterTest(Fixture):
         self.assertNotIn('hooks', self.settings(off))
         self.assertNotIn('MV2_COMPACTION', off.environment)
         self.assertNotIn('MV2_COMPACTION_PLUGIN', off.environment)
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         on = self.adapter.spawn(LaunchContext('spawn', self.values()))
         hooks = self.settings(on)['hooks']['PreCompact'][0]['hooks'][0]
         self.assertIn('-m multiverse.plugins run compaction guard', hooks['command'])
@@ -534,41 +534,57 @@ class AdapterTest(Fixture):
         self.assertEqual(on.environment['MV2_COMPACTION_PLUGIN'], '1')
         # Its status-line item, which the mod reads from status-items/compaction.txt.
         self.assertIn({'name': 'compaction', 'plugin': 'compaction', 'claude': True, 'tmux': False}, on.plugins['status_items'])
-        write(self.root / 'compaction.json', {'enabled': True, 'harnesses': {'claude': {'enabled': False}}})
+        configure(self.root, {'enabled': True, 'harnesses': {'claude': {'enabled': False}}})
         self.assertNotIn('hooks', self.settings(self.adapter.spawn(LaunchContext('spawn', self.values()))))
 
-    def test_an_unusable_compaction_json_never_stops_a_launch(self):
+    def test_unusable_settings_never_stop_a_launch_and_never_bring_the_guard(self):
+        # mv2 leaves a plugin whose settings are unusable out of the launch and says why: no guard, so Claude
+        # compacts on its own.
         from multiverse.tools import doctor
-        session = SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
-                                session_file=str(self.agent_dir / 'session.jsonl'))
-        cases = [({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
-                 ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
-                  'harnesses.claude.builder: effort')]
-        for value, expected in cases:
-            with self.subTest(expected=expected):
-                write(self.root / 'compaction.json', value)
+        for value, detail in (({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
+                              ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
+                               'harnesses.claude.builder: effort')):
+            with self.subTest(detail=detail):
+                configure(self.root, value)
                 command = self.adapter.spawn(LaunchContext('spawn', self.values()))
                 self.assertNotIn('hooks', self.settings(command))
                 self.assertNotIn('MV2_COMPACTION', command.environment)
-                self.assertEqual(command.native_mode['mode'], 'bridge without compaction')
-                self.assertIn(expected, command.native_mode['fallback_reason'])
-                capability = compaction_capability(session)
-                self.assertEqual(capability.state, 'error')
-                self.assertIn(expected, capability.reason)
-                # The compaction plugin's own doctor check reports it.
-                self.assertTrue(any(problem.startswith('Plugin compaction: ') and expected in problem
+                self.assertIn('plugin compaction was left out: its settings cannot be used', command.native_mode['fallback_reason'])
+                self.assertIn(detail, command.native_mode['fallback_reason'])
+                self.assertTrue(any(problem.startswith('Plugin compaction: its settings cannot be used') and detail in problem
                                     for problem in doctor.run(self.root)['problems']))
+
+    def test_an_unconverted_compaction_json_fails_closed_at_launch(self):
+        # Never the defaults in place of a compaction.json mv2 has not converted yet: that launch runs without
+        # compaction (no guard, so Claude compacts on its own) and every place says why.
+        from multiverse.plugins import config as plugins_config
+        from multiverse.tools import doctor
+        session = SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
+                                session_file=str(self.agent_dir / 'session.jsonl'))
+        expected = 'compaction.json has not been converted: run mv2 plugins migrate'
+        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
+        plugins_config.set_enabled(self.root, 'compaction', True)
+        command = self.adapter.spawn(LaunchContext('spawn', self.values()))
+        self.assertNotIn('hooks', self.settings(command))
+        self.assertNotIn('MV2_COMPACTION', command.environment)
+        self.assertEqual(command.native_mode['mode'], 'bridge without compaction')
+        self.assertIn(expected, command.native_mode['fallback_reason'])
+        capability = compaction_capability(session)
+        self.assertEqual(capability.state, 'error')
+        self.assertIn(expected, capability.reason)
+        self.assertTrue(any(problem.startswith('Plugin compaction: ') and expected in problem
+                            for problem in doctor.run(self.root)['problems']))
 
     def test_the_compaction_capability_says_whether_this_session_compacts(self):
         from dataclasses import replace
         session = SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
                                 session_file=str(self.agent_dir / 'session.jsonl'))
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         self.assertEqual(compaction_capability(session).state, 'supported')
         fell_back = replace(session, state='running', native_mode={'fallback_reason': 'Launched without compaction: x'})
         capability = compaction_capability(fell_back)
         self.assertEqual((capability.state, 'restart' in capability.reason), ('error', True))
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': False}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': False}}})
         self.assertEqual(compaction_capability(session).state, 'unavailable')
         write(self.root / 'harnesses/claude/harness.json', {'schema': 2, 'adapter': 'claude', 'settings': {'inbox_bridge': False}})
         capability = compaction_capability(session)
@@ -593,7 +609,7 @@ class AdapterTest(Fixture):
         old = {'schema': 1, 'enabled': False, 'default': {'scheduler': 'last_k_raw', 'k': 2, 'budget': 0},
                'harnesses': {'claude': {'enabled': True, 'default': {'budget': 200000}, 'builder': {'effort': 'high'}}}}
         write(self.root / 'compaction.json', old)
-        before = config.load(self.root).for_harness('claude', BUILDER_DEFAULTS)
+        before = config.parse(old).for_harness('claude', BUILDER_DEFAULTS)  # what the old file meant
         planned = [item for item in plugins.migrations(self.root) if item['plugin'] == 'compaction']
         self.assertEqual([(item['kind'], 'problem' in item) for item in planned], [('legacy', False)])
         done = plugins.migrate(self.root, planned[0])
@@ -621,7 +637,7 @@ class AdapterTest(Fixture):
     def test_mv2_compaction_is_the_compaction_plugins_command(self):
         from multiverse import cli
         command = compaction('command')
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         self.assertFalse(cli.builtin('compaction'))
         found = cli.tool('compaction', self.root)
         # The plugin's configure and run are the tool's, behind the loader's guard.
@@ -643,7 +659,7 @@ class AdapterTest(Fixture):
         for value, expected in cases:
             with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
                 source.check_builder(value)
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'builder': {'effort': 'extreme'}}}})
+        configure(self.root, {'harnesses': {'claude': {'builder': {'effort': 'extreme'}}}})
         find_agent = compaction('command').find_agent
         with self.assertRaisesRegex(ValueError, 'harnesses.claude.builder: effort'):
             find_agent(self.root, self.agent_dir.name)
@@ -682,18 +698,19 @@ class DashboardDataTest(Fixture):
             r.assistant(f'm{index}', {'type': 'text', 'text': f'first answer {index}'}, 5)
             r.assistant(f'n{index}', {'type': 'text', 'text': f'second answer {index}'}, 5)
         self.write_transcript(r.rows)
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         view = command.overview(self.root)
         claude = next(row for row in view['harnesses'] if row['name'] == 'claude')
         self.assertEqual((claude['enabled'], claude['options'], claude['builder']['model'], claude['problem']),
                          (True, ['claude_max_retries'], 'sonnet', None))
-        self.assertEqual(view['file'], {'harnesses': {'claude': {'enabled': True}}})
+        self.assertEqual(view['file'], {'schema': 2, 'harnesses': {'claude': {'enabled': True}}})
         row = next(row for row in view['agents'] if row['id'] == agent)
         self.assertEqual((row['scheduler_from'], row['trees_cached']), ('universe', 0))
         # The whole file and Claude's own checks run before anything is written.
         with self.assertRaisesRegex(ValueError, 'effort'):
             command.save_settings(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}})
-        self.assertEqual(json.loads((self.root / 'compaction.json').read_text()), {'harnesses': {'claude': {'enabled': True}}})
+        self.assertEqual(json.loads((self.root / 'plugin-settings' / 'compaction.json').read_text()),
+                         {'schema': 2, 'harnesses': {'claude': {'enabled': True}}})
         saved = command.save_settings(self.root, {'default': {'scheduler': 'uniform', 'budget': 0},
                                                     'harnesses': {'claude': {'enabled': True}}})
         self.assertEqual(saved['default'], {'scheduler': 'uniform', 'budget': 0})
@@ -730,7 +747,7 @@ class DashboardDataTest(Fixture):
 
 class InstallTest(Fixture):
     def test_install_streams_the_compacted_conversation_for_the_hook(self):
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {
+        configure(self.root, {'harnesses': {'claude': {
             'enabled': True, 'builder': {'rate_limit': {'wait_seconds': {'first': 0.01, 'max': 0.01}}}}}})
         r = Rows()
         for index in range(4):

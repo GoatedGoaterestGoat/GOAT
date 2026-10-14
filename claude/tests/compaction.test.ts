@@ -89,6 +89,16 @@ describe('session.compact', () => {
     expect(w.toasts.at(-1)).toBe('mv2 compaction: Could not build 1 summary tree(s): turn abc: refused')
   })
 
+  test('an install that is unavailable (settings not converted yet) hands this compaction to Claude', async ($, on) => {
+    const reason = 'compaction.json has not been converted: run mv2 plugins migrate'
+    const w = world(on, [{ event: 'unavailable', message: reason }])
+    const result = await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(result).toEqual({ messages: [{ role: 'user', text: 'Claude summary', toolUses: [] }] })
+    expect(w.core).toEqual(['manual'])
+    expect(w.logs).toContain(`mv2 compaction: ${reason}; Claude compacts this time`)
+    expect(w.toasts).toEqual([])
+  })
+
   const broken: [string, object[], number | null, string][] = [
     ['a stopped process', [], null, 'the compaction process stopped'],
     ['a short stream', [{ event: 'message', message: built }, { event: 'result', count: 2, install_id: 'i' }], 0,

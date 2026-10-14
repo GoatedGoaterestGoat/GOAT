@@ -95,7 +95,7 @@ class Events:
 class SettingsTest(BaseTest):
     def setUp(self):
         super().setUp()
-        # These test compaction.json (schema 1) unless they write the plugin's file; the template ships the latter.
+        # These start without a settings file; the template ships one.
         (self.root / config.SETTINGS).unlink(missing_ok=True)
 
     def test_without_a_settings_file_the_defaults_apply_and_the_plugin_switch_decides(self):
@@ -108,13 +108,18 @@ class SettingsTest(BaseTest):
         built = config.load(self.root).for_harness('x', {'model': 'm', 'fallback_model': 'f', 'effort': 'e', 'own': 1}).builder
         self.assertEqual((built.model, built.fallback_model, built.effort, built.options), ('m', 'f', 'e', {'own': 1}))
 
-    def test_plugin_settings_are_schema_2_and_win_over_an_unmigrated_compaction_json(self):
-        write(self.root / 'compaction.json', {'enabled': False, 'default': {'budget': 7}})
-        self.assertEqual(config.path(self.root), self.root / 'compaction.json')  # read until it is migrated
-        self.assertFalse(config.load(self.root).for_harness('claude').enabled)
+    def test_an_unconverted_compaction_json_fails_closed_and_plugin_settings_win(self):
+        # mv2 converts compaction.json (mv2 plugins migrate, or on first use); until then nothing reads defaults in
+        # place of the real settings.
+        write(self.root / 'compaction.json', {'enabled': True, 'default': {'budget': 7}})
+        self.assertTrue(config.not_converted(self.root))
+        self.assertEqual(config.path(self.root), self.root / 'plugin-settings' / 'compaction.json')
+        with self.assertRaisesRegex(config.NotConverted, 'compaction.json has not been converted: run mv2 plugins migrate'):
+            config.load(self.root)
         write(self.root / 'plugin-settings' / 'compaction.json',
               {'schema': 2, 'default': {'budget': 9}, 'harnesses': {'codex': {'enabled': False}}})
-        loaded = config.load(self.root)
+        loaded = config.load(self.root)  # compaction.json is never read
+        self.assertFalse(config.not_converted(self.root))
         self.assertEqual((config.path(self.root).parent.name, loaded.schema), ('plugin-settings', 2))
         self.assertEqual((loaded.for_harness('claude').enabled, loaded.for_harness('claude').default.budget), (True, 9))
         self.assertFalse(loaded.for_harness('codex').enabled)  # one harness opted out
@@ -124,9 +129,8 @@ class SettingsTest(BaseTest):
         with self.assertRaisesRegex(ValueError, 'Unsupported'):
             config.parse({'schema': 3})
 
-    def test_saving_writes_where_the_settings_are(self):
+    def test_saving_writes_the_plugins_settings_and_never_hides_an_unconverted_file(self):
         command = compaction('command')
-        (self.root / 'compaction.json').unlink(missing_ok=True)
         command.save_settings(self.root, {'default': {'budget': 5}})
         written = json.loads((self.root / 'plugin-settings' / 'compaction.json').read_text())
         self.assertEqual(written, {'schema': 2, 'default': {'budget': 5}})
@@ -134,9 +138,10 @@ class SettingsTest(BaseTest):
             command.save_settings(self.root, {'enabled': True})
         write(self.root / 'compaction.json', {'enabled': True})
         (self.root / 'plugin-settings' / 'compaction.json').unlink()
-        command.save_settings(self.root, {'enabled': True, 'default': {'budget': 6}})  # an unmigrated file stays one
-        self.assertEqual(json.loads((self.root / 'compaction.json').read_text())['default'], {'budget': 6})
+        with self.assertRaisesRegex(ValueError, 'has not been converted'):
+            command.save_settings(self.root, {'default': {'budget': 6}})  # it would hide compaction.json for good
         self.assertFalse((self.root / 'plugin-settings' / 'compaction.json').exists())
+        self.assertIn('has not been converted', command.overview(self.root)['problem'])
 
     def test_the_templates_ship_the_plugins_settings_and_development_turns_it_on(self):
         ClaudeCompaction = compaction('sources.claude').ClaudeCompaction
@@ -155,17 +160,18 @@ class SettingsTest(BaseTest):
                 self.assertEqual(plugins_config.load(templates / name).enabled.get('compaction', False), on)
 
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
-        write(self.root / 'compaction.json', {
-            'schema': 1, 'enabled': False, 'default': {'scheduler': 'proportional', 'budget': 900},
-            'harnesses': {'claude': {'enabled': True, 'builder': {
+        write(self.root / 'plugin-settings' / 'compaction.json', {
+            'schema': 2, 'default': {'scheduler': 'proportional', 'budget': 900},
+            'harnesses': {'claude': {'builder': {
                               'effort': 'high', 'claude_max_retries': 5,
                               'rate_limit': {'retries': 4, 'wait_seconds': {'first': 5, 'max': 60}}}},
-                          'codex': {'default': {'scheduler': 'uniform', 'budget': 10}, 'builder': {'model': 'gpt-x'}}}})
+                          'codex': {'enabled': False, 'default': {'scheduler': 'uniform', 'budget': 10},
+                                    'builder': {'model': 'gpt-x'}}}})
         loaded = config.load(self.root)
         claude = loaded.for_harness('claude', {'model': 'sonnet', 'effort': 'medium', 'claude_max_retries': 3})
         codex = loaded.for_harness('codex', {'model': 'codex-default', 'effort': 'medium'})
         pi = loaded.for_harness('pi')
-        self.assertEqual([claude.enabled, codex.enabled, pi.enabled], [True, False, False])
+        self.assertEqual([claude.enabled, codex.enabled, pi.enabled], [True, False, True])  # codex opted out
         self.assertEqual((claude.builder.model, claude.builder.effort, claude.builder.options),
                          ('sonnet', 'high', {'claude_max_retries': 5}))
         self.assertEqual((claude.builder.rate_limit.retries, claude.builder.rate_limit.first,
@@ -188,9 +194,8 @@ class SettingsTest(BaseTest):
                  ({'colour': 'red'}, 'Unknown')]
         for value, expected in cases:
             with self.subTest(value=value):
-                write(self.root / 'compaction.json', value)
                 with self.assertRaisesRegex(ValueError, expected):
-                    config.load(self.root)
+                    config.parse(value)  # what every settings file and every conversion goes through
 
     def test_an_agent_follows_the_default_until_given_its_own_scheduler(self):
         agent = self.root / 'state/agents/a'
@@ -547,6 +552,27 @@ class EntryPointTest(BaseTest):
                                    config.Builder(background=background, rate_limit=FAST.rate_limit))
         agent = pipeline.Agent(self.root, self.directory, 'fake', settings, source)
         return patch.object(entry, '_agent', return_value=agent)
+
+    def test_an_unconverted_compaction_json_hands_compaction_to_the_harness(self):
+        # A session launched with the guard, in a universe whose compaction.json mv2 has not converted yet:
+        # never the defaults in place of its real settings, and never a blocked /compact either.
+        (self.root / config.SETTINGS).unlink(missing_ok=True)
+        write(self.root / 'compaction.json', {'enabled': True})
+        unconverted = patch.object(entry, '_agent', side_effect=config.NotConverted(config.NOT_CONVERTED))
+        events = Events()
+        with unconverted:
+            self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 0)
+        self.assertEqual(events.items, [{'event': 'unavailable', 'message': config.NOT_CONVERTED}])
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()) as err:
+            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 0)  # the harness compacts on its own
+        self.assertIn('has not been converted', err.getvalue())
+        with unconverted, patch('sys.stdout', new=io.StringIO()) as out:
+            self.assertEqual(entry.main(['status', '--agent-dir', str(self.directory)]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {'event': 'status', 'enabled': False, 'problem': config.NOT_CONVERTED})
+        # Once converted, the guard refuses the harness's own compaction again.
+        write(self.root / config.SETTINGS, {'schema': 2})
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 2)
 
     def test_install_streams_progress_then_messages_then_the_result(self):
         events = Events()

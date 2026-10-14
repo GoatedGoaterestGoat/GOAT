@@ -126,7 +126,7 @@ def overview(root=None):
     """The universe's compaction settings as written and in effect, its harnesses and its agents."""
     root = support.MV.universe(root).path
     path = settings_file.path(root)
-    written, problem = {}, None
+    written, problem = {}, settings_file.NOT_CONVERTED if settings_file.not_converted(root) else None
     if path.exists():
         try:
             written = json.loads(path.read_text())
@@ -135,7 +135,7 @@ def overview(root=None):
         except (OSError, ValueError) as error:
             problem = f'{path}: {error}'
     try:
-        loaded = settings_file.parse(written if path.exists() else settings_file.blank(path))
+        loaded = settings_file.parse(written if path.exists() else {'schema': 2})
     except ValueError as error:
         loaded, problem = settings_file.Config(), problem or f'{path}: {error}'
     families = _harnesses(root)
@@ -172,17 +172,19 @@ def overview(root=None):
 
 
 def save_settings(root=None, value=None):
-    """Write the settings file once the whole file and every harness's own checks accept it; returns the new overview.
+    """Write plugin-settings/compaction.json once the whole file and every harness's own checks accept it.
 
-    It goes where the universe's settings are (settings_file.path): an unmigrated
-    compaction.json stays one; plugin-settings/compaction.json is schema 2.
+    Returns the new overview. Refused while a pre-plugin compaction.json waits to
+    be converted: settings written now would hide it for good.
     """
     root = support.MV.universe(root).path
+    if settings_file.not_converted(root):
+        raise ValueError(settings_file.NOT_CONVERTED)
     path = settings_file.path(root)
-    if not settings_file.legacy(path) and isinstance(value, dict) and 'schema' not in value:
+    if isinstance(value, dict) and 'schema' not in value:
         value = {'schema': 2, **value}
     loaded = settings_file.parse(value)
-    if not settings_file.legacy(path) and loaded.schema != 2:
+    if loaded.schema != 2:
         raise ValueError(f'{path} holds schema 2 settings')
     for name, family in _harnesses(root).items():
         problem = support.state(root, name, family, loaded)[1]

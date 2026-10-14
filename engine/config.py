@@ -39,8 +39,10 @@ import re
 from multiverse.plugins.api import files
 
 SETTINGS = 'plugin-settings/compaction.json'  # the plugin's settings (schema 2)
-LEGACY = 'compaction.json'                    # the pre-plugin file (schema 1), read until it is migrated
-FILE = LEGACY
+# The pre-plugin file (schema 1). mv2 converts it to SETTINGS (`mv2 plugins migrate`, and on first use);
+# this plugin reads it only through that conversion (plugin.migrate).
+LEGACY = 'compaction.json'
+NOT_CONVERTED = f'{LEGACY} has not been converted: run mv2 plugins migrate'
 # Each scheduler and the parameters it takes besides `budget`.
 SCHEDULERS = {'last_k_raw': ('k',), 'proportional': (), 'uniform': (), 'recency_boosted': ('recency_ratio', 'recency_half_life')}
 IMAGE_MODES = ('budget_fit', 'keep_all', 'drop_all')
@@ -329,30 +331,31 @@ def parse(value) -> Config:
     return config
 
 
+class NotConverted(ValueError):
+    """The universe still has its pre-plugin compaction.json and no plugin-settings/compaction.json."""
+
+
 def path(root) -> Path:
-    """The universe's settings file: plugin-settings/compaction.json, or compaction.json until it is migrated.
-
-    Settings written to a universe that has neither go to the former.
-    """
-    settings, legacy = Path(root) / SETTINGS, Path(root) / LEGACY
-    return legacy if legacy.exists() and not settings.exists() else settings
+    """The universe's settings file, plugin-settings/compaction.json."""
+    return Path(root) / SETTINGS
 
 
-def legacy(file) -> bool:
-    """Whether a settings file is the pre-plugin compaction.json at a universe's root."""
-    return Path(file).parent.name != Path(SETTINGS).parent.name
-
-
-def blank(file) -> dict:
-    """What a missing settings file means: the defaults of plugin-settings/compaction.json."""
-    return {} if legacy(file) else {'schema': 2}
+def not_converted(root) -> bool:
+    """Whether the universe still has its pre-plugin compaction.json and no settings file yet."""
+    return (Path(root) / LEGACY).is_file() and not (Path(root) / SETTINGS).exists()
 
 
 def load(root) -> Config:
-    """The universe's settings (see path); a missing file means the defaults."""
+    """The universe's settings; a missing file means the defaults.
+
+    It fails closed (NotConverted) while a pre-plugin compaction.json waits to be
+    converted: never the defaults in place of that universe's real settings.
+    """
+    if not_converted(root):
+        raise NotConverted(NOT_CONVERTED)
     file = path(root)
     try:
-        return parse(json.loads(file.read_text()) if file.exists() else blank(file))
+        return parse(json.loads(file.read_text()) if file.exists() else {'schema': 2})
     except ValueError as error:
         raise ValueError(f'{file}: {error}') from error
 

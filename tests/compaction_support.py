@@ -30,6 +30,19 @@ from multiverse.plugins.testing import CLEARED, plugin_module  # noqa: E402
 from multiverse.universe import templates  # noqa: E402
 
 
+def configure(root, value):
+    """Set compaction up as a converted universe has it: plugins.json's switch and plugin-settings/compaction.json.
+
+    A pre-plugin style value's top-level `enabled` becomes the switch, as `mv2 plugins migrate` makes it.
+    """
+    from multiverse.plugins import config as plugins_config
+    from multiverse.store import write
+    value = dict(value)
+    plugins_config.set_enabled(root, 'compaction', bool(value.pop('enabled', True)))
+    value.pop('schema', None)
+    write(Path(root) / 'plugin-settings' / 'compaction.json', {'schema': 2, **value})
+
+
 def plugin_path():
     """The environment that makes mv2 find this plugin first."""
     return {'MV2_PLUGIN_PATH': str(PLUGIN)}

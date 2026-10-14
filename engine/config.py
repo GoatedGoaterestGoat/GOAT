@@ -23,10 +23,10 @@ checks them (CompactionSource.builder_defaults and check_builder); the other
 fields mean the same for every harness. Every field is optional, and a
 missing file means the defaults.
 
-Until `mv2 plugins migrate` converts it, a universe's pre-plugin
-`compaction.json` (schema 1) is read in its place, as it always was: its
-top-level `enabled` (off by default) and `harnesses.<name>.enabled` decide
-which harnesses compact.
+A universe's pre-plugin `compaction.json` (schema 1) is never read here: mv2
+converts it (on first use, or with `mv2 plugins migrate --apply`, through
+plugin.migrate), and until then compaction fails closed in that universe
+(NotConverted).
 
 An agent may have its own scheduler in `state/agents/<id>/compaction/config.json`;
 without one it follows its harness's default as it is now.

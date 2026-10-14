@@ -67,11 +67,11 @@ def claude_builder(**changes):
     return replace(config.Config().for_harness('claude', ClaudeCompaction.builder_defaults).builder, **changes)
 
 
-def compaction_capability(session):
-    """The `compaction` capability as `mv2 capabilities` reports it: the bundled plugin answers it, where it is on."""
+def compaction_capability(session, runtime=None):
+    """The `compaction` capability as `mv2 capabilities` reports it (with the launch's runtime record, if given)."""
     from multiverse.harnesses.types import Capability
     from multiverse.plugins import harness as plugin_harness
-    found = plugin_harness.capabilities(plugin_harness.session_info(session, 'claude'), set())
+    found = plugin_harness.capabilities(plugin_harness.session_info(session, 'claude', runtime), set())
     return Capability(*found['compaction']) if 'compaction' in found else None
 
 
@@ -621,12 +621,41 @@ class AdapterTest(Fixture):
         fell_back = replace(session, state='running', native_mode={'fallback_reason': 'Launched without compaction: x'})
         capability = compaction_capability(fell_back)
         self.assertEqual((capability.state, 'restart' in capability.reason), ('error', True))
+        # A running launch is judged by compaction's own entry in its plugins record: its fallback note can hold
+        # another plugin's problem or the harness's own note (a resume started fresh).
+        loaded = {'plugins': {'plugins': {'compaction': {'state': 'loaded',
+                                                         'added': ['claude_plugin_dirs', 'claude_settings', 'environment']}}}}
+        for note in ('No saved Claude conversation for this session; started it fresh under the same session ID',
+                     'plugin notes was left out: its settings cannot be used: x'):
+            noted = replace(session, state='running', native_mode={'fallback_reason': note})
+            self.assertEqual(compaction_capability(noted, loaded).state, 'supported')
+        without = {'plugins': {'plugins': {'compaction': {'state': 'loaded', 'added': ['claude_plugin_dirs'],
+                                                          'problem': 'Launched without compaction: not converted'}}}}
+        capability = compaction_capability(replace(session, state='running'), without)
+        self.assertEqual(capability.state, 'error')
+        self.assertIn('Launched without compaction: not converted; restart', capability.reason)
+        capability = compaction_capability(replace(session, state='running'), {'plugins': {'plugins': {}}})
+        self.assertIn('was not on when this session launched', capability.reason)
         configure(self.root, {'harnesses': {'claude': {'enabled': False}}})
         self.assertEqual(compaction_capability(session).state, 'unavailable')
         write(self.root / 'harnesses/claude/harness.json', {'schema': 2, 'adapter': 'claude', 'settings': {'inbox_bridge': False}})
         capability = compaction_capability(session)
         self.assertEqual(capability.state, 'unavailable')
         self.assertIn('inbox_bridge', capability.reason)
+
+    def test_only_a_deliberate_refusal_of_the_guard_blocks_claudes_compaction(self):
+        # Exit 2 means the guard refuses; the runner's own failures (the plugin missing, off or broken) exit 1 and
+        # must let Claude compact, so a subagent's compaction is never blocked by a plugin that cannot load.
+        import subprocess
+        guard = compaction('plugin').GUARD
+        fake = self.work / 'fake-python'
+        fake.write_text('#!/bin/sh\nexit "$FAKE_EXIT"\n')
+        fake.chmod(0o755)
+        for code, expected in ((0, 0), (1, 0), (2, 2), (3, 0)):
+            with self.subTest(code=code):
+                result = subprocess.run(['sh', '-c', guard], input='{}', capture_output=True, text=True,
+                                        env={**os.environ, 'MV2_PYTHON': str(fake), 'FAKE_EXIT': str(code)})
+                self.assertEqual(result.returncode, expected)
 
     def test_the_claude_directorys_hidden_manifest_is_packaged(self):
         # Without its hidden .claude-plugin/plugin.json a pip-installed copy's Claude directory is refused, while the
@@ -639,6 +668,31 @@ class AdapterTest(Fixture):
         manifest = PurePosixPath('claude/.claude-plugin/plugin.json')
         self.assertTrue((PLUGIN / manifest).is_file())
         self.assertTrue(any(manifest.match(pattern) for pattern in patterns if '**' not in pattern))
+
+    def test_converting_keeps_every_harness_exactly_as_the_old_file_resolved_it(self):
+        # Never a harness turned on or off: with the development template's old file (top-level off, claude on),
+        # another Claude harness such as claude-opus must stay off and spend no tokens on background trees.
+        plugin = compaction('plugin')
+        claude = json.loads((self.root / 'harnesses/claude/harness.json').read_text())
+        write(self.root / 'harnesses/claude-opus/harness.json', claude)
+        defaults = compaction('sources.claude').BUILDER_DEFAULTS
+        olds = [{'schema': 1, 'enabled': False, 'harnesses': {'claude': {'enabled': True}}},
+                {'enabled': True},
+                {'enabled': True, 'harnesses': {'claude-opus': {'enabled': False}}},
+                {},
+                {'schema': 1, 'enabled': False, 'default': {'budget': 5}},
+                {'enabled': True, 'default': {'scheduler': 'proportional', 'budget': 900},
+                 'harnesses': {'claude': {'default': {'budget': 10}, 'builder': {'effort': 'high', 'claude_max_retries': 5}},
+                               'claude-opus': {'enabled': False, 'builder': {'model': 'opus'}}}},
+                {'enabled': False, 'harnesses': {'gone': {'enabled': True}}}]
+        for old in olds:
+            with self.subTest(old=old), patch.dict(os.environ, {'MV2_UNIVERSE': str(self.root)}):
+                new, on = plugin.migrate(old, 'legacy')
+                before, after = config.parse(old), config.parse(new)
+                for harness in ('claude', 'claude-opus', *before.harnesses):
+                    was, now = before.for_harness(harness, defaults), after.for_harness(harness, defaults)
+                    self.assertEqual(was.enabled, on and now.enabled, harness)
+                    self.assertEqual((was.default, was.builder), (now.default, now.builder), harness)
 
     def test_mv2_plugins_migrate_turns_compaction_json_into_the_plugins_settings(self):
         from multiverse import plugins
@@ -654,8 +708,9 @@ class AdapterTest(Fixture):
         self.assertFalse((self.root / 'compaction.json').exists())
         self.assertTrue(Path(done['backup']).is_file())
         written = read(self.root / 'plugin-settings' / 'compaction.json')
-        self.assertEqual(written, {'schema': 2, 'default': old['default'],
-                                   'harnesses': {'claude': {'default': {'budget': 200000}, 'builder': {'effort': 'high'}}}})
+        self.assertEqual(written, {'schema': 2, 'default': old['default'],  # every harness's switch written out
+                                   'harnesses': {'claude': {'enabled': True, 'default': {'budget': 200000},
+                                                            'builder': {'effort': 'high'}}}})
         self.assertIs(read(self.root / 'plugins.json')['enabled']['compaction'], True)
         self.assertEqual(config.load(self.root).for_harness('claude', BUILDER_DEFAULTS), before)  # nothing changed
         # Still on, now through plugins.json: the launch still gets the guard.

@@ -119,10 +119,13 @@ which harnesses compact. mv2 converts it once, the first time an `mv2` command
 or a plugin helper runs in that universe (or `mv2 update` runs, or `mv2 plugins
 migrate --apply`), with a one-line notice: the plugin is turned on in
 `plugins.json` where the old file left compaction on for some harness;
-`plugin-settings/compaction.json` gets everything but `enabled` (keeping
-`harnesses.<name>.enabled: false` for a harness that was off while another was
-on); and the old file goes to the universe's trash. A harness the old file did
-not name follows the plugin's switch from then on. The plugin itself never
+`plugin-settings/compaction.json` keeps everything else, and writes out
+`harnesses.<name>.enabled` for every harness the old file names and every
+harness of the universe that can compact, as the old file resolved it (so
+converting never turns a harness on or off: with the development template's old
+file, top-level off and `claude` on, a `claude-opus` harness stays off); and the
+old file goes to the universe's trash. A harness added later follows the
+plugin's switch. The plugin itself never
 reads `compaction.json`. Until it is converted (a conversion that failed, say,
 because the file is invalid), compaction fails closed in that universe: a launch
 runs without it, the guard and the `/compact` hook leave that compaction to the
@@ -240,8 +243,10 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   enabled, the hook answers every main-session compaction, or skips it with the
   reason; if it ever cannot answer (the mod failed to load, the hook ran out of
   time), the `PreCompact` hook refuses Claude's own compaction with a message.
-  A subagent's own compaction is left to Claude. With the plugin off, or the
-  harness opted out, there is no guard and Claude compacts as usual.
+  It refuses only when the guard means it (exit 2): when the plugin itself is
+  missing, off or broken, Claude compacts, and a subagent's own compaction is
+  always left to Claude. With the plugin off, or the harness opted out, there is
+  no guard and Claude compacts as usual.
 - **An unusable settings file** (invalid, or builder settings Claude rejects)
   never stops a launch or resume: the session starts as if compaction were off,
   so Claude's own `/compact` works until the file is fixed and the agent

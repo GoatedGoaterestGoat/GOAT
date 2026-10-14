@@ -20,9 +20,11 @@ from . import command, support
 from .engine import actions, config
 from .support import builder_support, state
 
-# Claude's own compaction is refused unless a subagent asked for it (exit 2 blocks
-# it). Runs with the agent's Python, like the mod's reports; a missing one blocks too.
-GUARD = '"${MV2_PYTHON:-python3}" -m multiverse.plugins run compaction guard || exit 2'
+# Claude's own compaction is refused only when the guard means it: exit 2, for a session
+# whose tree compaction should answer. Any other outcome lets Claude compact, the plugin
+# being missing, off or broken included (the helper runner exits 1 for those), so a
+# subagent's own compaction is never blocked by a plugin that cannot load.
+GUARD = '"${MV2_PYTHON:-python3}" -m multiverse.plugins run compaction guard; [ $? = 2 ] && exit 2; exit 0'
 # The helper actions harness integrations run (`python -m multiverse.plugins run compaction ACTION`).
 ACTIONS = ('install', 'background', 'status', 'worker', 'guard')
 
@@ -57,10 +59,28 @@ def capability(mv, info):
         return api.Capability('error', f'{problem}; launches run without compaction')
     if not settings.enabled:
         return api.Capability('unavailable', f'Off for {info.harness} in {config.path(info.universe).relative_to(info.universe)}')
-    fallback = (info.native_mode or {}).get('fallback_reason')
-    if info.state == 'running' and fallback:
-        return api.Capability('error', f'{fallback}; restart the agent to use compaction')
+    if info.state == 'running':
+        why = _not_in_launch(info)
+        if why:
+            return api.Capability('error', f'{why}; restart the agent to use compaction')
     return api.Capability('supported', mechanism='claude-mod-session-compact')
+
+
+def _not_in_launch(info):
+    """Why the running launch has no tree compaction, from compaction's own entry in its plugins record, or None.
+
+    Its fallback note can hold other plugins' problems and the harness's own notes,
+    so it is read only for a launch recorded before plugins were.
+    """
+    record = info.plugins.get('plugins') if isinstance(info.plugins, dict) else None
+    if not isinstance(record, dict):
+        return (info.native_mode or {}).get('fallback_reason')
+    mine = record.get('compaction')
+    if not isinstance(mine, dict):
+        return 'compaction was not on when this session launched'
+    if 'claude_settings' in (mine.get('added') or []):
+        return None
+    return mine.get('problem') or mine.get('reason') or 'compaction was not on when this session launched'
 
 
 _compactions = {}
@@ -167,30 +187,36 @@ def check_settings(mv, settings, root):
 def migrate(data, source):
     """compaction.json (schema 1) as plugin-settings/compaction.json, and whether the plugin is on.
 
-    It is on where the old file left compaction on for some harness; the
-    settings keep everything but `enabled`, except `harnesses.<name>.enabled:
-    false` for a harness that was off while another was on. A harness the old
-    file did not name follows the plugin's switch from now on.
+    Converting never turns a harness on or off. Every harness the old file names,
+    and every harness of the universe being converted that can compact, gets
+    `harnesses.<name>.enabled` written out as the old file resolved it (its
+    `harnesses.<name>.enabled`, else its top-level `enabled`, off by default).
+    The plugin is on where that leaves compaction on for some harness. Everything
+    else but `enabled` is kept as it was. A harness added later follows the
+    plugin's switch.
     """
     if source != 'legacy':
         raise ValueError(f'no migration from compaction settings version {source}')
     old = config.parse(data)
-    names = sorted({'claude', *old.harnesses})
+    names = sorted({'claude', *old.harnesses, *_universe_harnesses()})
     enabled = {name: old.for_harness(name).enabled for name in names}
     on = any(enabled.values())
     settings = {'schema': 2}
     if 'default' in data:
         settings['default'] = data['default']
-    harnesses = {}
-    for name, section in (data.get('harnesses') or {}).items():
-        kept = {key: value for key, value in section.items() if key != 'enabled'}
-        if on and not enabled[name]:
-            kept = {'enabled': False, **kept}
-        if kept:
-            harnesses[name] = kept
-    if harnesses:
-        settings['harnesses'] = harnesses
+    sections = data.get('harnesses') or {}
+    settings['harnesses'] = {name: {'enabled': enabled[name], **{key: value for key, value in (sections.get(name) or {}).items()
+                                                                  if key != 'enabled'}}
+                             for name in names}
     return settings, on
+
+
+def _universe_harnesses():
+    """The harnesses that can compact in the universe being converted (mv2 sets it as the current one)."""
+    try:
+        return list(command._harnesses(support.MV.universe().path))
+    except Exception:  # no universe here: the old file's own names still get their switch
+        return []
 
 
 def register(mv: api.Plugin):

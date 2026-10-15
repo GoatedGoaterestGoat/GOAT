@@ -6,8 +6,10 @@ compaction source), support.py (which harnesses it supports), command.py
 (`mv2 compaction`), screens.py (its settings under the dashboard's P) and
 claude/ (its Claude plugin, which answers /compact). register() wires them to
 mv2 and keeps the API object in support.MV; nothing here imports mv2 beyond
-multiverse.plugins.api and multiverse.plugins.ui. Until a universe is migrated, its compaction.json (the manifest's
-settings.legacy) keeps the plugin on there.
+multiverse.plugins.api and multiverse.plugins.ui. A universe's pre-plugin
+compaction.json (the manifest's settings.legacy) is converted on first use
+(migrate() below); until then the plugin fails closed and Claude compacts
+natively.
 """
 from datetime import datetime
 import json
@@ -30,10 +32,11 @@ ACTIONS = ('install', 'background', 'status', 'worker', 'guard')
 
 
 def launch(info):
-    """A bridged Claude launch: the mod's switch and the guard while compaction is on, or why it is not.
+    """A bridged Claude launch: MV2_COMPACTION and the guard while compaction is on, or why it is not.
 
-    An unusable compaction.json never stops a launch: it runs without
-    compaction, without the guard, and says why. A plain launch has no mod.
+    Unusable settings, or a compaction.json not converted yet, never stop a
+    launch: it runs without compaction, without the guard, and says why. A
+    plain launch has no mod.
     """
     if info.universe is None or not info.bridge:
         return None
@@ -161,7 +164,7 @@ def usage(info, value):
 
 
 def doctor(mv, universe):
-    """Why this universe's compaction.json cannot be used, by the file or by a harness that compacts."""
+    """Why this universe's compaction settings cannot be used, by the file or by a harness that compacts."""
     root = universe.path
     try:
         config.load(root)

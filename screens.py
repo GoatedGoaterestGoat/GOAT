@@ -112,7 +112,7 @@ def builder_fields(entry, data):
 
 
 def sections(overview):
-    """[(title, fields)] for a universe's compaction.json, from the overview."""
+    """[(title, fields)] for a universe's plugin-settings/compaction.json, from the overview."""
     data = overview.get('file') or {}
     shared = [field('shared.enabled', ('enabled',), 'enabled', 'choice', data, options=((None, 'default: false'), *BOOL_OPTIONS))]
     shared += scheduler_fields('shared', ('default',), data, config.Schedule().settings())
@@ -256,7 +256,7 @@ class CompactionScreen(SchedulerScreen):
         self.fields, self.rows, self.widgets = [], {}, {}
         problem = overview.get('problem')
         self.query_one("#compaction-problem").display = bool(problem)
-        self.query_one("#compaction-problem", Static).update(f"compaction.json cannot be used: {problem}" if problem else "")
+        self.query_one("#compaction-problem", Static).update(f"The compaction settings cannot be used: {problem}" if problem else "")
         widgets = []
         for title, items in sections(overview):
             widgets.append(Static(title, classes="csection", markup=False))

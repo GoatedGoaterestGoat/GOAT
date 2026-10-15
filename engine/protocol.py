@@ -1,18 +1,21 @@
 """What a harness provides so its sessions can use tree compaction.
 
-A harness adapter that supports compaction has a `compaction(session)` method
-returning a CompactionSource for that exact session, and may have
-`compaction_state(root)`: its settings, or why the universe's compaction.json
-cannot be used, for its launches, capabilities and `mv2 doctor`. The generic code in this
-package calls only the methods below; reading a native transcript, running a
-model and installing the result stay in the harness's own package.
+A harness supports tree compaction by implementing CompactionSource for its
+sessions; support.SOURCES maps the harness family to that implementation
+(Claude: sources/claude). The generic code in engine/ calls only the members
+below; reading a native transcript, running a model and installing the result
+stay in the harness's own source.
 
-A harness integration drives three entry points (`python -m multiverse.compaction`):
-`install` when the session compacts, `background --turn-ended MARKER` when a
-turn ends, and `guard` to refuse the harness's own compaction. After an
-install, the harness must be able to tell the rows it added from the
-conversation (`turns()` leaves them out); each install's payload is kept in the
-agent's compaction directory for that.
+The rest of a harness's integration goes through the plugin API. Its launches
+get the plugin's harness directory from the manifest (Claude: claude/) and
+plugin.py's launch contribution (Claude: MV2_COMPACTION=1 and a PreCompact
+guard). That harness side runs the helper actions
+(`python -m multiverse.plugins run compaction ACTION`): `install` when the
+session compacts, `background --turn-ended MARKER` when a turn ends, `status`
+for the status-line item, and `guard` to refuse the harness's own compaction
+while tree compaction is on. After an install, the harness must be able to
+tell the rows it added from the conversation (`turns()` leaves them out); each
+install's payload is kept in the agent's compaction directory for that.
 """
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -54,7 +57,7 @@ class CompactionSource(Protocol):
     # Whether render() can deliver prompt images; when it cannot, every prompt's
     # images are left out and the budget spends nothing on them.
     keeps_images: bool
-    # This harness's builder settings where compaction.json gives none, in the
+    # This harness's builder settings where the settings file gives none, in the
     # file's shape: its model, fallback model and effort, and its own options.
     builder_defaults: dict
 

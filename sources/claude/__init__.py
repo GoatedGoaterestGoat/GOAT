@@ -32,7 +32,7 @@ class TranscriptError(ValueError):
 
 # Claude Code's --effort levels.
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
-# Claude's builder settings where compaction.json gives none. Sonnet 5.5 builds;
+# Claude's builder settings where the settings file gives none. Sonnet 5.5 builds;
 # Sonnet 4.6 (which refused nothing in testing but builds nearly flat trees)
 # takes over a turn Sonnet 5.5 still refuses. claude_max_retries is Claude
 # Code's own quick retries inside each call (CLAUDE_CODE_MAX_RETRIES), before ours.

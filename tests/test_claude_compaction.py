@@ -555,7 +555,6 @@ class AdapterTest(Fixture):
         off = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertNotIn('hooks', self.settings(off))
         self.assertNotIn('MV2_COMPACTION', off.environment)
-        self.assertNotIn('MV2_COMPACTION_PLUGIN', off.environment)
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         on = self.adapter.spawn(LaunchContext('spawn', self.values()))
         hooks = self.settings(on)['hooks']['PreCompact'][0]['hooks'][0]
@@ -565,10 +564,10 @@ class AdapterTest(Fixture):
         # The bundled compaction plugin contributes it; compaction.json alone turns the plugin on.
         self.assertEqual(on.plugins['plugins']['compaction']['state'], 'loaded')
         self.assertEqual(on.plugins['plugins']['compaction']['added'], ['claude_plugin_dirs', 'claude_settings', 'environment'])
-        # Its own Claude directory answers /compact; the mod's transition copy stands aside.
+        # Its own Claude directory answers /compact (the mod has no copy of the hooks any more, so no switch tells it apart).
         directories = [on.argv[i + 1] for i, value in enumerate(on.argv) if value == '--plugin-dir']
         self.assertIn((PLUGIN / 'claude').resolve(), [Path(directory).resolve() for directory in directories])
-        self.assertEqual(on.environment['MV2_COMPACTION_PLUGIN'], '1')
+        self.assertNotIn('MV2_COMPACTION_PLUGIN', on.environment)
         # Its status-line item, which the mod reads from status-items/compaction.txt.
         self.assertIn({'name': 'compaction', 'plugin': 'compaction', 'claude': True, 'tmux': False}, on.plugins['status_items'])
         configure(self.root, {'enabled': True, 'harnesses': {'claude': {'enabled': False}}})

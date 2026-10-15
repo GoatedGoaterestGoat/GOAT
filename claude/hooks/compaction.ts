@@ -2,9 +2,7 @@ import type { EngineInterface, On, SessionCompactResult, SessionMessage } from '
 
 // The compaction plugin's Claude side: its own Claude plugin, loaded by every
 // bridged Claude launch where the compaction plugin is on. The launch sets
-// MV2_COMPACTION=1 (compaction enabled for this harness) and
-// MV2_COMPACTION_PLUGIN=1 (so the multiverse mod's copy of these hooks, kept for
-// launches from before this directory existed, stands aside).
+// MV2_COMPACTION=1 when compaction is enabled for this harness.
 //
 // Multiverse tree compaction for this session, when its universe enables it
 // for the Claude harness (the launch sets MV2_COMPACTION=1).

@@ -44,9 +44,7 @@ def launch(info):
     if settings is None or not settings.enabled:
         _clear_item(info)
         return None
-    # MV2_COMPACTION_PLUGIN: this launch loads the plugin's own Claude directory (claude/), so the
-    # multiverse mod's transition copy of the hooks stands aside.
-    return api.Contribution(environment={'MV2_COMPACTION': '1', 'MV2_COMPACTION_PLUGIN': '1'},
+    return api.Contribution(environment={'MV2_COMPACTION': '1'},
                             claude_settings={'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': GUARD}]}]}})
 
 

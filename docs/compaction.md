@@ -122,8 +122,8 @@ migrate --apply`), with a one-line notice: the plugin is turned on in
 `plugin-settings/compaction.json` keeps everything else, and writes out
 `harnesses.<name>.enabled` for every harness the old file names and every
 harness of the universe that can compact, as the old file resolved it (so
-converting never turns a harness on or off: with the development template's old
-file, top-level off and `claude` on, a `claude-opus` harness stays off); and the
+converting never turns a harness on or off: with an old file of top-level off
+and `claude` on, a `claude-opus` harness stays off); and the
 old file goes to the universe's trash. A harness added later follows the
 plugin's switch. The plugin itself never
 reads `compaction.json`. Until it is converted (a conversion that failed, say,

@@ -1,11 +1,23 @@
 # GOAT: tree compaction for mv2
 
-The `compaction` plugin for [Multiverse 2.0](https://github.com/GoatedGoaterestGoat/multiverse-v2) (mv2).
+The `compaction` plugin for [Multiverse 2.0](https://github.com/GoatedGoaterestGoat/multiverse) (mv2).
 When an agent's context fills, mv2 answers the harness's own compaction with a
 compacted conversation built from per-turn summary trees, in place of the
 harness's single summary. Claude Code is the first harness it supports.
 [docs/compaction.md](docs/compaction.md) explains the algorithm, the settings and
 the limits.
+
+## The name
+
+GOAT stands for **Gated cOntext Adaptive Tree**:
+
+- **Gated**: compaction is gated by turn boundaries. Each turn gets a summary
+  tree of its own, and nothing is merged across turns (yet).
+- **Adaptive**: how far each turn is compacted adapts to the token budget it is
+  given. Its tree is opened from the top summary down until its share of the
+  budget is used.
+- **Tree**: each turn's summary tree, built bottom-up by merging neighbouring
+  parts of the turn into summaries.
 
 ## Using it
 

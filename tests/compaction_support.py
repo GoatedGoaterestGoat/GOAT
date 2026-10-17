@@ -69,14 +69,17 @@ def compaction(name):
 
 
 class BaseTest(unittest.TestCase):
-    """A universe of its own in a temporary directory, with this plugin found first and no agent's MV2_* variables."""
+    """A universe of its own in a temporary directory, with this plugin found first, no agent's MV2_* variables,
+    and a HOME of its own, so nothing a test reaches (plugin discovery's cache, say) writes the real ~/.multiverse."""
 
     def setUp(self):
         super().setUp()
         self.temp = tempfile.TemporaryDirectory(prefix='mv2-compaction-test-', dir='/tmp')
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name).resolve()
+        (self.work / 'home').mkdir()
         environment = {key: value for key, value in os.environ.items() if key not in CLEARED}
+        environment['HOME'] = str(self.work / 'home')
         patcher = mock.patch.dict(os.environ, {**environment, **plugin_path()}, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)

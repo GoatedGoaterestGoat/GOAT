@@ -33,7 +33,7 @@ While this repository has no hosted copy, the submodule's URL is a local path.
 Current Git refuses local submodule URLs by default, so initialize it with
 `git -c protocol.file.allow=always submodule update --init plugins/compaction`.
 
-It needs mv2 with plugin API 1.8 or later; mv2 refuses it with a reason otherwise.
+It needs mv2 with plugin API 1.11 or later; mv2 refuses it with a reason otherwise.
 
 ## Layout
 

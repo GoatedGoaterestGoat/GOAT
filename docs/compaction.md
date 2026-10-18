@@ -256,6 +256,13 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   subagent's own compaction is always left to Claude. With the plugin off, or
   the harness opted out, at launch there is no guard and Claude compacts as
   usual.
+- **Idle compaction.** Claude Code 2.1.299 and later can compact a conversation
+  of 200K tokens or more that has sat idle for about 54 minutes, before its
+  prompt cache expires (Anthropic switches this on per account). It reaches the
+  hook as an automatic compaction, so a session with tree compaction on gets a
+  tree compaction then, building any trees still missing. `"idleCompaction":
+  false` in Claude's settings, or its row in `/config`, turns it off; the plugin
+  leaves it as Claude's settings have it.
 - **An unusable settings file** (invalid, or builder settings Claude rejects)
   never stops a launch or resume: the session starts as if compaction were off,
   so Claude's own `/compact` works until the file is fixed and the agent
@@ -307,6 +314,14 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   links each boundary to the conversation before it, so later compactions read
   the whole conversation as it was. The rows an install added are told apart by
   counting them after its boundary, against the install's payload.
+- **Finding the transcript.** The reader searches every folder under Claude's
+  `projects/` for the session's file and takes the newest copy, since a resume
+  from another directory leaves one in each folder. Claude writes the newest
+  copy under the folder named after the agent's current workspace, so a folder
+  that can't be read stops compaction only when its name could be that one's:
+  the workspace's name or its real path's, or that followed by `-` (Claude's own
+  worktrees, names over 200 characters). Other unreadable folders, such as
+  another user's scratch folder or one left by `sudo claude`, are passed over.
 
 ### Limits
 

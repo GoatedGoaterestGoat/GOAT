@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import unicodedata
 
 from ...engine.store import Store, ensure
 from . import merge as merging
@@ -62,6 +63,36 @@ def check_builder(builder):
         raise ValueError('claude_max_retries must be a whole number from 0 to 15')
 
 
+def project_key(path: str) -> str:
+    """Claude's name for the project folder of a directory: the path NFC-normalized, each UTF-16 code unit that is
+    not an ASCII letter or digit replaced by "-", as Claude (Bun) does, so a character outside the BMP gives "--".
+
+    Claude cuts a name longer than 200 to its first 200 plus "-" and a hash we cannot compute (see could_hold)."""
+    units = unicodedata.normalize('NFC', path).encode('utf-16-le')
+    key = []
+    for index in range(0, len(units), 2):
+        unit = chr(units[index] | units[index + 1] << 8)
+        key.append(unit if unit.isascii() and unit.isalnum() else '-')
+    return ''.join(key)
+
+
+def could_hold(name: str, workspace: str | None) -> bool:
+    """Whether a project folder called `name` could hold a session launched in `workspace`.
+
+    Names are lossy and matched loosely, so an unrelated folder sometimes counts (a sibling `<W>-old`) but this
+    session's never fails to: the name of the workspace, or of its real path, ignoring case; or a name starting
+    with it plus "-" (Claude's own worktrees under the workspace, and the hashed form of a name over 200). With no
+    absolute workspace recorded, every folder could. The Claude adapter applies the same rule (mv2's could_hold)."""
+    if not (isinstance(workspace, str) and os.path.isabs(workspace)):
+        return True
+    folded = name.casefold()
+    for path in {workspace, os.path.realpath(workspace)}:
+        prefix = project_key(path)[:200].casefold()
+        if folded == prefix or folded.startswith(prefix + '-'):
+            return True
+    return False
+
+
 class ClaudeCompaction:
     harness = 'claude'
     keeps_images = False  # render() builds every message, and a built message holds only text
@@ -96,8 +127,9 @@ class ClaudeCompaction:
 
         It lists the folders itself: glob skips a folder it cannot search without saying so, which would read as
         "no transcript yet", or as an older copy, a history missing its latest turns. A folder that cannot be
-        searched is TranscriptError ("can't be read"): it may hold the newest copy, so nothing is built from what
-        was found."""
+        searched is TranscriptError ("can't be read") when it could be this session's (`could_hold`): Claude writes
+        the newest copy under the current workspace's folder. A folder named after another directory can hold
+        only someone else's session, or an older copy, so it is passed over."""
         projects = self.claude_home() / 'projects'
         name = f'{self.session.native_id}.jsonl'
         try:
@@ -116,7 +148,8 @@ class ClaudeCompaction:
             except FileNotFoundError:
                 continue
             except OSError as error:
-                raise TranscriptError(f"{entry.path} can't be read, and it may hold this session's newest transcript") from error
+                if could_hold(entry.name, self.session.workspace):
+                    raise TranscriptError(f"{entry.path} can't be read, and it may hold this session's newest transcript") from error
         if not found:
             raise TranscriptError(f'Claude has not written a transcript for session {self.session.native_id} yet')
         return max(found)[1]

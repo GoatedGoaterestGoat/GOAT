@@ -23,6 +23,7 @@ Leaf, Node = compaction('engine.model').Leaf, compaction('engine.model').Node
 MergeError = compaction('engine.protocol').MergeError
 Store = compaction('engine.store').Store
 ClaudeCompaction, TranscriptError = compaction('sources.claude').ClaudeCompaction, compaction('sources.claude').TranscriptError
+project_key, could_hold = compaction('sources.claude').project_key, compaction('sources.claude').could_hold
 merge, render, transcript = (compaction(f'sources.claude.{name}') for name in ('merge', 'render', 'transcript'))
 
 START = datetime(2026, 9, 1, tzinfo=timezone.utc)
@@ -177,7 +178,8 @@ class Fixture(BaseTest):
         """The Claude source as the plugin builds it: the harness and the session as the API describes them."""
         from multiverse.plugins import api
         harness = compaction('support').MV.harness_info(self.root, 'claude')
-        session = api.SessionInfo(self.root, self.agent_dir.name, 'claude', 'claude', self.session_id)
+        session = api.SessionInfo(self.root, self.agent_dir.name, 'claude', 'claude', self.session_id,
+                                  workspace=str(self.work))
         return ClaudeCompaction(harness, session)
 
     def save_payload(self, created, count, sources):
@@ -253,9 +255,16 @@ class TranscriptTest(Fixture):
         os.utime(older, (1_000_000_000, 1_000_000_000))
         r.user('second', 'p1')
         r.assistant('m1', {'type': 'text', 'text': 'answer'}, 5)
-        newer = self.config / 'projects' / '-elsewhere' / f'{self.session_id}.jsonl'
+        newer = self.config / 'projects' / project_key(str(self.work)) / f'{self.session_id}.jsonl'
         newer.parent.mkdir(parents=True)
         newer.write_text(''.join(json.dumps(row) + '\n' for row in r.rows))
+        self.assertEqual(self.source().transcript_path(), newer)
+        # Another directory's folder that can't be read (another tester's scratch folder, a root-owned folder left
+        # by `sudo claude`) cannot hold this session: it must never stop compaction.
+        unrelated = self.config / 'projects' / '-private-tmp-scratch'
+        unrelated.mkdir()
+        unrelated.chmod(0o000)
+        self.addCleanup(unrelated.chmod, 0o755)
         self.assertEqual(self.source().transcript_path(), newer)
         newer.parent.chmod(0o000)
         self.addCleanup(newer.parent.chmod, 0o755)
@@ -272,6 +281,27 @@ class TranscriptTest(Fixture):
         self.addCleanup((self.config / 'projects').chmod, 0o755)
         with self.assertRaisesRegex(TranscriptError, "can't be read"):
             self.source().transcript_path()
+
+    def test_a_folder_name_could_hold_the_session_only_as_claude_names_the_workspace_folder(self):
+        """Claude's folder naming is lossy and Bun-specific, and a wrong "no" reads an older copy as the conversation."""
+        # The table the Claude adapter tests too: Bun replaces UTF-16 code units after NFC, and past 200 units adds
+        # a hash only Bun can compute, so a long name is matched by its first 200 plus "-".
+        for path, key in (('/Users/x/proj', '-Users-x-proj'), ('/private/tmp/claude-501/-Users-x', '-private-tmp-claude-501--Users-x'),
+                          ('/w/run-2.1.289', '-w-run-2-1-289'), ('/w/caf\u00e9', '-w-caf-'), ('/w/cafe\u0301', '-w-caf-'),
+                          ('/w/\U0001F600', '-w---')):
+            with self.subTest(path=path):
+                self.assertEqual(project_key(path), key)
+        long = '/' + 'a' * 229  # 230 code units
+        for name, workspace, holds in (
+                ('-Users-x-proj', '/Users/x/proj', True), ('-users-X-PROJ', '/Users/x/proj', True),
+                ('-Users-x-proj--claude-worktrees-a', '/Users/x/proj', True),
+                ('-Users-x-proj-old', '/Users/x/proj', True),  # a sibling over-blocks: rare and safe
+                ('-Users-x-other', '/Users/x/proj', False), ('-private-tmp-scratch', '/Users/x/proj', False),
+                ('-Users-x-pro', '/Users/x/proj', False),
+                (project_key(long)[:200] + '-1x2y3z', long, True), ('-' + 'a' * 199 + 'b-1x2y3z', long, False),
+                ('-Users-x-other', None, True), ('-Users-x-other', 'relative/proj', True)):  # no usable workspace
+            with self.subTest(name=name[:40], workspace=(workspace or '')[:20]):
+                self.assertIs(could_hold(name, workspace), holds)
 
     def test_a_turn_is_completed_only_once_claude_has_stored_its_end(self):
         # Claude writes a turn's final reply and its turn_duration row after the Stop hooks ran: at the turn end

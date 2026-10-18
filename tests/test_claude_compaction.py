@@ -243,6 +243,36 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(source.completed(turns, str(int(r.clock.timestamp() * 1000) + 1))), 3)
         self.assertEqual(len(source.completed(turns, None)), 2)
 
+    def test_a_project_folder_that_cannot_be_searched_is_never_read_as_no_transcript_or_an_older_copy(self):
+        # Python's glob skips folders it cannot search, without saying so. A session resumed from another
+        # directory has a copy in each project folder; the newest is the conversation.
+        r = Rows()
+        r.user('first', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
+        older = self.write_transcript(r.rows)
+        os.utime(older, (1_000_000_000, 1_000_000_000))
+        r.user('second', 'p1')
+        r.assistant('m1', {'type': 'text', 'text': 'answer'}, 5)
+        newer = self.config / 'projects' / '-elsewhere' / f'{self.session_id}.jsonl'
+        newer.parent.mkdir(parents=True)
+        newer.write_text(''.join(json.dumps(row) + '\n' for row in r.rows))
+        self.assertEqual(self.source().transcript_path(), newer)
+        newer.parent.chmod(0o000)
+        self.addCleanup(newer.parent.chmod, 0o755)
+        with self.assertRaisesRegex(TranscriptError, "can't be read"):
+            self.source().transcript_path()  # not the older copy, a history missing turn 'second'
+        older.unlink()
+        with self.assertRaisesRegex(TranscriptError, "can't be read"):
+            self.source().transcript_path()  # not "Claude has not written a transcript yet"
+        newer.parent.chmod(0o755)
+        newer.unlink()
+        with self.assertRaisesRegex(TranscriptError, 'has not written a transcript'):
+            self.source().transcript_path()
+        (self.config / 'projects').chmod(0o000)
+        self.addCleanup((self.config / 'projects').chmod, 0o755)
+        with self.assertRaisesRegex(TranscriptError, "can't be read"):
+            self.source().transcript_path()
+
     def test_a_turn_is_completed_only_once_claude_has_stored_its_end(self):
         # Claude writes a turn's final reply and its turn_duration row after the Stop hooks ran: at the turn end
         # the turn can look like its tool call alone (one leaf, which would count as its own tree).

@@ -14,8 +14,8 @@ The mod triggers an install from the session's own `/compact`; see
 `mod/hooks/compaction.ts`.
 """
 from datetime import datetime, timezone
-import glob
 import json
+import os
 from pathlib import Path
 import subprocess
 import threading
@@ -91,11 +91,35 @@ class ClaudeCompaction:
         return Path(self.harness_info.home)
 
     def transcript_path(self) -> Path:
-        pattern = str(self.claude_home() / 'projects' / '*' / f'{self.session.native_id}.jsonl')
-        found = sorted((Path(path) for path in glob.glob(pattern)), key=lambda path: path.stat().st_mtime)
+        """The session's transcript: `projects/*/<native id>.jsonl`, the newest copy when a resume from another
+        directory left one in each project folder.
+
+        It lists the folders itself: glob skips a folder it cannot search without saying so, which would read as
+        "no transcript yet", or as an older copy, a history missing its latest turns. A folder that cannot be
+        searched is TranscriptError ("can't be read"): it may hold the newest copy, so nothing is built from what
+        was found."""
+        projects = self.claude_home() / 'projects'
+        name = f'{self.session.native_id}.jsonl'
+        try:
+            entries = list(os.scandir(projects))
+        except FileNotFoundError:
+            entries = []
+        except OSError as error:
+            raise TranscriptError(f"{projects} can't be read, so this session's transcript cannot be found") from error
+        found = []
+        for entry in entries:
+            candidate = Path(entry.path) / name
+            try:
+                if not entry.is_dir():
+                    continue
+                found.append((candidate.stat().st_mtime, candidate))
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise TranscriptError(f"{entry.path} can't be read, and it may hold this session's newest transcript") from error
         if not found:
             raise TranscriptError(f'Claude has not written a transcript for session {self.session.native_id} yet')
-        return found[-1]
+        return max(found)[1]
 
     def work_directory(self) -> Path:
         """The working directory of merge calls: a Claude project of its own."""

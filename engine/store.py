@@ -351,7 +351,8 @@ class Store:
 
     def take_native(self, event: dict) -> str | None:
         """The reason of the hand-over this compaction (the guard's event) was allowed by, used up; None when
-        there is none: another session's, another trigger's, a stale one or none at all."""
+        there is none: another session's, another trigger's, a stale one or none at all. An event that does not
+        name the session and trigger the allowance names gets None and leaves it unused."""
         path = self.directory / 'hand-over.json'
         try:
             value = read(path)
@@ -364,11 +365,10 @@ class Store:
         if not fresh:
             path.unlink(missing_ok=True)
             return None
-        session, theirs = value.get('session'), event.get('session_id')
-        if session and theirs and session != theirs:
+        # Fail closed: what the allowance names, the event must name too, the same.
+        if value.get('session') and event.get('session_id') != value['session']:
             return None
-        trigger, asked = value.get('trigger'), event.get('trigger')
-        if trigger in ('manual', 'auto') and asked in ('manual', 'auto') and trigger != asked:
+        if value.get('trigger') and event.get('trigger') != value['trigger']:
             return None
         try:
             path.unlink()

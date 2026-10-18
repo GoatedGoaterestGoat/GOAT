@@ -935,8 +935,10 @@ class InstallTest(Fixture):
         return code, events
 
     def guard(self):
+        """The guard as Claude runs it for this session's /compact (PreCompact's input)."""
+        event = {'session_id': self.session_id, 'trigger': 'manual', 'hook_event_name': 'PreCompact'}
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
-            return entry.guard('{}')
+            return entry.guard(json.dumps(event))
 
     def test_a_transcript_missing_part_of_the_session_hands_that_compaction_to_claude(self):
         """Installing from a transcript with a gap replaces the live conversation with its tail: data loss."""
@@ -1021,9 +1023,12 @@ class InstallTest(Fixture):
             self.addCleanup(folder.chmod, 0o755)
             code, events = self.install(live)
             folder.chmod(0o755)
+            item = self.agent_dir / 'status-items' / 'compaction.txt'
+            item = item.read_text() if item.exists() else ''
             self.assertEqual(code, 1)
             self.assertEqual(events[-1]['event'], 'failed', events)
             self.assertIn('install.lock', events[-1]['message'])
+            self.assertIn('/compact failed', item)  # the status line says so, though its flag can't be stored
         with self.subTest('a hand-over whose allowance cannot be written'):
             self.write_transcript([row for index, row in enumerate(r.rows) if index != 2])
             (folder / 'hand-over.json').mkdir()  # the allowance cannot be stored there
@@ -1064,6 +1069,10 @@ class InstallTest(Fixture):
         self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')
         self.assertEqual(guard({**mine, 'session_id': str(uuid4())}), 2)  # another session's compaction
         self.assertEqual(guard({**mine, 'trigger': 'auto'}), 2)  # another compaction of this session
+        for event in ({}, {'trigger': 'manual'}, {'session_id': self.session_id},
+                      {**mine, 'trigger': 'sometimes'}):  # input that names no compaction must not use it up
+            with self.subTest(event=event):
+                self.assertEqual(guard(event), 2)
         self.assertEqual(guard(mine), 0)
         self.assertEqual(guard(mine), 2)  # used up
         self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')

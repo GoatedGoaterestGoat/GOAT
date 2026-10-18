@@ -298,7 +298,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 - **Status line.** The mod's status line (`statusline.json`'s `compaction` item)
   shows completed turns that have their tree out of all completed turns,
   `trees 51/52`, with `· building` while the background builder works, turns
-  whose build failed, and a failed `/compact`. A turn is completed once Claude
+  whose build failed, and a failed `/compact` (until one succeeds; when the
+  agent's `compaction/` folder can't be written, only until the next refresh,
+  since the failure can't be stored there). A turn is completed once Claude
   has stored all its rows (its `turn_duration` row, or a later turn): the turn
   in progress never counts, nor one whose last rows are still being written.
   A turn of one leaf is its own tree; one with none needs none. "trees N/M"
@@ -329,6 +331,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   compaction ("Claude's transcript is missing part of this conversation …;
   Claude compacts this time"), and the `PreCompact` guard lets that one
   compaction through: the same session and trigger, within 30 seconds, once.
+  A check that doesn't name that session and trigger leaves the allowance
+  unused.
   Claude keeps its own history, and its summary then stands for everything
   before the gap: later compactions start from that summary and the rows Claude
   kept, as Claude resumes the session itself, so they are tree compactions

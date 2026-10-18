@@ -87,13 +87,10 @@ def _install(directory: str, request: dict, emit) -> int:
 
     def fail(message):
         emit({'event': 'failed', 'message': message})
-        try:
-            Store(directory).log(f'compaction failed: {message}')
-            Store(directory).set_compact_failed(True)
-            if agent is not None:
-                status(agent, emit=lambda event: None)
-        except Exception:  # the failure is reported above; the status line is best effort
-            pass
+        _quietly(Store(directory).log, f'compaction failed: {message}')
+        _quietly(Store(directory).set_compact_failed, True)
+        if agent is not None:  # even when its flag could not be stored (its folder can't be written)
+            _quietly(status, agent, lambda event: None, False, None, None, True)
         return 1
 
     def unavailable(message):
@@ -146,7 +143,8 @@ def _install(directory: str, request: dict, emit) -> int:
             return fail('cancelled')
         except HandOver as error:  # installing would lose part of the conversation: the harness compacts it once
             try:
-                store.allow_native(str(error), trigger=request.get('trigger'), session=error.session)
+                trigger = request.get('trigger') if request.get('trigger') in ('manual', 'auto') else None
+                store.allow_native(str(error), trigger=trigger, session=error.session)
             except OSError as failure:  # the guard would refuse the harness's compaction: say why instead
                 return fail(f"{error}, and it could not be handed to the harness's own compaction: {failure}")
             _quietly(store.log, f'compaction handed to the harness: {error}')
@@ -248,17 +246,20 @@ def line(facts: dict, compact_failed: bool = False) -> str:
     return ' · '.join(parts)
 
 
-def show(agent, facts: dict):
-    """Write the agent's `compaction` status-line item (state/agents/<id>/status-items/compaction.txt)."""
+def show(agent, facts: dict, compact_failed: bool | None = None):
+    """Write the agent's `compaction` status-line item (state/agents/<id>/status-items/compaction.txt).
+    `compact_failed` None: as the status file says."""
     if agent.store.gone:  # never recreate the folder of an agent that is gone
         return
+    if compact_failed is None:
+        compact_failed = agent.store.status().get('compact_failed', False)
     try:
-        support.MV.statusline.write(agent.directory, 'compaction', line(facts, agent.store.status().get('compact_failed', False)))
+        support.MV.statusline.write(agent.directory, 'compaction', line(facts, compact_failed))
     except (OSError, ValueError):  # the status line is best effort
         pass
 
 
-def status(agent, emit=None, building=False, marker=None, only_for=None) -> int:
+def status(agent, emit=None, building=False, marker=None, only_for=None, compact_failed=None) -> int:
     """One JSON line on where the agent's compaction stands, written to its status-line item too.
 
     With compaction on: `trees`, `turns` and `missing` as counts() says ("trees
@@ -270,10 +271,21 @@ def status(agent, emit=None, building=False, marker=None, only_for=None) -> int:
     turn-end marker: write only while it is still the newest recorded (a
     turn end's `settle` that finishes after a newer one's never puts back its
     older count); returns False, writing nothing, when it is not.
+    `compact_failed`: the status line's "/compact failed" as the caller knows
+    it (a failed install whose flag could not be stored); None: as stored. When
+    the agent's compaction folder cannot be written, the status is still learned
+    and shown, without the publishing lock.
     """
     emit = emit or json_lines()
     store = agent.store
-    with store.publishing():
+    try:
+        publishing = store.publishing()
+        publishing.__enter__()
+    except AgentGone:
+        raise
+    except OSError:  # its folder cannot be written (EACCES, a full disk): show what is known anyway
+        publishing = None
+    try:
         if only_for is not None and store.turn_end() not in (None, only_for):
             return False
         facts = {'event': 'status', 'enabled': agent.settings.enabled,
@@ -284,12 +296,15 @@ def status(agent, emit=None, building=False, marker=None, only_for=None) -> int:
                 facts.update(counts(agent, marker))
             except (OSError, ValueError, KeyError) as error:
                 facts['problem'] = str(error)
-        show(agent, facts)
+        show(agent, facts, compact_failed)
         if 'turns' in facts:
             try:
                 store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
             except (OSError, ValueError):  # what the settings screen shows; best effort
                 pass
+    finally:
+        if publishing is not None:
+            publishing.__exit__(None, None, None)
     emit(facts)
     return True
 

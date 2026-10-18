@@ -14,7 +14,7 @@ import shutil
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from compaction_support import PLUGIN, BaseTest, compaction, plugin_path
 from multiverse.store import write
@@ -825,6 +825,25 @@ class EntryPointTest(AgentTest):
             self.assertEqual(entry.worker(str(directory)), 0)
         self.assertFalse(directory.exists())
         self.assertEqual(source.calls, 1)  # no model call is spent on a turn of an agent that is gone
+
+    def test_an_agent_removed_between_the_check_and_the_write_is_not_recreated_either(self):
+        # The store's own "properties.json still there" check can pass just before the folder goes: mv2's
+        # ensure_dir, write_json and lock (API 1.10) then refuse instead of making the folder again.
+        store = Store(self.directory)
+        first = turn('t0', 3)
+        shutil.rmtree(self.directory)
+        with patch.object(Store, 'gone', new_callable=PropertyMock, return_value=False):
+            store.log('a line')
+            store.mark_turn_end('m')
+            store.set_failure('t0', 'refused')
+            with store.publishing():
+                pass
+            for work in (lambda: store.save_tree(first, Node(0, first.leaves, 'built', 2)),
+                         lambda: store.worker_lock(), lambda: store.save_install({'messages': []}),
+                         lambda: store.add_installed({'boundary': 'b', 'rows': []})):
+                with self.assertRaises(AgentGone):
+                    work()
+        self.assertFalse(self.directory.exists())
 
     def test_an_agent_removed_while_its_settle_waits_is_never_recreated(self):
         # mv2 remove of a Claude agent with compaction on: its session's last turn end started a settle, which is

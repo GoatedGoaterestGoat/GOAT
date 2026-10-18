@@ -22,10 +22,43 @@ import subprocess
 import time
 from uuid import uuid4
 
+from multiverse.plugins import api
 from multiverse.plugins.api import files
 from .model import Turn, tree_from_record, tree_record
 
-lock, now, read, write = files.lock, files.now, files.read_json, files.write_json
+now, read = files.now, files.read_json
+
+
+class AgentGone(OSError):
+    """The agent's folder is gone (removed, moved to the trash): nothing more is written for it. An OSError, so
+    every caller that already treats a file it cannot write as "not here" does so for this too. mv2's own
+    api.AgentGone (API 1.10) arrives as this."""
+
+
+def write(path, value):
+    """files.write_json: atomic, and never makes a gone agent's folder again (API 1.10)."""
+    try:
+        return files.write_json(path, value)
+    except api.AgentGone as error:
+        raise AgentGone(str(error)) from error
+
+
+def ensure(path):
+    """files.ensure_dir: the directory and its missing parents, never a gone agent's folder (API 1.10)."""
+    try:
+        return files.ensure_dir(path)
+    except api.AgentGone as error:
+        raise AgentGone(str(error)) from error
+
+
+@contextmanager
+def lock(path):
+    """files.lock, the exclusive waiting lock; AgentGone for a gone agent's folder."""
+    try:
+        with files.lock(path):
+            yield
+    except api.AgentGone as error:
+        raise AgentGone(str(error)) from error
 
 RECENT_ERRORS = 20
 
@@ -84,10 +117,6 @@ class Held:
         self.release()
 
 
-class AgentGone(OSError):
-    """The agent's folder is gone (removed, moved to the trash): nothing more is written for it. An OSError, so
-    every caller that already treats a file it cannot write as "not here" does so for this too."""
-
 
 class Store:
     """One agent's compaction directory. It writes only while the agent still exists (its folder holds
@@ -113,7 +142,7 @@ class Store:
     def _acquire(self, path: Path, purpose: str) -> Held | None:
         """Create the lock file, clearing one left by a process that is gone; None if held."""
         self._writable()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure(path.parent)
         token = str(uuid4())
         holder = {'pid': os.getpid(), 'host': socket.gethostname(), 'token': token, 'purpose': purpose, 'at': now()}
         for _ in range(2):
@@ -199,10 +228,13 @@ class Store:
     def log(self, message: str):
         if self.gone:
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
         line = f'{now()} [{os.getpid()}] {message}\n'
-        with (self.directory / 'build.log').open('a') as handle:
-            handle.write(line)
+        try:
+            ensure(self.directory)
+            with (self.directory / 'build.log').open('a') as handle:
+                handle.write(line)
+        except (AgentGone, FileNotFoundError):  # gone meanwhile: nothing to log for it
+            return
 
     @contextmanager
     def _status(self):
@@ -210,13 +242,24 @@ class Store:
             yield {}
             return
         path = self.directory / 'status.json'
-        with lock(self.directory / '.status.lock'):
+        try:
+            held = lock(self.directory / '.status.lock')
+            held.__enter__()
+        except AgentGone:  # gone meanwhile
+            yield {}
+            return
+        try:
             try:
                 status = read(path)
             except (OSError, ValueError):
                 status = {}
             yield status
-            write(path, status)
+            try:
+                write(path, status)
+            except AgentGone:
+                pass
+        finally:
+            held.__exit__(None, None, None)
 
     def status(self) -> dict:
         try:
@@ -238,9 +281,17 @@ class Store:
         if self.gone:
             yield
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with lock(self.directory / '.publish.lock'):
+        try:
+            ensure(self.directory)
+            held = lock(self.directory / '.publish.lock')
+            held.__enter__()
+        except AgentGone:  # gone meanwhile: what is written skips itself
             yield
+            return
+        try:
+            yield
+        finally:
+            held.__exit__(None, None, None)
 
     def set_counts(self, counts: dict):
         """The last "trees N/M" status learned (actions.counts), for screens that must not read transcripts."""
@@ -272,7 +323,10 @@ class Store:
         """Remember the harness's marker for the newest finished turn."""
         if self.gone:
             return
-        write(self.directory / 'turn-end.json', {'marker': marker, 'at': now()})
+        try:
+            write(self.directory / 'turn-end.json', {'marker': marker, 'at': now()})
+        except AgentGone:
+            return
 
     def turn_end(self) -> str | None:
         try:
@@ -297,7 +351,7 @@ class Store:
 
     def add_installed(self, record: dict):
         self._writable()
-        self.directory.mkdir(parents=True, exist_ok=True)
+        ensure(self.directory)
         with lock(self.directory / '.installed.lock'):
             with (self.directory / 'installed.jsonl').open('a') as handle:
                 handle.write(json.dumps({**record, 'at': now()}, ensure_ascii=False) + '\n')

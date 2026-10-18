@@ -37,7 +37,7 @@ from .. import support
 from . import config as settings_file
 from .build import Build, Cancelled, Reporter, json_lines
 from .pipeline import CompactionError, compact, conversation, plan
-from .store import AgentGone, Store
+from .store import AgentGone, Store, ensure
 
 # A turn whose background build failed is not retried in the background for this long;
 # a compaction that needs it retries it at once.
@@ -157,8 +157,13 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
         store = agent.store
         if marker:
             store.mark_turn_end(marker)
-        store.directory.mkdir(parents=True, exist_ok=True)
-        with (store.directory / 'build.log').open('a') as log:
+        try:
+            ensure(store.directory)
+            log = (store.directory / 'build.log').open('a')
+        except (AgentGone, FileNotFoundError):  # the agent went meanwhile: nothing to start for it
+            status(agent, emit, marker=marker)
+            return 0
+        with log:
             subprocess.Popen([sys.executable, '-m', 'multiverse.plugins', '-u', str(agent.root), 'run', 'compaction',
                               'settle', '--agent-dir', str(agent.directory), *(['--turn-ended', marker] if marker else [])],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)

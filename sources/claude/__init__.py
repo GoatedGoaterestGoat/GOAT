@@ -20,7 +20,7 @@ from pathlib import Path
 import subprocess
 import threading
 
-from ...engine.store import Store
+from ...engine.store import Store, ensure
 from . import merge as merging
 from . import render as rendering
 from . import transcript
@@ -125,7 +125,7 @@ class ClaudeCompaction:
         """The working directory of merge calls: a Claude project of its own."""
         path = self.store.directory / 'work'
         self.store._writable()  # never recreate the folder of an agent that is gone
-        path.mkdir(parents=True, exist_ok=True)
+        ensure(path)
         return path.resolve()
 
     def executable(self) -> str:

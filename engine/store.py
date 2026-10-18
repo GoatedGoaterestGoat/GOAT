@@ -57,7 +57,8 @@ def _alive(holder: dict) -> bool:
     except PermissionError:
         return True
     try:
-        command = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=5).stdout
+        command = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], stdin=subprocess.DEVNULL, capture_output=True,
+                                 text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return True  # cannot tell: a false "alive" only delays; a false "dead" would race
     return 'multiverse' in command

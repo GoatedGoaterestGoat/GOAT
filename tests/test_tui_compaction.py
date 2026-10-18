@@ -369,8 +369,10 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
             review = self.backend.root / "subverses/pr-review"
             self.app.select_key(group_key(review))
             await self.open_settings(pilot)
-            await self.settle(pilot)
-            self.assertEqual(calls, [review])
+            # Wait for the first overview, not a fixed pause; the screen asks again every 3 s while open, so under
+            # load there can be more than one call by now: each must target the selected scope.
+            await self.until(pilot, lambda: bool(calls), "the screen's overview of the selected scope")
+            self.assertEqual(set(calls), {review})
             self.assertEqual(self.app.screen.scope_name, "pr-review")
 
     async def test_compact_terminals_keep_every_field_reachable(self):

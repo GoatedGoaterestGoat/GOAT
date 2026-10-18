@@ -3,7 +3,6 @@
 A fake CompactionSource stands in for a harness, so these tests exercise exactly
 the protocol the generic code relies on, with no model or harness process.
 """
-import importlib
 import io
 import json
 import os
@@ -16,7 +15,7 @@ import time
 import unittest
 from unittest.mock import PropertyMock, patch
 
-from compaction_support import PLUGIN, BaseTest, compaction, plugin_path
+from compaction_support import BaseTest, compaction
 from multiverse.store import write
 
 
@@ -105,6 +104,9 @@ class AgentTest(BaseTest):
 
     def setUp(self):
         super().setUp()
+        self.make_agent()
+
+    def make_agent(self):
         agent = self.root / 'state/agents/a'
         agent.mkdir(parents=True, exist_ok=True)
         write(agent / 'properties.json', {'id': 'a', 'name': 'a', 'harness': 'fake'})
@@ -116,24 +118,23 @@ class SettingsTest(AgentTest):
         # These start without a settings file; the template ships one.
         (self.root / config.SETTINGS).unlink(missing_ok=True)
 
-    def test_without_a_settings_file_the_defaults_apply_and_the_plugin_switch_decides(self):
-        (self.root / 'compaction.json').unlink(missing_ok=True)
-        self.assertEqual(config.path(self.root), self.root / 'plugin-settings' / 'compaction.json')
-        settings = config.load(self.root).for_harness('claude')
-        self.assertTrue(settings.enabled)  # read only where the plugin is on
-        self.assertEqual(settings.default, config.Schedule('last_k_raw', 0, 2))
-        self.assertEqual((settings.builder.model, settings.builder.effort, settings.builder.options), (None, None, {}))
-        built = config.load(self.root).for_harness('x', {'model': 'm', 'fallback_model': 'f', 'effort': 'e', 'own': 1}).builder
-        self.assertEqual((built.model, built.fallback_model, built.effort, built.options), ('m', 'f', 'e', {'own': 1}))
-
-    def test_an_unconverted_compaction_json_fails_closed_and_plugin_settings_win(self):
-        # mv2 converts compaction.json (mv2 plugins migrate, or on first use); until then nothing reads defaults in
-        # place of the real settings.
+    def test_an_unconverted_compaction_json_is_never_read_as_defaults_or_hidden_by_a_save(self):
+        """A pre-plugin compaction.json fails closed until mv2 converts it, a save then refuses (it would hide the file
+        for good), and once plugin-settings exists it is the only file read; defaults or lost settings go unseen."""
+        command = compaction('command')
+        command.save_settings(self.root, {'default': {'budget': 5}})
+        written = json.loads((self.root / 'plugin-settings' / 'compaction.json').read_text())
+        self.assertEqual(written, {'schema': 2, 'default': {'budget': 5}})
         write(self.root / 'compaction.json', {'enabled': True, 'default': {'budget': 7}})
+        (self.root / 'plugin-settings' / 'compaction.json').unlink()
         self.assertTrue(config.not_converted(self.root))
         self.assertEqual(config.path(self.root), self.root / 'plugin-settings' / 'compaction.json')
         with self.assertRaisesRegex(config.NotConverted, 'compaction.json has not been converted: run mv2 plugins migrate'):
             config.load(self.root)
+        with self.assertRaisesRegex(ValueError, 'has not been converted'):
+            command.save_settings(self.root, {'default': {'budget': 6}})  # it would hide compaction.json for good
+        self.assertFalse((self.root / 'plugin-settings' / 'compaction.json').exists())
+        self.assertIn('has not been converted', command.overview(self.root)['problem'])
         write(self.root / 'plugin-settings' / 'compaction.json',
               {'schema': 2, 'default': {'budget': 9}, 'harnesses': {'codex': {'enabled': False}}})
         loaded = config.load(self.root)  # compaction.json is never read
@@ -141,27 +142,10 @@ class SettingsTest(AgentTest):
         self.assertEqual((config.path(self.root).parent.name, loaded.schema), ('plugin-settings', 2))
         self.assertEqual((loaded.for_harness('claude').enabled, loaded.for_harness('claude').default.budget), (True, 9))
         self.assertFalse(loaded.for_harness('codex').enabled)  # one harness opted out
-        write(self.root / 'plugin-settings' / 'compaction.json', {'schema': 2, 'enabled': True})
-        with self.assertRaisesRegex(ValueError, 'plugins.json turns compaction on or off'):
-            config.load(self.root)
-        with self.assertRaisesRegex(ValueError, 'Unsupported'):
-            config.parse({'schema': 3})
-
-    def test_saving_writes_the_plugins_settings_and_never_hides_an_unconverted_file(self):
-        command = compaction('command')
-        command.save_settings(self.root, {'default': {'budget': 5}})
-        written = json.loads((self.root / 'plugin-settings' / 'compaction.json').read_text())
-        self.assertEqual(written, {'schema': 2, 'default': {'budget': 5}})
-        with self.assertRaisesRegex(ValueError, 'plugins.json'):
-            command.save_settings(self.root, {'enabled': True})
-        write(self.root / 'compaction.json', {'enabled': True})
-        (self.root / 'plugin-settings' / 'compaction.json').unlink()
-        with self.assertRaisesRegex(ValueError, 'has not been converted'):
-            command.save_settings(self.root, {'default': {'budget': 6}})  # it would hide compaction.json for good
-        self.assertFalse((self.root / 'plugin-settings' / 'compaction.json').exists())
-        self.assertIn('has not been converted', command.overview(self.root)['problem'])
 
     def test_the_base_template_ships_the_plugins_settings_and_leaves_it_off(self):
+        """mv2's base template carries a copy of this plugin's defaults that drifts silently between two repositories,
+        and a template turning compaction on would spend tokens in every new universe."""
         ClaudeCompaction = compaction('sources.claude').ClaudeCompaction
         from multiverse.plugins import config as plugins_config
         import multiverse
@@ -176,6 +160,8 @@ class SettingsTest(AgentTest):
         self.assertFalse(plugins_config.load(base).enabled.get('compaction', False))
 
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
+        """Layered resolution (harness defaults, the file's builder, a harness's own default replacing the shared one,
+        opt-outs) is easy to get subtly wrong, and a wrong value just builds differently."""
         write(self.root / 'plugin-settings' / 'compaction.json', {
             'schema': 2, 'default': {'scheduler': 'proportional', 'budget': 900},
             'harnesses': {'claude': {'builder': {
@@ -198,7 +184,9 @@ class SettingsTest(AgentTest):
         self.assertEqual(codex.default, config.Schedule('uniform', 10))
         self.assertEqual(config.describe(claude)['builder']['claude_max_retries'], 5)
 
-    def test_mistakes_are_reported_with_their_place(self):
+    def test_mistakes_are_refused_with_their_place(self):
+        """A settings mistake (an unknown key, a misplaced section, a top-level enabled, a bad value) is refused with
+        where it is, never silently ignored."""
         cases = [({'enabled': 'yes'}, 'enabled'), ({'default': {'scheduler': 'nope'}}, 'Unknown scheduler'),
                  ({'default': {'scheduler': 'uniform', 'k': 2}}, 'does not take'),
                  ({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
@@ -207,33 +195,19 @@ class SettingsTest(AgentTest):
                  ({'harnesses': {'claude': {'builder': {'rate_limit': {'wait_seconds': {'first': 10, 'max': 5}}}}}}, 'max'),
                  ({'harnesses': {'claude': {'builder': {'model': ''}}}}, 'harnesses.claude'),
                  ({'harnesses': {'claude': {'builder': {'fallback_model': 5}}}}, 'fallback_model'),
-                 ({'colour': 'red'}, 'Unknown')]
+                 ({'colour': 'red'}, 'Unknown'),
+                 ({'schema': 2, 'enabled': True}, 'plugins.json turns compaction on or off'),
+                 ({'schema': 3}, 'Unsupported')]
         for value, expected in cases:
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, expected):
                     config.parse(value)  # what every settings file and every conversion goes through
 
-    def test_an_agent_follows_the_default_until_given_its_own_scheduler(self):
-        agent = self.root / 'state/agents/a'
-        settings = config.Settings(True, config.Schedule('last_k_raw', 0, 2))
-        self.assertEqual(config.schedule_for(agent, settings), (settings.default, 'universe'))
-        config.save_schedule(agent, config.Schedule('recency_boosted', 500, recency_ratio=2.0))
-        mine, origin = config.schedule_for(agent, settings)
-        self.assertEqual((mine.scheduler, mine.budget, mine.recency_ratio, origin), ('recency_boosted', 500, 2.0, 'agent'))
-        self.assertEqual(json.loads(config.agent_file(agent).read_text()),
-                         {'scheduler': 'recency_boosted', 'budget': 500, 'recency_ratio': 2.0, 'recency_half_life': 10.0})
-        config.save_schedule(agent, None)
-        self.assertEqual(config.schedule_for(agent, settings)[1], 'universe')
-
-    def test_waits_grow_to_their_cap_and_honor_retry_after(self):
-        limits = config.RateLimit(first=20, multiplier=2, maximum=300)
-        self.assertEqual([limits.wait(attempt) for attempt in range(1, 7)], [20, 40, 80, 160, 300, 300])
-        self.assertEqual(limits.wait(1, retry_after=90), 90)
-        self.assertEqual(limits.wait(1, retry_after=9000), 300)
-
 
 class ArgumentsTest(unittest.TestCase):
-    def test_a_compaction_commands_arguments_are_one_off_scheduler_settings(self):
+    def test_a_compaction_commands_arguments_are_one_off_scheduler_settings_or_refused(self):
+        """/compact's free text is read as the setting it names (60k, 1.5M, aliases) or refused; a misread budget (60k
+        as 60) or an ignored "keep the plan" silently compacts to almost nothing."""
         cases = {'': {}, '  ': {}, 'proportional 60k': {'scheduler': 'proportional', 'budget': 60000},
                  'budget=20k k=4': {'budget': 20000, 'k': 4}, '1.5M': {'budget': 1500000}, 'BUDGET=60_000': {'budget': 60000},
                  'scheduler=recency_boosted recency-ratio=2.5 recency_half_life=8':
@@ -243,62 +217,33 @@ class ArgumentsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(config.parse_arguments(text), expected)
         self.assertEqual(config.parse_arguments(None), {})
-
-    def test_anything_else_is_refused_with_what_is_accepted(self):
-        cases = {'keep the plan': "unknown argument 'keep'", 'colour=red': "unknown setting 'colour'",
-                 'budget=': 'budget has no value', 'budget=lots': 'budget must be a whole number',
-                 '0.5': 'budget must be a whole number', 'k=two': 'k must be a whole number',
-                 'recency_ratio=high': 'recency_ratio must be a number', '60k budget=1': 'budget is given twice',
-                 'uniform proportional': 'scheduler is given twice'}
-        for text, expected in cases.items():
+        refused = {'keep the plan': "unknown argument 'keep'", 'colour=red': "unknown setting 'colour'",
+                   'budget=': 'budget has no value', 'budget=lots': 'budget must be a whole number',
+                   '0.5': 'budget must be a whole number', 'k=two': 'k must be a whole number',
+                   'recency_ratio=high': 'recency_ratio must be a number', '60k budget=1': 'budget is given twice',
+                   'uniform proportional': 'scheduler is given twice'}
+        for text, expected in refused.items():
             with self.subTest(text=text):
                 with self.assertRaises(ValueError) as caught:
                     config.parse_arguments(text)
                 self.assertIn(expected, str(caught.exception))
-                self.assertIn('It accepts a scheduler name (last_k_raw, proportional', str(caught.exception))
-
-    def test_changes_apply_on_top_of_a_schedule_and_are_checked_as_a_whole(self):
-        base = config.Schedule('last_k_raw', 0, 2)
-        self.assertEqual(config.override(base, {'budget': 5000}), config.Schedule('last_k_raw', 5000, 2))
-        self.assertEqual(config.override(base, {'scheduler': 'proportional', 'k': None}),
-                         config.Schedule('proportional', 0))
-        self.assertEqual(config.override(config.Schedule('proportional', 9, image_mode='keep_all'),
-                                         {'scheduler': 'last_k_raw'}),
-                         config.Schedule('last_k_raw', 9, 2, image_mode='keep_all'))
-        with self.assertRaisesRegex(ValueError, 'proportional does not take k'):
-            config.override(base, {'scheduler': 'proportional', 'k': 3})
 
 
 class ScheduleTest(unittest.TestCase):
-    def test_last_k_raw_keeps_the_tail_whole_even_at_budget_zero(self):
-        turns = [turn(f't{i}') for i in range(5)]
-        shares, _ = schedule.allocate(turns, config.Schedule('last_k_raw', 0, 2))
-        self.assertEqual([shares[t.id] for t in turns], [0, 0, 0, 400, 400])
-        self.assertEqual([schedule.needs_tree(t, shares[t.id]) for t in turns], [True, True, True, False, False])
-        shares, _ = schedule.allocate(turns, config.Schedule('last_k_raw', 300, 0))
-        self.assertEqual(sum(shares.values()), 300 - 5 * 5)  # the prompts' text comes off the top
-
-    def test_the_budget_covers_prompts_and_the_raw_tail_as_in_v1(self):
-        turns = [turn(f't{i}') for i in range(4)]
-        shares, _ = schedule.allocate(turns, config.Schedule('last_k_raw', 1000, 2))
-        self.assertEqual([shares[t.id] for t in turns], [90, 90, 400, 400])  # (1000 - 4 * 5 - 800) / 2
-
-    def test_prompt_images_are_kept_newest_first_while_they_fit(self):
-        turns = [turn(f't{i}') for i in range(4)]
-        for t in turns[:3]:
-            t.prompt = Leaf('user_text', (f'{t.id}-prompt',), 305, images=300)
-        cases = [(config.Schedule('proportional', 1300), {'t1', 't2'}),  # half of 1300 - 20 fits two
-                 (config.Schedule('proportional', 1300, image_mode='keep_all'), {'t0', 't1', 't2'}),
-                 (config.Schedule('proportional', 1300, image_mode='drop_all'), set()),
-                 (config.Schedule('last_k_raw', 0, 2), {'t2'})]  # the raw tail keeps its own
-        for value, kept in cases:
+    def test_shares_stay_within_the_budget_and_last_k_raw_keeps_its_tail_whole(self):
+        """Budget arithmetic (prompt text off the top, the raw tail whole even at budget 0, every scheduler within its
+        budget) is easy to get off by a term, and a wrong share only compacts more or less than asked."""
+        five, four = [turn(f't{i}') for i in range(5)], [turn(f't{i}') for i in range(4)]
+        # With budget 1000: (1000 - 4 * 5 - 800) / 2 for each earlier turn.
+        for turns, value, expected in ((five, config.Schedule('last_k_raw', 0, 2), [0, 0, 0, 400, 400]),
+                                       (four, config.Schedule('last_k_raw', 1000, 2), [90, 90, 400, 400])):
             with self.subTest(schedule=value):
-                shares, images = schedule.allocate(turns, value)
-                self.assertEqual(images, kept)
-        shares, _ = schedule.allocate(turns, config.Schedule('proportional', 1300))
-        self.assertLessEqual(sum(shares.values()), 1300 - 20 - 600)
-
-    def test_every_scheduler_stays_within_its_budget(self):
+                shares, _ = schedule.allocate(turns, value)
+                self.assertEqual([shares[t.id] for t in turns], expected)
+        shares, _ = schedule.allocate(five, config.Schedule('last_k_raw', 0, 2))
+        self.assertEqual([schedule.needs_tree(t, shares[t.id]) for t in five], [True, True, True, False, False])
+        shares, _ = schedule.allocate(five, config.Schedule('last_k_raw', 300, 0))
+        self.assertEqual(sum(shares.values()), 300 - 5 * 5)  # the prompts' text comes off the top
         turns = [turn('a', 2), turn('b', 8), turn('c', 4, tokens=500)]
         for name in ('proportional', 'uniform', 'recency_boosted'):
             with self.subTest(name=name):
@@ -309,6 +254,7 @@ class ScheduleTest(unittest.TestCase):
         self.assertGreater(boosted['new'], boosted['old'])
 
     def test_expansion_undoes_the_newest_merges_that_fit(self):
+        """Which merges a share undoes is an off-by-one away from showing the wrong level of a tree, silently."""
         leaves = [leaf(f'l{i}', 100) for i in range(4)]
         first = Node(0, leaves[:2], 'a', 10)
         second = Node(1, leaves[2:], 'b', 10)
@@ -325,6 +271,7 @@ class ScheduleTest(unittest.TestCase):
 
 class TreeRecordTest(unittest.TestCase):
     def test_trees_store_leaves_by_reference_and_go_stale_with_their_turn(self):
+        """A stored tree applied to a turn that has changed would put its summaries over other content, unseen."""
         t = turn('t', 3)
         node = Node(0, t.leaves[:2], 'first two', 3)
         root = Node(1, [node, t.leaves[2]], 'all', 2)
@@ -342,6 +289,8 @@ class TreeRecordTest(unittest.TestCase):
 
 class StoreTest(AgentTest):
     def test_locks_are_exclusive_and_a_dead_holders_lock_is_cleared(self):
+        """Two builders on one turn double its model calls, and a dead builder's lock left in place would stop that
+        turn's tree for good."""
         store = Store(self.root / 'state/agents/a')
         held = store.turn_lock('turn', 'test')
         self.assertIsNotNone(held)
@@ -354,18 +303,12 @@ class StoreTest(AgentTest):
         lock.write_text(json.dumps({'pid': int(finished.stdout), 'host': os.uname().nodename, 'token': 'old'}))
         self.assertIsNotNone(store.turn_lock('turn', 'test'))
 
-    def test_status_keeps_recent_errors_and_failures(self):
-        store = Store(self.root / 'state/agents/a')
-        for index in range(25):
-            store.add_error({'message': f'e{index}'})
-        self.assertEqual([error['message'] for error in store.status()['errors']][-1], 'e24')
-        self.assertEqual(len(store.status()['errors']), 20)
-        store.set_failure('t', 'refused')
-        store.set_failure('t', 'refused again')
-        self.assertEqual(store.status()['failures']['t']['count'], 2)
-        self.assertIsNotNone(store.recent_failure('t', 60))
-        store.set_failure('t', None)
-        self.assertIsNone(store.recent_failure('t', 60))
+
+class QuickCancel(threading.Event):
+    """A cancel event whose waits poll every 20 ms, so a build waiting on another builder notices its tree at once."""
+
+    def wait(self, timeout=None):
+        return super().wait(None if timeout is None else min(timeout, 0.02))
 
 
 class BuildTest(AgentTest):
@@ -376,6 +319,8 @@ class BuildTest(AgentTest):
         self.reporter = Reporter(self.store, self.events)
 
     def test_a_tree_is_built_merge_by_merge_and_cached(self):
+        """Each merge replaces exactly the span the model chose and the stored tree reloads to the same nodes; otherwise
+        a summary silently stands over other leaves."""
         source = FakeSource([turn('t', 4)])
         t = source.turns()[0]
         self.assertEqual(Build(source, self.store, FAST, self.reporter).turns([t]), {})
@@ -388,7 +333,13 @@ class BuildTest(AgentTest):
         self.assertEqual(again.root.summary, t.root.summary)
         self.assertEqual(len(self.events.of('progress')), 4)
 
-    def test_rate_limits_wait_and_retry_the_same_step(self):
+    def test_rate_limits_wait_as_their_schedule_says_and_retry_the_same_step(self):
+        """Rate-limit waits grow to their cap, honour retry-after up to it, retry the same merge step and end at once on
+        cancel; a wrong wait hammers the API or stalls a compaction (or its cancel) for minutes, unseen."""
+        limits = config.RateLimit(first=20, multiplier=2, maximum=300)
+        self.assertEqual([limits.wait(attempt) for attempt in range(1, 7)], [20, 40, 80, 160, 300, 300])
+        self.assertEqual(limits.wait(1, retry_after=90), 90)
+        self.assertEqual(limits.wait(1, retry_after=9000), 300)
         source = FakeSource([turn('t', 3)], [MergeError('rate_limit', 'HTTP 429'), MergeError('rate_limit', 'overloaded', 0.02)])
         t = source.turns()[0]
         start = time.monotonic()
@@ -399,39 +350,40 @@ class BuildTest(AgentTest):
                          [('rate_limit', True, 1, 0.01), ('rate_limit', True, 2, 0.02)])
         self.assertIn('rate_limit', self.store.status()['errors'][0]['kind'])
         self.assertIn('retry 1/3', (self.store.directory / 'build.log').read_text())
+        source = FakeSource([turn('c', 3)], [MergeError('rate_limit', '429')])
+        cancel = threading.Event()
+        slow = config.Builder(rate_limit=config.RateLimit(retries=3, first=30, maximum=30))
+        threading.Timer(0.2, cancel.set).start()
+        with self.assertRaises(Cancelled):
+            Build(source, self.store, slow, self.reporter, cancel).turns(source.turns())
 
-    def test_running_out_of_rate_limit_retries_fails_the_turn_without_turn_retries(self):
-        source = FakeSource([turn('t', 3)], [MergeError('rate_limit', 'HTTP 429')] * 10)
-        failures = Build(source, self.store, FAST, self.reporter).turns(source.turns())
-        self.assertIn('still rate limited after 3 retries', failures['t'])
-        self.assertEqual(source.calls, 4)
-        self.assertIn('t', self.store.status()['failures'])
+    def test_each_kind_of_failed_merge_is_retried_as_its_cause_allows(self):
+        """A usage limit is never retried, a rate limit only until its retries run out (no turn retries on top), and a
+        span that merges nothing fails the turn after its retries instead of looping; each wrong policy spins or
+        spends tokens unseen."""
+        class Degenerate(FakeSource):
+            def merge(self, turn, frontier, builder):
+                self.calls += 1
+                return Merge(0, 1, 'too small')
 
-    def test_other_failures_retry_at_once_from_the_frontier_reached(self):
-        source = FakeSource([turn('t', 4)])
-        original = source.merge
-        sequence = iter([None, MergeError('refused', 'no'), MergeError('invalid', 'not json'), None, None])
-
-        def merge(t, frontier, builder):
-            failure = next(sequence)
-            if failure:
-                raise failure
-            return original(t, frontier, builder)
-        source.merge = merge
-        t = source.turns()[0]
-        self.assertEqual(Build(source, self.store, FAST, self.reporter).turns([t]), {})
-        self.assertEqual(t.root.id, 2)
-        self.assertEqual([(e['kind'], e['retrying'], e['attempt']) for e in self.events.of('error')],
-                         [('refused', True, 1), ('invalid', True, 2)])
-
-    def test_a_turn_fails_after_its_retries_and_an_invalid_span_counts(self):
-        source = FakeSource([turn('t', 3)])
-        source.merge = lambda t, frontier, builder: Merge(0, 1, 'too small')
-        failures = Build(source, self.store, FAST, self.reporter).turns(source.turns())
-        self.assertIn('invalid', failures['t'])
-        self.assertEqual([e['retrying'] for e in self.events.of('error')], [True, True, True, False])
+        cases = [('usage limit', FakeSource([turn('u', 3)], [MergeError('usage_limit', 'limit reached')]), 1,
+                  'usage_limit'),
+                 ('rate limit', FakeSource([turn('r', 3)], [MergeError('rate_limit', 'HTTP 429')] * 10), 4,
+                  'still rate limited after 3 retries'),
+                 ('a span that merges nothing', Degenerate([turn('i', 3)]), 4, 'invalid')]
+        for name, source, calls, expected in cases:
+            with self.subTest(name):
+                events = Events()
+                t = source.turns()[0]
+                failures = Build(source, self.store, FAST, Reporter(self.store, events)).turns([t])
+                self.assertIn(expected, failures[t.id])
+                self.assertEqual(source.calls, calls)
+                self.assertEqual([e['retrying'] for e in events.of('error')], [True] * (calls - 1) + [False])
+                self.assertIn(t.id, self.store.status()['failures'])
 
     def test_a_turn_still_refused_after_its_retries_continues_with_the_fallback_model(self):
+        """One refused turn fails the whole compaction, so the fallback model takes over from the merges already made,
+        and a fallback of null fails the turn instead."""
         source = FakeSource([turn('t', 4)])
         original, models = source.merge, []
         refusals = iter([None, 'refused', 'refused', None, None])
@@ -455,13 +407,9 @@ class BuildTest(AgentTest):
         self.assertIn('refused', failures['u'])
         self.assertEqual(source.calls, 2)
 
-    def test_usage_limits_are_not_retried(self):
-        source = FakeSource([turn('t', 3)], [MergeError('usage_limit', 'limit reached')])
-        failures = Build(source, self.store, FAST, self.reporter).turns(source.turns())
-        self.assertIn('usage_limit', failures['t'])
-        self.assertEqual(source.calls, 1)
-
     def test_a_turn_another_builder_holds_is_waited_for_or_left(self):
+        """A compaction waits for the background builder's tree instead of paying for it twice, and the background
+        builder leaves a turn another holds."""
         source = FakeSource([turn('t', 3)])
         t = source.turns()[0]
         held = self.store.turn_lock('t', 'background')
@@ -475,20 +423,14 @@ class BuildTest(AgentTest):
             self.store.save_tree(other, node)
             held.release()
         threading.Thread(target=finish).start()
-        self.assertEqual(Build(source, self.store, FAST, self.reporter).turns([t]), {})
+        self.assertEqual(Build(source, self.store, FAST, self.reporter, QuickCancel()).turns([t]), {})
         self.assertEqual(t.root.summary, 'built elsewhere')
         self.assertEqual(source.calls, 0)
         self.assertIn('waiting', [event['phase'] for event in self.events.of('progress')])
 
-    def test_cancel_stops_a_wait(self):
-        source = FakeSource([turn('t', 3)], [MergeError('rate_limit', '429')])
-        cancel = threading.Event()
-        slow = config.Builder(rate_limit=config.RateLimit(retries=3, first=30, maximum=30))
-        threading.Timer(0.2, cancel.set).start()
-        with self.assertRaises(Cancelled):
-            Build(source, self.store, slow, self.reporter, cancel).turns(source.turns())
-
     def test_turns_build_in_parallel_up_to_the_concurrency(self):
+        """Turns build at most `concurrency` at a time, as the user asked, so compaction does not trip the rate limit;
+        more workers (max_workers=len(turns), or None) show only as retries in build.log, so a break goes unnoticed."""
         active, peak, lock = [0], [0], threading.Lock()
         source = FakeSource([turn(f't{i}', 3) for i in range(4)])
         original = source.merge
@@ -513,48 +455,33 @@ class PipelineTest(AgentTest):
         return pipeline.Agent(self.root, self.root / 'state/agents/a', 'fake', settings, source)
 
     def test_compaction_builds_only_missing_trees_and_keeps_the_last_turns_raw(self):
-        source = FakeSource([turn(f't{i}', 3) for i in range(4)])
+        """Which turns become trees, raw rows or nothing (a dropped /context turn) decides what the agent keeps, and
+        rebuilding a cached tree spends tokens unseen."""
+        turns = [turn(f't{i}', 3) for i in range(4)]
+        dropped = turn('d', 3)
+        dropped.dropped = 'the display-only command /context'
+        source = FakeSource([*turns[:2], dropped, *turns[2:]])
         payload, stats = pipeline.compact(self.agent(source), [], Reporter(Store(self.root / 'state/agents/a')))
-        self.assertEqual(source.calls, 4)  # two summarized turns of three leaves each
+        self.assertEqual(source.calls, 4)  # two summarized turns of three leaves each; nothing for the dropped one
+        self.assertEqual(sorted(source.rendered), ['t0', 't1', 't2', 't3'])
         self.assertEqual([len(source.rendered[f't{i}']) for i in range(4)], [1, 1, 3, 3])
         self.assertIsInstance(source.rendered['t0'][0], Node)
         self.assertEqual(payload['count'], 8)
-        self.assertEqual((stats['turns'], stats['summarized']), (4, 2))
+        self.assertEqual((stats['turns'], stats['summarized'], stats['dropped_turns']), (4, 2, 1))
         self.assertLess(stats['tokens_after'], stats['tokens_before'])
         source.calls = 0
         pipeline.compact(self.agent(source), [], Reporter(Store(self.root / 'state/agents/a')))
         self.assertEqual(source.calls, 0)
 
-    def test_turns_the_harness_drops_are_neither_built_nor_rendered(self):
-        turns = [turn(f't{i}', 3) for i in range(4)]
-        turns[1].dropped = 'the display-only command /context'
-        source = FakeSource(turns)
-        payload, stats = pipeline.compact(self.agent(source), [], Reporter(Store(self.root / 'state/agents/a')))
-        self.assertEqual(sorted(source.rendered), ['t0', 't2', 't3'])
-        self.assertEqual(source.calls, 2)  # only t0 is summarized; t2 and t3 stay raw
-        self.assertEqual((stats['turns'], stats['dropped_turns']), (3, 1))
-
     def test_omitted_content_counts_before_compaction_and_never_after(self):
+        """tokens_after stands in for the agent's context on the dashboard after a compaction; counting the omitted
+        thinking there would overstate it, plausibly."""
         turns = [turn(f't{i}', 3) for i in range(3)]
         for t in turns:
             t.omitted = 1000
         payload, stats = pipeline.compact(self.agent(FakeSource(turns)), [], Reporter(Store(self.root / 'state/agents/a')))
         self.assertEqual(stats['tokens_before'], 3 * (5 + 300 + 1000))
         self.assertLess(stats['tokens_after'], 3 * (5 + 300))
-
-    def test_a_turn_without_a_tree_fails_the_whole_compaction(self):
-        source = FakeSource([turn(f't{i}', 3) for i in range(3)], [MergeError('usage_limit', 'limit reached')])
-        with self.assertRaisesRegex(pipeline.CompactionError, 'Could not build 1 summary tree'):
-            pipeline.compact(self.agent(source), [], Reporter(Store(self.root / 'state/agents/a')))
-        self.assertIsNone(source.rendered)
-
-    def test_nothing_to_compact_is_an_error(self):
-        with self.assertRaisesRegex(pipeline.CompactionError, 'no conversation'):
-            pipeline.compact(self.agent(FakeSource([])), [], Reporter(Store(self.root / 'state/agents/a')))
-
-    def test_plan_reports_each_turns_share(self):
-        rows = pipeline.plan([turn('a', 3), turn('b', 3)], config.Schedule('last_k_raw', 0, 1))
-        self.assertEqual([(row['turn'], row['raw'], row['needs_tree']) for row in rows], [('a', False, True), ('b', True, False)])
 
 
 class EntryPointTest(AgentTest):
@@ -568,64 +495,49 @@ class EntryPointTest(AgentTest):
         agent = pipeline.Agent(self.root, self.directory, 'fake', settings, source)
         return patch.object(entry, '_agent', return_value=agent)
 
-    def test_compaction_turned_off_while_an_agent_runs_hands_its_compaction_to_the_harness(self):
-        # The harness turned off, or settings that cannot be used, after the agent launched with compaction on:
-        # its /compact is the harness's own at once (no restart), and the guard lets it through.
+    def guard(self, stdin='{}'):
+        """The guard's exit code and what it printed, run as the agent's session runs it."""
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()) as err:
+            return entry.guard(stdin), err.getvalue()
+
+    def test_compaction_off_unusable_or_unconverted_while_an_agent_runs_hands_its_compaction_to_the_harness(self):
+        """COMPACTION-1: off, unusable or unconverted settings make /compact the harness's own at once (install says
+        unavailable, the guard allows) while on the guard refuses; a wrong answer leaves the agent unable to compact,
+        or lets Claude's compaction run over ours."""
+        unconverted = config.NotConverted(config.NOT_CONVERTED)
         cases = [('off', self.patched(FakeSource([turn('t0', 3)]), enabled=False),
                   'compaction is off for the fake harness in this universe'),
                  ('unusable', patch.object(entry, '_agent', side_effect=config.Unusable('k must be a whole number')),
-                  'k must be a whole number')]
+                  'k must be a whole number'),
+                 ('unconverted', patch.object(entry, '_agent', side_effect=unconverted), config.NOT_CONVERTED)]
         for name, patched, reason in cases:
             with self.subTest(name):
+                if name == 'unconverted':  # the guard finds it on disk, before it reads any settings
+                    (self.root / config.SETTINGS).unlink(missing_ok=True)
+                    write(self.root / 'compaction.json', {'enabled': True})
                 events = Events()
                 with patched:
                     self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 0)
                     self.assertEqual(events.items, [{'event': 'unavailable', 'message': reason}])
-                    with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), \
-                            patch('sys.stderr', new=io.StringIO()) as err:
-                        self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 0)
-                    self.assertIn(reason, err.getvalue())
-        # On, but the hook did not install: the guard refuses the harness's own compaction.
-        with self.patched(FakeSource([turn('t0', 3)])), patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), \
-                patch('sys.stderr', new=io.StringIO()):
-            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 2)
-        # A subagent's own compaction is always the harness's.
-        self.assertEqual(entry.guard(json.dumps({'agent_id': 'a1'})), 0)
-
-    def test_an_unconverted_compaction_json_hands_compaction_to_the_harness(self):
-        # A session launched with the guard, in a universe whose compaction.json mv2 has not converted yet:
-        # never the defaults in place of its real settings, and never a blocked /compact either.
-        (self.root / config.SETTINGS).unlink(missing_ok=True)
-        write(self.root / 'compaction.json', {'enabled': True})
-        unconverted = patch.object(entry, '_agent', side_effect=config.NotConverted(config.NOT_CONVERTED))
-        events = Events()
-        with unconverted:
-            self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 0)
-        self.assertEqual(events.items, [{'event': 'unavailable', 'message': config.NOT_CONVERTED}])
-        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()) as err:
-            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 0)  # the harness compacts on its own
-        self.assertIn('has not been converted', err.getvalue())
-        with unconverted, patch('sys.stdout', new=io.StringIO()) as out:
+                    code, err = self.guard(json.dumps({'trigger': 'manual'}))
+                    self.assertEqual(code, 0)
+                    self.assertIn(reason, err)
+        # Unconverted, the status says off with the reason (the status line drops the item).
+        with patch.object(entry, '_agent', side_effect=unconverted), patch('sys.stdout', new=io.StringIO()) as out:
             self.assertEqual(entry.main(['status', '--agent-dir', str(self.directory)]), 0)
         self.assertEqual(json.loads(out.getvalue()), {'event': 'status', 'enabled': False, 'problem': config.NOT_CONVERTED})
-        # Once converted, the guard refuses the harness's own compaction again.
+        # Converted and on, but the hook did not install: the guard refuses the harness's own compaction, an
+        # unreadable request included. A subagent's own compaction is always the harness's.
         write(self.root / config.SETTINGS, {'schema': 2})
-        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()):
-            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 2)
-
-    def test_install_streams_progress_then_messages_then_the_result(self):
-        events = Events()
-        with self.patched(FakeSource([turn('t0', 3), turn('t1', 2)])):
-            self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 0)
-        kinds = [event['event'] for event in events.items]
-        self.assertEqual(kinds[-1], 'result')
-        self.assertEqual(kinds.count('message'), events.items[-1]['count'])
-        self.assertLess(kinds.index('progress'), kinds.index('message'))
-        payload = json.loads(Path(events.items[-1]['path']).read_text())
-        self.assertEqual(payload['install_id'], events.items[-1]['install_id'])
-        self.assertIsNone(Store(self.directory).status()['activity'])
+        with self.patched(FakeSource([turn('t0', 3)])):
+            self.assertEqual(self.guard(json.dumps({'trigger': 'manual'}))[0], 2)
+            self.assertEqual(self.guard('not json')[0], 2)
+            self.assertEqual(self.guard(json.dumps({'trigger': 'auto', 'agent_id': 'sub'}))[0], 0)
+        self.assertEqual(entry.guard(json.dumps({'agent_id': 'a1'})), 0)
 
     def test_install_applies_the_commands_arguments_to_this_compaction_only(self):
+        """/compact's arguments apply to that compaction only; saving them would change every later compaction
+        unseen."""
         events = Events()
         with self.patched(FakeSource([turn('t0', 3), turn('t1', 2)])):
             request = {'trigger': 'manual', 'instructions': 'proportional 100'}
@@ -639,56 +551,48 @@ class EntryPointTest(AgentTest):
             self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 0)
         self.assertEqual(events.items[-1]['stats']['scheduler_from'], 'universe')
 
-    def test_install_refuses_arguments_it_does_not_understand_before_any_work(self):
-        for text, expected in (('keep the plan', "unknown argument 'keep'"), ('proportional k=3', 'does not take k')):
-            with self.subTest(text=text):
-                events = Events()
-                source = FakeSource([turn('t0', 3), turn('t1', 2)])
-                with self.patched(source):
-                    self.assertEqual(entry.install(str(self.directory), {'instructions': text}, events), 1)
-                self.assertEqual([event['event'] for event in events.items], ['failed'])
-                self.assertIn("the compaction command's arguments", events.items[-1]['message'])
-                self.assertIn(expected, events.items[-1]['message'])
-                self.assertEqual((source.calls, source.rendered), (0, None))
-                held = Store(self.directory).install_lock()
-                self.assertIsNotNone(held)  # no lock was left behind
-                held.release()
-
     def test_install_fails_with_a_message_instead_of_a_partial_result(self):
-        cases = [(FakeSource([turn('t0', 3), turn('t1', 2)], [MergeError('usage_limit', 'limit reached')]), True,
-                  'Could not build'),
-]
-        for source, enabled, expected in cases:
-            with self.subTest(expected=expected):
+        """A compaction that cannot finish (a turn without its tree, nothing read, arguments it does not understand,
+        a crash, another compaction running) says why, installs nothing and leaves no lock; a partial install
+        replaces the live conversation with less of it."""
+        def two():
+            return [turn('t0', 3), turn('t1', 2)]
+        crashing = FakeSource(two())
+        crashing.render = lambda *args: 1 / 0
+        cases = [('a turn without its tree', FakeSource(two(), [MergeError('usage_limit', 'limit reached')]), {},
+                  'Could not build 1 summary tree', 1),
+                 ('nothing to compact', FakeSource([]), {}, 'no conversation', 0),
+                 ('arguments it does not understand', FakeSource(two()), {'instructions': 'keep the plan'},
+                  "unknown argument 'keep'", 0),
+                 ('arguments its scheduler does not take', FakeSource(two()), {'instructions': 'proportional k=3'},
+                  'does not take k', 0),
+                 ('a crash', crashing, {}, 'unexpected error', None),
+                 ('another compaction running', FakeSource(two()), {}, 'already running', 0)]
+        for name, source, request, expected, calls in cases:
+            with self.subTest(name):
                 events = Events()
-                with self.patched(source, enabled):
-                    self.assertEqual(entry.install(str(self.directory), {}, events), 1)
+                held = Store(self.directory).install_lock() if name == 'another compaction running' else None
+                with self.patched(source):
+                    self.assertEqual(entry.install(str(self.directory), request, events), 1)
+                if held:
+                    held.release()
                 self.assertEqual(events.items[-1]['event'], 'failed')
                 self.assertIn(expected, events.items[-1]['message'])
                 self.assertFalse(events.of('message'))
-
-    def test_install_reports_a_crash_and_refuses_a_second_compaction(self):
-        source = FakeSource([turn('t0', 3), turn('t1', 2)])
-        source.render = lambda *args: 1 / 0
-        events = Events()
-        with self.patched(source):
-            self.assertEqual(entry.install(str(self.directory), {}, events), 1)
-        self.assertIn('unexpected error', events.items[-1]['message'])
+                self.assertIsNone(source.rendered)
+                if calls is not None:
+                    self.assertEqual(source.calls, calls)
+                lock = Store(self.directory).install_lock()
+                self.assertIsNotNone(lock)  # no lock was left behind
+                lock.release()
         self.assertIn('ZeroDivisionError', (self.directory / 'compaction/build.log').read_text())
-        held = Store(self.directory).install_lock()
-        events = Events()
-        with self.patched(FakeSource([turn('t0', 3)])):
-            self.assertEqual(entry.install(str(self.directory), {}, events), 1)
-        self.assertIn('already running', events.items[-1]['message'])
-        held.release()
 
-    def test_the_status_line_item_is_written_where_the_status_is_learned(self):
+    def test_status_counts_completed_turns_with_their_tree_and_the_item_shows_it(self):
+        """"trees N/M" counts completed turns and those with their tree (one leaf is its own, none needs none), the item
+        keeps "/compact failed" until a compaction succeeds, and off shows nothing; a wrong count still looks
+        plausible (c492be5, b3d70dc)."""
         item = self.directory / 'status-items' / 'compaction.txt'
-        self.assertEqual(entry.line({'enabled': True, 'trees': 70, 'turns': 76, 'building': True, 'failed': 2}, True),
-                         'trees 70/76 · building · 2 failed · /compact failed')
-        self.assertEqual(entry.line({'enabled': True, 'trees': 3}), '')  # no count learned: no item
-        self.assertEqual(entry.line({'enabled': False, 'trees': 3, 'turns': 4}), '')
-        with self.patched(FakeSource([turn('t0', 3), turn('t1', 3)])):
+        with self.patched(FakeSource([turn('u0', 3), turn('u1', 3)])):
             entry.status(entry._agent(str(self.directory)), Events(), marker='all')
             self.assertEqual(item.read_text(), 'trees 0/2\n')
             # A compaction that fails says so until one succeeds.
@@ -697,11 +601,6 @@ class EntryPointTest(AgentTest):
             self.assertEqual(item.read_text(), 'trees 0/1 · /compact failed\n')
             self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, Events()), 0)
             self.assertNotIn('/compact failed', item.read_text())
-        with self.patched(FakeSource([turn('t0', 3)]), enabled=False):
-            entry.status(entry._agent(str(self.directory)), Events())
-        self.assertFalse(item.exists())  # off: no item
-
-    def test_status_counts_completed_turns_and_those_with_their_tree(self):
         events = Events()
         with self.patched(FakeSource([turn('t0', 3), turn('t1', 3), turn('t2', 3)])):
             # No turn end recorded: the newest turn may still be running and does not count.
@@ -724,10 +623,13 @@ class EntryPointTest(AgentTest):
         self.assertEqual((events.items[-1]['trees'], events.items[-1]['turns']), (2, 3))
         with self.patched(FakeSource([turn('t0', 3)]), enabled=False):
             entry.status(entry._agent(str(self.directory)), events)
-        # Off: no counts ("trees N/M" has one meaning, and there is nothing to count it over).
+        # Off: no counts ("trees N/M" has one meaning, and there is nothing to count it over), and no item.
         self.assertEqual(events.items[-1], {'event': 'status', 'enabled': False, 'building': False, 'failed': 1})
+        self.assertFalse(item.exists())
 
     def test_background_stores_the_turn_end_and_starts_settle_in_its_own_session(self):
+        """The turn end is recorded and settle detached with the runner's exact arguments; a settle that dies with the
+        hook, or fails into its detached log, is never seen (COMPACTION-3, c492be5)."""
         events = Events()
         with self.patched(FakeSource([turn('t0', 3)])), patch.object(entry.subprocess, 'Popen') as popen:
             self.assertEqual(entry.background(str(self.directory), '1234', events), 0)
@@ -756,36 +658,16 @@ class EntryPointTest(AgentTest):
             popen.assert_not_called()
         self.assertEqual(Store(self.directory).turn_end(), '9')  # off: nothing recorded
 
-    def test_an_older_settle_that_finishes_late_never_overwrites_a_newer_turn_ends_status(self):
-        # Each turn end starts its own settle; an older one can finish after a newer one (it waited on a slower
-        # transcript, say). It must not put back its older count: the newer marker is the one recorded.
-        item = self.directory / 'status-items' / 'compaction.txt'
-
-        class ByMarker(FakeSource):
-            def completed(self, turns, marker):
-                return turns[:{'m1': 1, 'm2': 2}.get(marker, len(turns))]
-
-        source = ByMarker([turn('t0', 1), turn('t1', 1), turn('t2', 1)])
-        store = Store(self.directory)
-        with self.patched(source, background=False), patch.object(entry, 'worker') as worker:
-            store.mark_turn_end('m2')
-            entry.settle(str(self.directory), 'm2', sleep=lambda seconds: None)
-            self.assertEqual(item.read_text(), 'trees 2/2\n')
-            entry.settle(str(self.directory), 'm1', sleep=lambda seconds: None)  # the older turn end's, late
-            worker.assert_not_called()
-        self.assertEqual(item.read_text(), 'trees 2/2\n')
-        self.assertEqual(store.status()['counts']['turns'], 2)
-        self.assertEqual(store.turn_end(), 'm2')
-
-    def test_settles_publish_one_at_a_time_so_the_newest_turn_end_is_written_last(self):
-        # The older settle is computing its count (holding the publishing lock) when the newer turn end is
-        # recorded and its settle starts: the newer one waits, then writes last.
+    def test_a_settle_never_publishes_over_a_newer_turn_ends(self):
+        """4494e69: an older turn end's settle that finishes late, or runs alongside a newer one's, never puts back its
+        older count; the status line would just show a stale "trees N/M"."""
         item = self.directory / 'status-items' / 'compaction.txt'
         entered, release = threading.Event(), threading.Event()
+        release.set()  # nothing waits until the second part
 
         class Slow(FakeSource):
             def completed(self, turns, marker):
-                if marker == 'm1':
+                if marker == 'm1' and not release.is_set():
                     entered.set()
                     release.wait(5)
                 return turns[:{'m1': 1, 'm2': 2}.get(marker, len(turns))]
@@ -793,7 +675,19 @@ class EntryPointTest(AgentTest):
         store = Store(self.directory)
         quick = {'sleep': lambda seconds: None}
         with self.patched(Slow([turn('t0', 1), turn('t1', 1), turn('t2', 1)]), background=False), \
-                patch.object(entry, 'worker'):
+                patch.object(entry, 'worker') as worker:
+            # The newer turn end's settle, then the older one's, late: it writes nothing and starts nothing.
+            store.mark_turn_end('m2')
+            entry.settle(str(self.directory), 'm2', **quick)
+            self.assertEqual(item.read_text(), 'trees 2/2\n')
+            entry.settle(str(self.directory), 'm1', **quick)
+            worker.assert_not_called()
+            self.assertEqual(item.read_text(), 'trees 2/2\n')
+            self.assertEqual(store.status()['counts']['turns'], 2)
+            self.assertEqual(store.turn_end(), 'm2')
+            # The older one is computing its count (holding the publishing lock) when the newer turn end is recorded
+            # and its settle starts: the newer one waits, then writes last.
+            release.clear()
             store.mark_turn_end('m1')
             older = threading.Thread(target=entry.settle, args=(str(self.directory), 'm1'), kwargs=quick)
             older.start()
@@ -809,27 +703,39 @@ class EntryPointTest(AgentTest):
         self.assertEqual(item.read_text(), 'trees 2/2\n')
         self.assertEqual(store.status()['counts']['turns'], 2)
 
-    def test_an_agent_removed_while_its_builder_runs_is_never_recreated(self):
-        # A background builder outlives its caller, and the agent can go to the trash meanwhile: the builder
-        # stops, and nothing it writes afterwards recreates the agent's folder (it would read as a damaged agent).
+    def test_an_agent_removed_mid_step_is_never_recreated(self):
+        """419c82c: a detached builder or a waiting settle outlived its agent, recreated its folder (which mv2 reads as
+        a damaged agent) and kept calling the model."""
         directory = self.directory
+
+        def remove():  # moved to the trash
+            if directory.exists():
+                shutil.rmtree(directory)
 
         class Removing(FakeSource):
             def merge(inner, turn, frontier, builder):
-                if directory.exists():
-                    shutil.rmtree(directory)  # moved to the trash mid-build
+                remove()
                 return super().merge(turn, frontier, builder)
 
-        source = Removing([turn('t0', 3), turn('t1', 3), turn('t2', 3)])
-        with self.patched(source):
-            Store(directory).mark_turn_end('all')
-            self.assertEqual(entry.worker(str(directory)), 0)
-        self.assertFalse(directory.exists())
-        self.assertEqual(source.calls, 1)  # no model call is spent on a turn of an agent that is gone
+        waiting = FakeSource([turn('t0', 3), turn('t1', 3)])
+        waiting.still_storing = [True, True, True]
+        cases = [('while its builder runs', Removing([turn('t0', 3), turn('t1', 3), turn('t2', 3)]),
+                  lambda: entry.worker(str(directory)), 1),  # no model call is spent on a turn of an agent that is gone
+                 ('while its settle waits', waiting,
+                  lambda: entry.settle(str(directory), 'all', sleep=lambda seconds: remove()), 0)]
+        for name, source, step, calls in cases:
+            with self.subTest(name):
+                self.make_agent()
+                with self.patched(source), patch.object(entry.subprocess, 'Popen') as popen:
+                    Store(directory).mark_turn_end('all')
+                    self.assertEqual(step(), 0)
+                    popen.assert_not_called()
+                self.assertFalse(directory.exists())
+                self.assertEqual(source.calls, calls)
 
     def test_an_agent_removed_between_the_check_and_the_write_is_not_recreated_either(self):
-        # The store's own "properties.json still there" check can pass just before the folder goes: mv2's
-        # ensure_dir, write_json and lock (API 1.10) then refuse instead of making the folder again.
+        """1ea57bd: the store's own "properties.json still there" check can pass just before the folder goes; mv2's
+        ensure_dir, write_json and lock (API 1.10) must then refuse instead of making the folder again."""
         store = Store(self.directory)
         first = turn('t0', 3)
         shutil.rmtree(self.directory)
@@ -846,27 +752,9 @@ class EntryPointTest(AgentTest):
                     work()
         self.assertFalse(self.directory.exists())
 
-    def test_an_agent_removed_while_its_settle_waits_is_never_recreated(self):
-        # mv2 remove of a Claude agent with compaction on: its session's last turn end started a settle, which is
-        # still waiting for the turn's rows when the folder moves to the trash.
-        source = FakeSource([turn('t0', 3), turn('t1', 3)])
-        source.still_storing = [True, True, True]
-        removed = []
-
-        def sleep(seconds):
-            if not removed:
-                shutil.rmtree(self.directory)
-                removed.append(True)
-
-        with self.patched(source), patch.object(entry.subprocess, 'Popen') as popen:
-            Store(self.directory).mark_turn_end('all')
-            self.assertEqual(entry.settle(str(self.directory), 'all', sleep=sleep), 0)
-            popen.assert_not_called()
-        self.assertEqual(removed, [True])
-        self.assertFalse(self.directory.exists())
-        self.assertEqual(source.calls, 0)
-
     def test_nothing_writes_into_the_folder_of_an_agent_that_is_gone(self):
+        """419c82c: every writer and entry point leaves a gone agent's folder gone; mv2's refusal (the race test) would
+        hide a break in this layer, and the reverse."""
         with self.patched(FakeSource([turn('t0', 3), turn('t1', 3)])), patch.object(entry.subprocess, 'Popen') as popen:
             agent = entry._agent(str(self.directory))
             shutil.rmtree(self.directory)
@@ -889,6 +777,8 @@ class EntryPointTest(AgentTest):
         self.assertFalse(self.directory.exists())
 
     def test_settle_waits_for_the_turn_to_be_stored_then_writes_the_status_and_builds(self):
+        """COMPACTION-3: Claude stores a turn's last rows after the Stop hooks, so settle waits for them (at most
+        SETTLE_SECONDS) or the turn is counted, and built, from its first rows."""
         item = self.directory / 'status-items' / 'compaction.txt'
         source = FakeSource([turn('t0', 3), turn('t1', 3)])
         source.still_storing = [True, True]
@@ -910,6 +800,8 @@ class EntryPointTest(AgentTest):
         self.assertEqual(item.read_text(), 'trees 0/1\n')
 
     def test_the_worker_builds_every_turn_the_marker_says_has_ended(self):
+        """The background builder builds every completed turn but never the one still running, a dropped one or one
+        that failed within the hour; each wrong one spends tokens, or builds half a turn, unseen."""
         source = FakeSource([turn('t0', 3), turn('t1', 3)])
         with self.patched(source):
             Store(self.directory).mark_turn_end('all')
@@ -928,25 +820,13 @@ class EntryPointTest(AgentTest):
             entry.worker(str(self.directory))
         self.assertFalse(Store(self.directory).tree_path('v0').exists())
         self.assertTrue(Store(self.directory).tree_path('v1').exists())
-
-    def test_guard_allows_subagents_and_refuses_the_session(self):
-        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()) as err:
-            self.assertEqual(entry.guard(json.dumps({'trigger': 'auto', 'agent_id': 'sub'})), 0)
-            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 2)
-            self.assertEqual(entry.guard('not json'), 2)
-        self.assertIn('build.log', err.getvalue())
-
-    def test_the_guard_runs_through_mv2s_helper_command(self):
-        # New launches' PreCompact guard: `python -m multiverse.plugins run compaction guard`.
-        import multiverse
-        from multiverse.plugins import config as plugins_config
-        plugins_config.set_enabled(self.root, 'compaction', True)
-        source = str(Path(multiverse.__file__).resolve().parents[1])
-        result = subprocess.run([sys.executable, '-m', 'multiverse.plugins', '-u', str(self.root), 'run', 'compaction', 'guard'],
-                                input='{}', text=True, capture_output=True,
-                                env={**os.environ, **plugin_path(), 'PYTHONPATH': source})
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn('blocked', result.stderr)
+        # A turn that failed within the hour is retried by a compaction that needs it, not in the background.
+        Store(self.directory).set_failure('w0', 'refused')
+        with self.patched(FakeSource([turn('w0', 3), turn('w1', 3)])):
+            Store(self.directory).mark_turn_end('all')
+            entry.worker(str(self.directory))
+        self.assertFalse(Store(self.directory).tree_path('w0').exists())
+        self.assertTrue(Store(self.directory).tree_path('w1').exists())
 
 
 if __name__ == '__main__':

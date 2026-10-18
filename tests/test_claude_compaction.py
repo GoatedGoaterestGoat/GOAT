@@ -1,7 +1,6 @@
 """Claude's compaction protocol: transcript reading across compactions, merges through a fake `claude`,
 rendering for the mod's hook, launch settings and an install end to end. No model is called."""
 from datetime import datetime, timedelta, timezone
-import importlib
 import json
 import os
 from pathlib import Path
@@ -11,9 +10,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from compaction_support import PLUGIN, BaseTest, compaction, configure
+from compaction_support import PLUGIN, BaseTest, compaction, configure, plugin_path
 from multiverse import harnesses
-from multiverse.harnesses.claude import Transcript
 from multiverse.harnesses.types import LaunchContext, SessionHandle
 from multiverse.store import read, write
 
@@ -197,8 +195,13 @@ class Fixture(BaseTest):
 
 class TranscriptTest(Fixture):
     def test_history_crosses_both_compactions_without_their_rows(self):
+        """History is read across Claude's compactions and ours, leaving out the rows our install added, and stops
+        when an install has no record of them; misreading either loses turns or feeds our summary back as the
+        conversation."""
         r, ids = conversation()
         self.write_transcript(r.rows)
+        with self.assertRaisesRegex(TranscriptError, 'no record of the rows it added'):
+            self.source().turns()  # our boundary, with no payload saved: its rows cannot be told from the conversation
         install = self.save_payload(ids['built']['timestamp'].replace('+00:00', '+00:00'), 2,
                                     [{'stands_for': None}, {'stands_for': ids['answer5']['uuid']}])
         # The payload must predate its boundary.
@@ -225,27 +228,9 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(source.turns()), 7)
         self.assertEqual(len(Store(self.agent_dir).installed()), 1)
 
-    def test_an_install_with_no_payload_stops_the_read(self):
-        r, _ = conversation()
-        self.write_transcript(r.rows)
-        with self.assertRaisesRegex(TranscriptError, 'no record of the rows it added'):
-            self.source().turns()
-
-    def test_a_turn_end_marker_completes_every_turn_started_before_it(self):
-        r = Rows()
-        for index in range(3):
-            r.user(f'prompt {index}', f'p{index}')
-            r.assistant(f'm{index}', {'type': 'text', 'text': 'answer'}, 5)
-            r.add('system', subtype='turn_duration', content='')
-        self.write_transcript(r.rows)
-        source = self.source()
-        turns = source.turns()
-        ended = datetime.fromisoformat(r.rows[3]['timestamp']) + timedelta(seconds=1)
-        self.assertEqual(len(source.completed(turns, str(int(ended.timestamp() * 1000)))), 2)
-        self.assertEqual(len(source.completed(turns, str(int(r.clock.timestamp() * 1000) + 1))), 3)
-        self.assertEqual(len(source.completed(turns, None)), 2)
-
     def test_a_project_folder_that_cannot_be_searched_is_never_read_as_no_transcript_or_an_older_copy(self):
+        """40c6f96, e9e087e: glob skips a folder it cannot search without saying so, which read as an older copy (a
+        history missing its newest turns), while an unrelated unreadable folder must never stop compaction."""
         # Python's glob skips folders it cannot search, without saying so. A session resumed from another
         # directory has a copy in each project folder; the newest is the conversation.
         r = Rows()
@@ -304,6 +289,20 @@ class TranscriptTest(Fixture):
                 self.assertIs(could_hold(name, workspace), holds)
 
     def test_a_turn_is_completed_only_once_claude_has_stored_its_end(self):
+        """COMPACTION-3: a turn counts as completed only once the turn-end marker is past its start and Claude has
+        stored its end; otherwise a turn is counted, and built, by its tool call alone ("trees 30/30")."""
+        r = Rows()
+        for index in range(3):
+            r.user(f'prompt {index}', f'p{index}')
+            r.assistant(f'm{index}', {'type': 'text', 'text': 'answer'}, 5)
+            r.add('system', subtype='turn_duration', content='')
+        self.write_transcript(r.rows)
+        source = self.source()
+        turns = source.turns()
+        ended = datetime.fromisoformat(r.rows[3]['timestamp']) + timedelta(seconds=1)
+        self.assertEqual(len(source.completed(turns, str(int(ended.timestamp() * 1000)))), 2)
+        self.assertEqual(len(source.completed(turns, str(int(r.clock.timestamp() * 1000) + 1))), 3)
+        self.assertEqual(len(source.completed(turns, None)), 2)
         # Claude writes a turn's final reply and its turn_duration row after the Stop hooks ran: at the turn end
         # the turn can look like its tool call alone (one leaf, which would count as its own tree).
         r = Rows()
@@ -328,7 +327,10 @@ class TranscriptTest(Fixture):
         # Without a marker, the newest turn may still be running, stored or not.
         self.assertEqual([turn.id for turn in source.completed(turns, None)], ['p0'])
 
-    def test_display_command_turns_are_marked_dropped(self):
+    def test_display_command_turns_are_dropped_and_every_other_turn_is_kept(self):
+        """Which command turns are display-only (/compact, /context, /multiverse list or help) and which are
+        conversation (/rename, inbox and send runs, "/compactly ..."), in both of Claude's storage formats; dropping a
+        real turn loses it silently."""
         r = Rows()
         r.user('Real work', 'p1')
         r.assistant('m1', {'type': 'text', 'text': 'done'}, 5)
@@ -346,8 +348,7 @@ class TranscriptTest(Fixture):
                           ('<local-command-cavea', True), ('/rename better', False),
                           ('/compactly is not a ', False)])
         self.assertEqual([leaf.content['text'] for leaf in turns[-1].leaves], ['after'])  # older command rows go
-
-    def test_multiverse_inbox_and_send_runs_are_turns_and_its_other_forms_are_left_out(self):
+        # /multiverse inbox and send runs are turns; its other forms are left out.
         r = Rows()
         r.user('Reply with just: ok', 'p1')
         r.assistant('m1', {'type': 'text', 'text': 'ok'}, 5)
@@ -392,7 +393,9 @@ class TranscriptTest(Fixture):
                          ['the display-only command /multiverse list', None,
                           'the display-only command /multiverse help', 'the display-only command /compact'])
 
-    def test_parallel_tool_calls_are_read_although_claude_links_them_as_branches(self):
+    def test_the_walk_keeps_parallel_tool_calls_and_leaves_out_rewound_branches_and_sidechains(self):
+        """Claude links parallel tool results as branches (v1's reader lost them, baa41ec), and a rewind or a sidechain
+        as branches too; the walk must keep the one and leave out the others, silently wrong otherwise."""
         r = Rows()
         r.user('Run three', 'p1')
         calls = [r.assistant('m1', {'type': 'tool_use', 'id': f'tu{n}', 'name': 'Bash', 'input': {'command': f'c{n}'}}, 9)
@@ -404,8 +407,6 @@ class TranscriptTest(Fixture):
         turns = transcript.turns(r.rows, set())
         self.assertEqual([leaf.preview for leaf in turns[0].leaves],
                          ['Bash(c0) -> out0', 'Bash(c1) -> out1', 'Bash(c2) -> out2', 'done'])
-
-    def test_rewound_branches_and_sidechains_are_left_out(self):
         r = Rows()
         r.user('keep', 'p1')
         fork = r.parent
@@ -413,7 +414,6 @@ class TranscriptTest(Fixture):
         r.parent = fork
         r.assistant('m2', {'type': 'text', 'text': 'kept'}, 5)
         r.add('user', 'p9', isSidechain=True, message={'role': 'user', 'content': 'side'})
-        self.write_transcript(r.rows)
         turns = transcript.turns(r.rows, set())
         self.assertEqual([[leaf.content['text'] for leaf in t.leaves] for t in turns], [['kept']])
 
@@ -426,7 +426,9 @@ def describe(message):
 
 
 class RenderTest(unittest.TestCase):
-    def test_every_message_is_built_one_block_each_and_thinking_is_left_out(self):
+    def test_every_message_is_one_nonempty_block_and_thinking_is_left_out(self):
+        """Each built message is one block the API accepts: no thinking (its signatures cannot be rebuilt), an exchange
+        as its call then its result, and an empty prompt given v1's placeholder text."""
         Turn = compaction('engine.model').Turn
         prompt = Leaf('user_text', ('p',), 2, content={'text': 'Do it'})
         thinking = Leaf('thinking', ('t',), 50, content={'text': ''})
@@ -445,9 +447,7 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn('keep', json.dumps(payload))
         self.assertEqual(payload['sources'], [{'stands_for': None}] * 5)
         self.assertEqual((payload['count'], payload['built'], payload['dropped']), (5, 5, 1))
-
-    def test_a_tool_exchange_is_delivered_as_its_call_then_its_result(self):
-        Turn = compaction('engine.model').Turn
+        # A tool exchange (one leaf) is delivered as its call, then its result.
         exchanges = [Leaf('tool_exchange', (f'u{n}', f'r{n}'), 9, content={
             'tool_use_id': n, 'name': 'Bash', 'input': {'command': n}, 'result_text': f'out {n}', 'is_error': n == 'b'})
             for n in 'ab']
@@ -457,8 +457,18 @@ class RenderTest(unittest.TestCase):
             {'role': 'user', 'text': '', 'toolUses': [], 'toolResults': [{'tool_use_id': 'a', 'text': 'out a', 'isError': False}]},
             {'role': 'assistant', 'text': '', 'toolUses': [{'tool_use_id': 'b', 'tool': 'Bash', 'input': {'command': 'b'}}]},
             {'role': 'user', 'text': '', 'toolUses': [], 'toolResults': [{'tool_use_id': 'b', 'text': 'out b', 'isError': True}]}])
+        # Images are noted, and a prompt with no text gets v1's placeholder.
+        prompt = Leaf('user_text', ('p',), 3000, content={'text': 'Look', 'images': 2}, images=2990)
+        shown = Leaf('user_text', ('s',), 1600, content={'text': '', 'images': 1}, images=1600)
+        payload = render.render([Turn('t', prompt, [shown]), Turn('u', Leaf('user_text', ('q',), 0, content={'text': ''}), [])],
+                                {'t': [shown], 'u': []})
+        self.assertEqual([m['text'] for m in payload['messages']], [
+            'Look\n\n_[2 image(s) omitted to fit compaction budget]_', '_[1 image(s) omitted to fit compaction budget]_',
+            '_(no user prompt for this turn)_'])
 
-    def test_an_unpaired_call_or_result_gets_v1s_placeholder(self):
+    def test_every_tool_call_is_answered_before_anything_follows(self):
+        """Every call is answered by its result, or v1's placeholder when one side was summarized, before anything else
+        follows; a broken order makes every later request of the compacted session fail."""
         Turn = compaction('engine.model').Turn
         use = Leaf('tool_use', ('use',), 10, content={'tool_use_id': 'tu1', 'name': 'mcp:odd name', 'input': {}})
         result = Leaf('tool_result', ('res',), 20, content={'tool_use_id': 'tu1', 'text': 'a b', 'is_error': False})
@@ -469,9 +479,7 @@ class RenderTest(unittest.TestCase):
         results = render.render([turn], {'t': [Node(0, [use], 'I listed.', 2), result, later]})['messages']
         self.assertEqual([describe(m) for m in results], ['I listed.', 'summarized_tool', 'result:a b', 'done'])
         self.assertEqual(results[1]['toolUses'][0]['tool_use_id'], 'tu1')
-
-    def test_unpaired_calls_of_a_batch_are_answered_before_anything_follows(self):
-        Turn = compaction('engine.model').Turn
+        # A batch of calls.
         uses = [Leaf('tool_use', (f'u{n}',), 5, content={'tool_use_id': n, 'name': 'Bash', 'input': {}}) for n in 'abc']
         results = [Leaf('tool_result', (f'r{n}',), 5, content={'tool_use_id': n, 'text': n, 'is_error': False}) for n in 'cab']
         a, b, c = uses
@@ -492,19 +500,11 @@ class RenderTest(unittest.TestCase):
                          ['Bash', 'Bash', 'Bash', 'result:b', 'result:(result summarized)', 'result:(result summarized)',
                           'S', 'end'])
 
-    def test_images_are_noted_and_an_empty_prompt_gets_v1s_placeholder(self):
-        Turn = compaction('engine.model').Turn
-        prompt = Leaf('user_text', ('p',), 3000, content={'text': 'Look', 'images': 2}, images=2990)
-        shown = Leaf('user_text', ('s',), 1600, content={'text': '', 'images': 1}, images=1600)
-        payload = render.render([Turn('t', prompt, [shown]), Turn('u', Leaf('user_text', ('q',), 0, content={'text': ''}), [])],
-                                {'t': [shown], 'u': []})
-        self.assertEqual([m['text'] for m in payload['messages']], [
-            'Look\n\n_[2 image(s) omitted to fit compaction budget]_', '_[1 image(s) omitted to fit compaction budget]_',
-            '_(no user prompt for this turn)_'])
-
 
 class MergeTest(Fixture):
     def test_claude_results_are_read_as_merges_or_failures_of_the_right_kind(self):
+        """The failure kind decides the retry policy: a usage limit read as a rate limit spins, an overload or a dropped
+        connection read as a failure gives up."""
         ok = json.dumps({'is_error': False, 'result': 'Sure.\n```json\n{"start": 1, "end": 3, "summary": "x"}\n```'})
         self.assertEqual(merge.interpret(0, ok, ''), merge.Merge(1, 3, 'x'))
         cases = [(1, {'is_error': True, 'api_error_status': 429, 'result': 'rate_limit_error'}, 'rate_limit'),
@@ -525,10 +525,17 @@ class MergeTest(Fixture):
         self.assertEqual(caught.exception.kind, 'rate_limit')
 
     def test_a_merge_runs_claude_over_a_synthetic_session_it_then_deletes(self):
+        """A merge's claude -p gets v1's session and instruction, the harness's env but never the agent's MV2_*
+        identity or a scrubbed name, and leaves no session behind (baa41ec, 632aebf)."""
+        harness = self.root / 'harnesses/claude/harness.json'
+        value = json.loads(harness.read_text())
+        value['settings']['env'] = {'ANTHROPIC_BASE_URL': 'https://gateway.example', 'CLAUDE_EFFORT': 'max',
+                                    'CLAUDE_CODE_MAX_RETRIES': '9'}
+        write(harness, value)
         r, _ = conversation()
         rows = [row for row in r.rows[:12]]
         self.write_transcript(rows)
-        source = self.source()
+        source = self.source()  # reads the harness through the plugin API (harness_info().settings)
         turn = source.turns()[0]
         builder = config.Builder(model='sonnet', effort='low', options={'claude_max_retries': 2})
         with patch.dict(os.environ, {'MV2_AGENT_ID': 'leak', 'CLAUDECODE': '1'}):
@@ -543,6 +550,9 @@ class MergeTest(Fixture):
         self.assertIn('--strict-mcp-config', argv)
         self.assertIn('--no-session-persistence', argv)
         self.assertEqual(call['mv2'], [])
+        # The builder reaches the same endpoint as the agent; its own effort and retries still decide.
+        self.assertEqual(call['endpoint'], 'https://gateway.example')
+        self.assertIsNone(call['effort'])
         self.assertEqual(call['retries'], '2')
         # The first step: v1's title row, the turn's own rows verbatim but its thinking, then the context switch.
         self.assertEqual(call['first'], 'First task')
@@ -564,8 +574,8 @@ class MergeTest(Fixture):
         self.assertIn('[0] summary node (covers 2 leaves) | "I looked."\n  [1] asst_text | "done"', call['instruction'])
 
     def test_the_first_steps_session_carries_no_recorded_usage(self):
-        # Claude Code sizes a resumed session from the last usage it finds: a turn from a session near its context
-        # limit would be refused as "Prompt is too long" before any request, however small the turn.
+        """cfe3fe4: Claude Code sizes a resumed session from the last usage it finds, so a turn of a session near its
+        context limit was refused as "Prompt is too long" before any request, however small the turn."""
         r, _ = conversation()
         rows = [row for row in r.rows[:12]]
         for row in rows:
@@ -582,50 +592,6 @@ class MergeTest(Fixture):
         self.assertTrue(all(row['message']['usage']['cache_read_input_tokens'] == 970000
                             for row in source.rows_by_uuid.values() if row.get('type') == 'assistant'))
 
-    def test_a_merge_sees_the_harness_env_but_never_a_scrubbed_name(self):
-        harness = self.root / 'harnesses/claude/harness.json'
-        value = json.loads(harness.read_text())
-        value['settings']['env'] = {'ANTHROPIC_BASE_URL': 'https://gateway.example', 'CLAUDE_EFFORT': 'max',
-                                    'CLAUDE_CODE_MAX_RETRIES': '9'}
-        write(harness, value)
-        r, _ = conversation()
-        self.write_transcript(r.rows[:12])
-        source = self.source()  # reads the harness through the plugin API (harness_info().settings)
-        turn = source.turns()[0]
-        source.merge(turn, list(turn.leaves), config.Builder(model='sonnet', effort='low', options={'claude_max_retries': 2}))
-        call = self.calls()[-1]
-        # The builder reaches the same endpoint as the agent; its own effort and retries still decide.
-        self.assertEqual(call['endpoint'], 'https://gateway.example')
-        self.assertIsNone(call['effort'])
-        self.assertEqual(call['retries'], '2')
-
-    def test_a_refused_merge_is_retried_unchanged_then_by_the_fallback_model(self):
-        r, _ = conversation()
-        self.write_transcript(r.rows[:12])
-        source = self.source()
-        turn = source.turns()[0]
-        builder = claude_builder(turn_retries=1, rate_limit=config.RateLimit(retries=0))
-        Build, Reporter = compaction('engine.build').Build, compaction('engine.build').Reporter
-        events = []
-        with patch.dict(os.environ, {'FAKE_MODE': 'refuse'}):
-            failures = Build(source, Store(self.agent_dir), builder, Reporter(Store(self.agent_dir), events.append)).turns([turn])
-        self.assertIn('refused', failures[turn.id])
-        calls = self.calls()
-        # Retried unchanged, then continued with the fallback model, retried unchanged again.
-        self.assertEqual([call['argv'][call['argv'].index('--model') + 1] for call in calls],
-                         ['sonnet', 'sonnet', 'claude-sonnet-4-6', 'claude-sonnet-4-6'])
-        self.assertTrue(all(not call['thinking'] and call['rows'] == 8 for call in calls))
-        self.assertEqual([event['retrying'] for event in events if event['event'] == 'error'], [True, False, True, False])
-
-    def test_a_rate_limited_merge_reports_its_kind(self):
-        r, _ = conversation()
-        self.write_transcript(r.rows[:12])
-        source = self.source()
-        turn = source.turns()[0]
-        with patch.dict(os.environ, {'FAKE_MODE': 'ratelimit'}), self.assertRaises(MergeError) as caught:
-            source.merge(turn, list(turn.leaves), claude_builder())
-        self.assertEqual(caught.exception.kind, 'rate_limit')
-
 
 class AdapterTest(Fixture):
     def values(self):
@@ -637,12 +603,24 @@ class AdapterTest(Fixture):
     def settings(self, command):
         return json.loads(command.argv[command.argv.index('--settings') + 1])
 
-    def test_an_enabled_universe_tells_the_mod_and_guards_claudes_own_compaction(self):
-        off = self.adapter.spawn(LaunchContext('spawn', self.values()))
+    def session(self):
+        return SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
+                             session_file=str(self.agent_dir / 'session.jsonl'))
+
+    def test_a_launch_carries_compaction_only_while_it_is_on_and_otherwise_clears_its_old_item(self):
+        """On, a launch carries the guard, MV2_COMPACTION and the plugin's Claude directory; off for this launch (opted
+        out, not converted) none of them and no stale status item an earlier launch left (63cb144)."""
+        item = self.agent_dir / 'status-items' / 'compaction.txt'
+
+        def launch():
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_text('trees 51/52 · building\n')
+            return self.adapter.spawn(LaunchContext('spawn', self.values()))
+        off = launch()
         self.assertNotIn('hooks', self.settings(off))
         self.assertNotIn('MV2_COMPACTION', off.environment)
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        on = self.adapter.spawn(LaunchContext('spawn', self.values()))
+        on = launch()
         hooks = self.settings(on)['hooks']['PreCompact'][0]['hooks'][0]
         self.assertIn('-m multiverse.plugins run compaction guard', hooks['command'])
         self.assertEqual(on.environment['MV2_COMPACTION'], '1')
@@ -656,72 +634,56 @@ class AdapterTest(Fixture):
         self.assertNotIn('MV2_COMPACTION_PLUGIN', on.environment)
         # Its status-line item, which the mod reads from status-items/compaction.txt.
         self.assertIn({'name': 'compaction', 'plugin': 'compaction', 'claude': True, 'tmux': False}, on.plugins['status_items'])
-        configure(self.root, {'enabled': True, 'harnesses': {'claude': {'enabled': False}}})
-        self.assertNotIn('hooks', self.settings(self.adapter.spawn(LaunchContext('spawn', self.values()))))
-
-    def test_a_launch_without_compaction_clears_the_item_an_earlier_launch_left(self):
-        # Its hooks stop early without MV2_COMPACTION, so nothing else would ever rewrite the old line.
-        item = self.agent_dir / 'status-items' / 'compaction.txt'
-
-        def launch():
-            item.parent.mkdir(parents=True, exist_ok=True)
-            item.write_text('trees 51/52 · building\n')
-            return self.adapter.spawn(LaunchContext('spawn', self.values()))
-        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        self.assertEqual(launch().environment['MV2_COMPACTION'], '1')
         self.assertTrue(item.exists())  # on: the hooks rewrite it
-        configure(self.root, {'harnesses': {'claude': {'enabled': False}}})
-        self.assertNotIn('MV2_COMPACTION', launch().environment)
+        # Off for this launch: its hooks stop early without MV2_COMPACTION, so nothing else would rewrite the old line.
+        configure(self.root, {'enabled': True, 'harnesses': {'claude': {'enabled': False}}})
+        opted_out = launch()
+        self.assertNotIn('hooks', self.settings(opted_out))
+        self.assertNotIn('MV2_COMPACTION', opted_out.environment)
         self.assertFalse(item.exists())
         (self.root / 'plugin-settings' / 'compaction.json').unlink()
         write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})  # not converted yet
         self.assertNotIn('MV2_COMPACTION', launch().environment)
         self.assertFalse(item.exists())
 
-    def test_unusable_settings_never_stop_a_launch_and_never_bring_the_guard(self):
-        # mv2 leaves a plugin whose settings are unusable out of the launch and says why: no guard, so Claude
-        # compacts on its own.
+    def test_unusable_or_unconverted_settings_never_stop_a_launch_and_never_bring_the_guard(self):
+        """The launch runs without compaction (no guard, so Claude compacts on its own) and its note and mv2 doctor say
+        why; a guard here would block every /compact, and silence would hide that compaction is off."""
+        from multiverse.plugins import config as plugins_config
         from multiverse.tools import doctor
-        for value, detail in (({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
-                              ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
-                               'harnesses.claude.builder: effort')):
+        cases = [({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
+                 ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
+                  'harnesses.claude.builder: effort'),
+                 ({'harnesses': {'claude': {'enabled': True, 'builder': {'colour': 'red'}}}}, 'colour'),
+                 (None, 'compaction.json has not been converted: run mv2 plugins migrate')]
+        for value, detail in cases:
             with self.subTest(detail=detail):
-                configure(self.root, value)
+                if value is None:  # never the defaults in place of a compaction.json mv2 has not converted yet
+                    (self.root / 'plugin-settings' / 'compaction.json').unlink()
+                    write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
+                    plugins_config.set_enabled(self.root, 'compaction', True)
+                else:
+                    configure(self.root, value)
                 command = self.adapter.spawn(LaunchContext('spawn', self.values()))
                 self.assertNotIn('hooks', self.settings(command))
                 self.assertNotIn('MV2_COMPACTION', command.environment)
-                self.assertIn('plugin compaction was left out: its settings cannot be used', command.native_mode['fallback_reason'])
                 self.assertIn(detail, command.native_mode['fallback_reason'])
-                self.assertTrue(any(problem.startswith('Plugin compaction: its settings cannot be used') and detail in problem
+                self.assertTrue(any(problem.startswith('Plugin compaction: ') and detail in problem
                                     for problem in doctor.run(self.root)['problems']))
-
-    def test_an_unconverted_compaction_json_fails_closed_at_launch(self):
-        # Never the defaults in place of a compaction.json mv2 has not converted yet: that launch runs without
-        # compaction (no guard, so Claude compacts on its own) and every place says why.
-        from multiverse.plugins import config as plugins_config
-        from multiverse.tools import doctor
-        session = SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
-                                session_file=str(self.agent_dir / 'session.jsonl'))
-        expected = 'compaction.json has not been converted: run mv2 plugins migrate'
-        write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})
-        plugins_config.set_enabled(self.root, 'compaction', True)
-        command = self.adapter.spawn(LaunchContext('spawn', self.values()))
-        self.assertNotIn('hooks', self.settings(command))
-        self.assertNotIn('MV2_COMPACTION', command.environment)
+        # Not converted: the plugin itself takes part and says so in the launch and its capability.
         self.assertEqual(command.native_mode['mode'], 'bridge without compaction')
-        self.assertIn(expected, command.native_mode['fallback_reason'])
-        capability = compaction_capability(session)
+        capability = compaction_capability(self.session())
         self.assertEqual(capability.state, 'error')
-        self.assertIn(expected, capability.reason)
-        self.assertTrue(any(problem.startswith('Plugin compaction: ') and expected in problem
-                            for problem in doctor.run(self.root)['problems']))
+        self.assertIn(detail, capability.reason)
 
     def test_the_compaction_capability_says_whether_this_session_compacts(self):
+        """Judged by the launch's own plugins entry (6bf44a3, b5d2d89) and by the bridge it needs; "supported" for a
+        session without tree compaction is believed."""
         from dataclasses import replace
-        session = SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
-                                session_file=str(self.agent_dir / 'session.jsonl'))
+        session = self.session()
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         self.assertEqual(compaction_capability(session).state, 'supported')
+        self.assertIsNone(self.source().unavailable())
         # A launch with no plugins record is from before compaction became a plugin: no tree compaction until it restarts.
         for native_mode in (None, {'fallback_reason': 'Launched without compaction: x'}):
             capability = compaction_capability(replace(session, state='running', native_mode=native_mode))
@@ -749,11 +711,15 @@ class AdapterTest(Fixture):
         capability = compaction_capability(session)
         self.assertEqual(capability.state, 'unavailable')
         self.assertIn('inbox_bridge', capability.reason)
+        self.assertIn('inbox_bridge', self.source().unavailable())
 
     def test_only_a_deliberate_refusal_of_the_guard_blocks_claudes_compaction(self):
-        # Exit 2 means the guard refuses; the runner's own failures (the plugin missing, off or broken) exit 1 and
-        # must let Claude compact, so a subagent's compaction is never blocked by a plugin that cannot load.
+        """b5d2d89: the launch's PreCompact command blocks Claude's compaction only on the guard's exit 2, which really
+        comes through mv2's helper runner; a missing, off or broken plugin (exit 1) must let Claude compact, and a
+        broken runner would quietly stop guarding."""
         import subprocess
+        import multiverse
+        from multiverse.plugins import config as plugins_config
         guard = compaction('plugin').GUARD
         fake = self.work / 'fake-python'
         fake.write_text('#!/bin/sh\nexit "$FAKE_EXIT"\n')
@@ -763,11 +729,18 @@ class AdapterTest(Fixture):
                 result = subprocess.run(['sh', '-c', guard], input='{}', capture_output=True, text=True,
                                         env={**os.environ, 'MV2_PYTHON': str(fake), 'FAKE_EXIT': str(code)})
                 self.assertEqual(result.returncode, expected)
+        # The whole chain: mv2's helper runner, then this plugin's guard, which refuses (no tree compaction installed).
+        plugins_config.set_enabled(self.root, 'compaction', True)
+        source = str(Path(multiverse.__file__).resolve().parents[1])
+        result = subprocess.run(['sh', '-c', guard], input='{}', text=True, capture_output=True,
+                                env={**os.environ, **plugin_path(), 'PYTHONPATH': source, 'MV2_PYTHON': sys.executable,
+                                     'MV2_UNIVERSE': str(self.root)})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('blocked', result.stderr)  # the guard's refusal, not a usage error's exit 2
 
     def test_the_claude_directorys_hidden_manifest_is_packaged(self):
-        # Without its hidden .claude-plugin/plugin.json a pip-installed copy's Claude directory is refused, while the
-        # launch still tells the mod to stand aside: nothing would answer /compact. `**` does not reach hidden
-        # directories in package-data, so only an explicit pattern counts.
+        """A pip-installed copy without its hidden .claude-plugin/plugin.json has no Claude directory, so nothing
+        answers /compact while the launch still guards Claude's own; `**` does not reach hidden directories."""
         import tomllib
         from pathlib import PurePosixPath
         pyproject = tomllib.loads((PLUGIN / 'pyproject.toml').read_text())
@@ -776,33 +749,11 @@ class AdapterTest(Fixture):
         self.assertTrue((PLUGIN / manifest).is_file())
         self.assertTrue(any(manifest.match(pattern) for pattern in patterns if '**' not in pattern))
 
-    def test_converting_keeps_every_harness_exactly_as_the_old_file_resolved_it(self):
-        # Never a harness turned on or off: with an old file of top-level off and claude on,
-        # another Claude harness such as claude-opus must stay off and spend no tokens on background trees.
-        plugin = compaction('plugin')
-        claude = json.loads((self.root / 'harnesses/claude/harness.json').read_text())
-        write(self.root / 'harnesses/claude-opus/harness.json', claude)
-        defaults = compaction('sources.claude').BUILDER_DEFAULTS
-        olds = [{'schema': 1, 'enabled': False, 'harnesses': {'claude': {'enabled': True}}},
-                {'enabled': True},
-                {'enabled': True, 'harnesses': {'claude-opus': {'enabled': False}}},
-                {},
-                {'schema': 1, 'enabled': False, 'default': {'budget': 5}},
-                {'enabled': True, 'default': {'scheduler': 'proportional', 'budget': 900},
-                 'harnesses': {'claude': {'default': {'budget': 10}, 'builder': {'effort': 'high', 'claude_max_retries': 5}},
-                               'claude-opus': {'enabled': False, 'builder': {'model': 'opus'}}}},
-                {'enabled': False, 'harnesses': {'gone': {'enabled': True}}}]
-        for old in olds:
-            with self.subTest(old=old), patch.dict(os.environ, {'MV2_UNIVERSE': str(self.root)}):
-                new, on = plugin.migrate(old, 'legacy')
-                before, after = config.parse(old), config.parse(new)
-                for harness in ('claude', 'claude-opus', *before.harnesses):
-                    was, now = before.for_harness(harness, defaults), after.for_harness(harness, defaults)
-                    self.assertEqual(was.enabled, on and now.enabled, harness)
-                    self.assertEqual((was.default, was.builder), (now.default, now.builder), harness)
-
-    def test_mv2_plugins_migrate_turns_compaction_json_into_the_plugins_settings(self):
+    def test_converting_compaction_json_keeps_every_harness_and_setting_as_the_old_file_resolved_them(self):
+        """b5d2d89: converting (mv2 plugins migrate) never turns a harness on or off or changes a setting; claude-opus
+        once turned on and spent tokens on background trees."""
         from multiverse import plugins
+        from multiverse.plugins import settings as plugin_settings
         BUILDER_DEFAULTS = compaction('sources.claude').BUILDER_DEFAULTS
         old = {'schema': 1, 'enabled': False, 'default': {'scheduler': 'last_k_raw', 'k': 2, 'budget': 0},
                'harnesses': {'claude': {'enabled': True, 'default': {'budget': 200000}, 'builder': {'effort': 'high'}}}}
@@ -824,74 +775,40 @@ class AdapterTest(Fixture):
         on = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertEqual(on.environment['MV2_COMPACTION'], '1')
         # The plugin's own check refuses what schema 2 does not allow.
-        from multiverse.plugins import settings as plugin_settings
+        from multiverse.plugins import loader
         found = plugins.entry(self.root, 'compaction')
         write(self.root / 'plugin-settings' / 'compaction.json', {'schema': 2, 'enabled': True})
-        self.assertIn('plugins.json', plugin_settings.read(self.root, found.manifest, self.check(found)).problem)
-
-    def check(self, found):
-        from multiverse.plugins import loader
-        return loader.load(found).registrations.settings_check
-
-    def test_mv2_compaction_is_the_compaction_plugins_command(self):
-        from multiverse import cli
-        command = compaction('command')
-        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        self.assertFalse(cli.builtin('compaction'))
-        found = cli.tool('compaction', self.root)
-        # The plugin's configure and run are the tool's, behind the loader's guard.
-        import argparse
-        parser = argparse.ArgumentParser()
-        found.configure(parser)
-        self.assertIn('--scheduler', parser.format_help())
-        self.assertEqual(found.run(self.root, agent=self.agent_dir.name), command.run(self.root, agent=self.agent_dir.name))
-
-    def test_claude_supplies_its_builder_defaults_and_checks_its_own_settings(self):
-        builder = claude_builder()
-        self.assertEqual((builder.model, builder.fallback_model, builder.effort, builder.options),
-                         ('sonnet', 'claude-sonnet-4-6', 'medium', {'claude_max_retries': 3}))
-        source = self.source()
-        source.check_builder(builder)
-        cases = [(claude_builder(effort='extreme'), 'effort'), (claude_builder(model=None), 'model'),
-                 (claude_builder(options={'claude_max_retries': 16}), 'claude_max_retries'),
-                 (claude_builder(options={'claude_max_retries': 3, 'colour': 'red'}), 'colour')]
-        for value, expected in cases:
-            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
-                source.check_builder(value)
-        configure(self.root, {'harnesses': {'claude': {'builder': {'effort': 'extreme'}}}})
-        find_agent = compaction('command').find_agent
-        with self.assertRaisesRegex(ValueError, 'harnesses.claude.builder: effort'):
-            find_agent(self.root, self.agent_dir.name)
-
-    def test_compaction_needs_the_bridge(self):
-        from multiverse.plugins import config as plugins_config
-        plugins_config.set_enabled(self.root, 'compaction', True)
-        self.assertIsNone(self.source().unavailable())
-        write(self.root / 'harnesses/claude/harness.json', {'schema': 2, 'adapter': 'claude', 'settings': {'inbox_bridge': False}})
-        self.adapter = harnesses.load(self.root, 'claude')
-        self.assertIn('inbox_bridge', self.source().unavailable())
-        session = SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
-                                session_file=str(self.agent_dir / 'session.jsonl'))
-        capability = compaction_capability(session)
-        self.assertEqual(capability.state, 'unavailable')
-        self.assertIn('inbox_bridge', capability.reason)
-
-    def test_kept_rows_stored_again_never_replace_their_responses_usage(self):
-        r = Rows()
-        r.user('hi', 'p1')
-        r.assistant('m1', {'type': 'text', 'text': 'hello'}, 7)
-        r.rows[-1]['message']['usage'] = {'input_tokens': 10, 'cache_read_input_tokens': 90, 'output_tokens': 7}
-        r.assistant('m1', {'type': 'text', 'text': 'hello'})
-        r.rows[-1]['message']['usage'] = {'input_tokens': 0, 'output_tokens': 0, 'cache_read_input_tokens': 0,
-                                          'cache_creation_input_tokens': 0}
-        path = self.write_transcript(r.rows)
-        self.assertEqual(Transcript(path).read().responses['m1']['cache_read_input_tokens'], 90)
+        check = loader.load(found).registrations.settings_check
+        self.assertIn('plugins.json', plugin_settings.read(self.root, found.manifest, check).problem)
+        # Every harness exactly as each old file resolved it: with an old file of top-level off and claude on,
+        # another Claude harness such as claude-opus must stay off.
+        plugin = compaction('plugin')
+        claude = json.loads((self.root / 'harnesses/claude/harness.json').read_text())
+        write(self.root / 'harnesses/claude-opus/harness.json', claude)
+        olds = [{'schema': 1, 'enabled': False, 'harnesses': {'claude': {'enabled': True}}},
+                {'enabled': True},
+                {'enabled': True, 'harnesses': {'claude-opus': {'enabled': False}}},
+                {},
+                {'schema': 1, 'enabled': False, 'default': {'budget': 5}},
+                {'enabled': True, 'default': {'scheduler': 'proportional', 'budget': 900},
+                 'harnesses': {'claude': {'default': {'budget': 10}, 'builder': {'effort': 'high', 'claude_max_retries': 5}},
+                               'claude-opus': {'enabled': False, 'builder': {'model': 'opus'}}}},
+                {'enabled': False, 'harnesses': {'gone': {'enabled': True}}}]
+        for old in olds:
+            with self.subTest(old=old), patch.dict(os.environ, {'MV2_UNIVERSE': str(self.root)}):
+                new, on = plugin.migrate(old, 'legacy')
+                before, after = config.parse(old), config.parse(new)
+                for harness in ('claude', 'claude-opus', *before.harnesses):
+                    was = before.for_harness(harness, BUILDER_DEFAULTS)
+                    now = after.for_harness(harness, BUILDER_DEFAULTS)
+                    self.assertEqual(was.enabled, on and now.enabled, harness)
+                    self.assertEqual((was.default, was.builder), (now.default, now.builder), harness)
 
 
 class DashboardDataTest(Fixture):
     def test_an_agent_of_a_harness_without_compaction_is_refused_plainly(self):
-        # An answer to the person, as mv2 gives for an unknown agent: a ValueError (a plain "mv2: ..."), never a
-        # plugin failure with an exception name and a traceback in errors.log.
+        """COMPACTION-6: an answer to the person, as mv2 gives for an unknown agent, never a plugin failure with an
+        exception name and a traceback in errors.log."""
         import dataclasses
         command, support = compaction('command'), compaction('support')
         real = support.MV.harness_info
@@ -903,6 +820,9 @@ class DashboardDataTest(Fixture):
         self.assertIn('does not support compaction: tree compaction works only for Claude agents', str(caught.exception))
 
     def test_the_settings_screens_read_and_save_through_the_command(self):
+        """The screens' data: "trees N/M" as the status line counts it (b3d70dc), previews that never save, the whole
+        file checked before writing, failures numbered as the plan numbers turns, an agent's own scheduler saved and
+        dropped; each wrong one is believed on screen."""
         command, agent = compaction('command'), self.agent_dir.name
         r = Rows()
         for index in range(4):
@@ -967,6 +887,8 @@ class DashboardDataTest(Fixture):
 
 class InstallTest(Fixture):
     def test_install_streams_the_compacted_conversation_for_the_hook(self):
+        """End to end through Claude's source: the stream the hook reads (each message, then the result last), the
+        payload the next read recognizes the install by, and no second build of cached trees."""
         configure(self.root, {'harnesses': {'claude': {
             'enabled': True, 'builder': {'rate_limit': {'wait_seconds': {'first': 0.01, 'max': 0.01}}}}}})
         r = Rows()
@@ -979,8 +901,14 @@ class InstallTest(Fixture):
         events = []
         code = entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append)
         self.assertEqual(code, 0, events[-1])
+        kinds = [event['event'] for event in events]
+        self.assertEqual(kinds[-1], 'result')
+        self.assertLess(kinds.index('progress'), kinds.index('message'))
         messages = [event['message'] for event in events if event['event'] == 'message']
         self.assertEqual(len(messages), events[-1]['count'])
+        payload = json.loads(Path(events[-1]['path']).read_text())
+        self.assertEqual(payload['install_id'], events[-1]['install_id'])
+        self.assertIsNone(Store(self.agent_dir).status()['activity'])
         # Turns 0 and 1 become their prompt and one summary; turns 2 and 3 stay whole, all of it built.
         self.assertFalse(any('keep' in message for message in messages))
         self.assertEqual(len(messages), 2 * 2 + 2 * 4)

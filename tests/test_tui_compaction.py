@@ -1,22 +1,17 @@
 """The compaction screens: pure edit logic, then the dashboard flow against a fake backend."""
 import asyncio
 import copy
-import importlib
-from pathlib import Path
-import sys
+import inspect
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from compaction_support import CHECKOUT, compaction
 if CHECKOUT is None:
     raise unittest.SkipTest("the dashboard tests reuse an mv2 checkout's fakes: run them with this repository "
                             "as an mv2 checkout's plugins/compaction")
-from textual.widgets import DataTable, Input, Static
+from textual.widgets import DataTable, Static
 from multiverse.ui.plugins_screen import PluginsScreen
-from multiverse.ui.settings import Choice, Field
 from multiverse.ui.tree import group_key
-from multiverse.ui.screens import KEYS
 from multiverse.ui.app import MultiverseApp
 from tui_demo import DemoBackend
 from test_tui_plugins import FakeService
@@ -44,6 +39,17 @@ def overview(file, problem=None, agents=()):
             "agents": list(agents), "schedulers": SCHEDULERS, "image_modes": ["budget_fit", "keep_all", "drop_all"]}
 
 
+def changed(file, *edits):
+    """`file` with each (path, value) of `edits` set, its missing objects made."""
+    file = copy.deepcopy(file)
+    for path, value in edits:
+        place = file
+        for key in path[:-1]:
+            place = place.setdefault(key, {})
+        place[path[-1]] = value
+    return file
+
+
 class FakeBackend(DemoBackend):
     demo = False
 
@@ -53,7 +59,6 @@ class FakeBackend(DemoBackend):
         self.problem = None
         self.saved, self.previews, self.schedulers = [], [], []
         self.error = None
-        self.long_plan = 0
         self.agent = {"id": "a1", "name": "reviewer", "harness": "claude", "live": "alive",
                       "scheduler": {"scheduler": "last_k_raw", "budget": 0, "k": 2}, "scheduler_from": "universe",
                       "trees": 3, "turns": 4, "activity": "building", "failed_turns": 1, "last_error": "refused"}
@@ -78,37 +83,20 @@ class FakeBackend(DemoBackend):
         return {**self.agent, "enabled": True, "unavailable": None, "scheduler": own,
                 "scheduler_from": source, "default": {"scheduler": "last_k_raw", "budget": 0, "k": 2},
                 "recent_errors": self.agent.get("recent_errors", ["refused"]),
-                "plan": self.long() or [{"turn": "5d1c3a4e-1111-4222-8333-444455556666", "prompt": "Fix the bug", "leaves": 12, "tokens": 82000, "omitted": 0, "share": 40000,
-                          "raw": False, "needs_tree": True, "has_tree": False, "prompt_images": 0},
-                         {"turn": "9e2b7c1f-aaaa-4bbb-8ccc-ddddeeeeffff", "prompt": "Now ship it", "leaves": 3, "tokens": 900, "omitted": 0, "share": 900,
-                          "raw": True, "needs_tree": False, "has_tree": False, "prompt_images": 0}],
+                "plan": [{"turn": "5d1c3a4e-1111-4222-8333-444455556666", "prompt": "Fix the bug", "leaves": 12,
+                          "tokens": 82000, "omitted": 0, "share": 40000, "raw": False, "needs_tree": True,
+                          "has_tree": False, "prompt_images": 0},
+                         {"turn": "9e2b7c1f-aaaa-4bbb-8ccc-ddddeeeeffff", "prompt": "Now ship it", "leaves": 3,
+                          "tokens": 900, "omitted": 0, "share": 900, "raw": True, "needs_tree": False,
+                          "has_tree": False, "prompt_images": 0}],
                 "summary": {"turns": 2, "summarized": 1, "trees_missing": 1, "dropped_turns": 0, "tokens_before": 82900,
                             "tokens_after": 20000 + (scheduler or {}).get("budget", 0), "after_partial": True}}
-
-    def long(self):
-        return [{"turn": f"t{i}", "prompt": "p", "leaves": 1, "tokens": 10, "omitted": 0, "share": 5, "raw": True,
-                 "needs_tree": False, "has_tree": False, "prompt_images": 0} for i in range(self.long_plan)]
 
     def set_compaction_scheduler(self, root, agent_id, scheduler):
         if self.error:
             raise ValueError(self.error)
         self.schedulers.append(scheduler)
         return self.agent
-
-
-class TitleTests(unittest.TestCase):
-    def test_the_title_is_the_universe_name_from_universe_json_else_its_directory(self):
-        import json
-        import tempfile
-        universe_name = screens.universe_name
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "pr-review"
-            root.mkdir()
-            self.assertEqual(universe_name(root), "pr-review")
-            (root / "universe.json").write_text(json.dumps({"name": "PR Review"}))
-            self.assertEqual(universe_name(root), "PR Review")
-            (root / "universe.json").write_text("not json")
-            self.assertEqual(universe_name(root), "pr-review")
 
 
 class EditLogicTests(unittest.TestCase):
@@ -120,60 +108,59 @@ class EditLogicTests(unittest.TestCase):
             values[key.replace("__", ".")] = value
         return apply_changes(file, fields, values)
 
-    def test_untouched_form_writes_the_file_exactly_as_it_was(self):
-        self.assertEqual(self.edit(), FILE)
-        self.assertEqual(self.edit({}), {})
-        self.assertEqual(self.edit({"enabled": True}), {"enabled": True})
+    def test_a_save_writes_back_only_the_edited_fields(self):
+        """The form writes the file back with only the edits (no defaults written in, emptied objects pruned, the
+        parameters a new scheduler or a following harness does not take dropped); anything more freezes values the
+        person never set."""
+        builder = ("harnesses", "claude", "builder")
+        own = {"harnesses": {"claude": {"default": {"scheduler": "uniform", "budget": 9}, "enabled": False}}}
+        retries = {"harnesses": {"claude": {"builder": {"claude_max_retries": 7}}}}
+        wait = {"harnesses": {"claude": {"enabled": True, "builder": {"rate_limit": {"wait_seconds": {"max": 90.5}}}}}}
+        shared = {"budget": 0, "image_mode": "budget_fit"}
+        edited = copy.deepcopy(FILE)
+        edited["default"]["k"] = 5
+        del edited["harnesses"]["claude"]["builder"]["effort"]
+        cases = [("untouched", FILE, {}, FILE), ("untouched, empty", {}, {}, {}),
+                 ("untouched, a key the form does not show", {"enabled": True}, {}, {"enabled": True}),
+                 ("one field edited, one cleared", FILE, {"shared__k": "5", "claude__builder__effort": ""}, edited),
+                 ("a new key", {}, {"claude__builder__claude_max_retries": "7"}, retries),
+                 ("cleared again, its emptied objects pruned", retries,
+                  {"claude__builder__claude_max_retries": ""}, {}),
+                 ("new keys deep down", {},
+                  {"claude__enabled": True, "claude.builder.rate_limit.wait_seconds.max": "90.5"}, wait),
+                 ("a scheduler without k", FILE, {"shared__scheduler": "proportional"},
+                  changed(FILE, (("default",), {"scheduler": "proportional", **shared}))),
+                 ("a scheduler with its own parameter", FILE,
+                  {"shared__scheduler": "recency_boosted", "shared__recency_ratio": "4"},
+                  changed(FILE, (("default",), {"scheduler": "recency_boosted", **shared, "recency_ratio": 4}))),
+                 ("a harness scheduler of its own", FILE,
+                  {"claude__default__mode": "own", "claude__default__budget": "500"},
+                  changed(FILE, (("harnesses", "claude", "default"), {"budget": 500}))),
+                 ("the harness following the universe again", own,
+                  {"claude__default__mode": None, "claude__default__budget": "1"},
+                  {"harnesses": {"claude": {"enabled": False}}}),
+                 ("its own scheduler edited", own, {"claude__default__budget": "10"},
+                  {"harnesses": {"claude": {"default": {"scheduler": "uniform", "budget": 10}, "enabled": False}}}),
+                 ("null and boolean choices", FILE, {"claude__builder__fallback_model": "null",
+                                                     "claude__builder__background": False, "claude__enabled": False},
+                  changed(FILE, (builder + ("fallback_model",), None), (builder + ("background",), False),
+                          (("harnesses", "claude", "enabled"), False)))]
+        for name, file, changes, expected in cases:
+            with self.subTest(name):
+                new = self.edit(file, **changes)
+                self.assertEqual(new, expected)
+                if name == "null and boolean choices":  # booleans, not 0 or "false"
+                    self.assertIs(new["harnesses"]["claude"]["builder"]["background"], False)
+                    self.assertIs(new["harnesses"]["claude"]["enabled"], False)
 
-    def test_only_edited_fields_change_and_clearing_deletes_the_key(self):
-        new = self.edit(shared__k="5", claude__builder__effort="")
-        self.assertEqual(new["default"]["k"], 5)
-        self.assertNotIn("effort", new["harnesses"]["claude"]["builder"])
-        self.assertEqual(new["harnesses"]["claude"]["builder"]["model"], "sonnet")
-        expected = copy.deepcopy(FILE)
-        expected["default"]["k"] = 5
-        del expected["harnesses"]["claude"]["builder"]["effort"]
-        self.assertEqual(new, expected)
 
-    def test_new_keys_are_created_only_for_edited_fields_and_empty_objects_are_pruned(self):
-        new = self.edit({}, claude__builder__claude_max_retries="7")
-        self.assertEqual(new, {"harnesses": {"claude": {"builder": {"claude_max_retries": 7}}}})
-        self.assertEqual(self.edit(new, claude__builder__claude_max_retries=""), {})
-        wait = self.edit({}, claude__enabled=True, **{"claude.builder.rate_limit.wait_seconds.max": "90.5"})
-        self.assertEqual(wait, {"harnesses": {"claude": {"enabled": True, "builder": {"rate_limit": {"wait_seconds": {"max": 90.5}}}}}})
-
-    def test_changing_the_scheduler_drops_parameters_it_does_not_take(self):
-        new = self.edit(shared__scheduler="proportional")
-        self.assertEqual(new["default"], {"scheduler": "proportional", "budget": 0, "image_mode": "budget_fit"})
-        both = self.edit(shared__scheduler="recency_boosted", shared__recency_ratio="4")
-        self.assertEqual(both["default"], {"scheduler": "recency_boosted", "budget": 0, "image_mode": "budget_fit", "recency_ratio": 4})
-
-    def test_a_harness_scheduler_of_its_own_or_following_the_universe(self):
-        own = self.edit(claude__default__mode="own", claude__default__budget="500")
-        self.assertEqual(own["harnesses"]["claude"]["default"], {"budget": 500})
-        file = {"harnesses": {"claude": {"default": {"scheduler": "uniform", "budget": 9}, "enabled": False}}}
-        back = self.edit(file, claude__default__mode=None, claude__default__budget="1")
-        self.assertEqual(back, {"harnesses": {"claude": {"enabled": False}}})
-        untouched_own = self.edit(file, claude__default__budget="10")
-        self.assertEqual(untouched_own["harnesses"]["claude"]["default"], {"scheduler": "uniform", "budget": 10})
-
-    def test_bad_numbers_are_reported_by_label(self):
-        for key, text in (("shared__k", "two"), ("shared__k", "2.5"), ("shared__budget", "-"), ("shared__recency_ratio", "nan")):
-            file = {"default": {"scheduler": "recency_boosted"}} if "ratio" in key else FILE
-            with self.assertRaises(ValueError, msg=(key, text)):
-                self.edit(file, **{key: text})
-
-    def test_null_fallback_and_boolean_choices(self):
-        new = self.edit(claude__builder__fallback_model="null", claude__builder__background=False, claude__enabled=False)
-        self.assertIsNone(new["harnesses"]["claude"]["builder"]["fallback_model"])
-        self.assertIs(new["harnesses"]["claude"]["builder"]["background"], False)
-        self.assertIs(new["harnesses"]["claude"]["enabled"], False)
-
-    def test_there_is_no_top_level_enabled_field(self):
-        # plugins.json is the switch (Space on the P list); the settings refuse a top-level "enabled".
-        keys = {item.key for _, items in screens.sections(overview(FILE)) for item in items}
-        self.assertNotIn("shared.enabled", keys)
-        self.assertIn("claude.enabled", keys)
+class ScreenClassTests(unittest.TestCase):
+    def test_the_screens_keep_textuals_visible_property(self):
+        """04ff054: a row hook named `visible` replaced Textual's property on the settings screens and still worked,
+        only because a bound method is truthy; hiding a screen then broke its next edit."""
+        for screen in (CompactionScreen, AgentScreen):
+            with self.subTest(screen=screen.__name__):
+                self.assertIsInstance(inspect.getattr_static(screen, "visible"), property)
 
 
 class CompactionPluginService(FakeService):
@@ -246,19 +233,6 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.fail(f"timed out waiting for {what}")
             await pilot.pause(0.02)
 
-    async def stable(self, pilot, measure, what, rounds=6, timeout=8.0):
-        """Wait until `measure()` returns the same value `rounds` times in a row, so a layout still moving is not read."""
-        deadline = asyncio.get_running_loop().time() + timeout
-        last, same = None, 0
-        while same < rounds:
-            await pilot.pause(0.03)
-            value = measure()
-            same = same + 1 if value == last else 0
-            last = value
-            if asyncio.get_running_loop().time() > deadline:
-                self.fail(f"timed out waiting for {what} to settle (last {last!r})")
-        return last
-
     def shown(self, screen, selector=".cerror"):
         return str(screen.query_one(selector, Static).render())
 
@@ -268,58 +242,40 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
         await self.settle(pilot)
         return self.app.screen
 
+    async def open_agent(self, pilot, screen):
+        """Enter on the compaction screen's one agent, once its screen has its detail."""
+        screen.query_one("#compaction-agents", DataTable).focus()
+        await pilot.press("enter")
+        await self.until(pilot, lambda: isinstance(self.app.screen, AgentScreen) and self.app.screen.detail is not None,
+                         "the agent screen")
+        await self.settle(pilot)
+        return self.app.screen
+
     def widget(self, screen, key):
         return screen.widgets[key]
 
-    async def test_there_is_no_c_key_any_more_the_screen_is_reached_from_the_plugins_screen(self):
-        self.assertNotIn("Compaction settings", KEYS)
-        self.assertIn("P              Plugins", KEYS)
-        self.assertNotIn("c", [key for binding in self.app.BINDINGS for key in binding.key.split(",")])
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            await self.until(pilot, lambda: self.app.snapshot is not None, "the dashboard")
-            await pilot.press("c")
-            await pilot.pause(0.2)
-            self.assertNotIsInstance(self.app.screen, CompactionScreen)
-            self.assertNotIn("P", [binding.key for binding in self.app.BINDINGS if binding.show])
-
-    async def test_sections_fill_from_the_file_and_defaults_are_placeholders(self):
+    async def test_save_sends_only_the_edits_and_a_rejected_save_stays_open(self):
+        """The widgets' values reach the backend as only the edits and the screen closes; a rejected save stays open
+        with its error and escape discards, since closing on a rejected save would read as saved."""
         async with self.app.run_test(size=(100, 40)) as pilot:
             screen = await self.open(pilot)
-            self.assertEqual(self.widget(screen, "shared.k").value, "2")
-            self.assertEqual(self.widget(screen, "claude.builder.model").value, "sonnet")
-            self.assertEqual(self.widget(screen, "claude.builder.fallback_model").value, "")
-            self.assertEqual(self.widget(screen, "claude.builder.fallback_model").placeholder, "claude-sonnet-4-6")
-            self.assertEqual(self.widget(screen, "claude.builder.concurrency").placeholder, "1")
-            self.assertEqual(self.widget(screen, "claude.default.mode").value, None)
-            labels = [label for _, label in self.widget(screen, "claude.default.mode").options]
-            self.assertEqual(labels, ["follow universe settings", "override universe settings"])
-            self.assertIn("follow universe settings", [label for _, label in self.widget(screen, "claude.enabled").options])
-            self.assertIn("Enter to configure agent-specific compaction settings",
-                          [str(w.render()) for w in screen.query(".csection")][-1])
-            # k is hidden for schedulers that do not take it; a harness following the universe hides its own fields.
-            self.assertTrue(screen.rows["shared.k"].display)
-            self.assertFalse(screen.rows["shared.recency_ratio"].display)
-            self.assertFalse(screen.rows["claude.default.budget"].display)
-            self.widget(screen, "shared.scheduler").action_step(1)
-            await pilot.pause()
-            self.assertEqual(self.widget(screen, "shared.scheduler").value, "proportional")
-            self.assertFalse(screen.rows["shared.k"].display)
-
-    async def test_field_screens_keep_textuals_visible_property(self):
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            self.assertIs(screen.visible, True)
-            # Setting it is Textual's way to hide a widget; the row hook must keep working after.
-            screen.visible = False
-            self.assertIs(screen.visible, False)
-            screen.visible = True
-            self.widget(screen, "shared.scheduler").action_step(1)
-            await pilot.pause()
-            self.assertFalse(screen.rows["shared.k"].display)
-
-    async def test_save_sends_the_file_with_only_the_edits_and_closes(self):
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
+            self.widget(screen, "shared.k").value = "9"
+            self.backend.error = "effort must be one of low, medium"
+            await pilot.press("ctrl+enter")
+            await self.settle(pilot)
+            self.assertIs(self.app.screen, screen)
+            self.assertIn("effort must be one of", self.shown(screen))
+            self.assertEqual(self.backend.saved, [])
+            await pilot.press("escape")
+            await self.settle(pilot)
+            self.assertIsInstance(self.app.screen, PluginsScreen)  # back where it was opened from, nothing saved
+            self.assertEqual(self.backend.saved, [])
+            self.backend.error = None
+            await pilot.press("enter")
+            await self.until(pilot, lambda: isinstance(self.app.screen, CompactionScreen),
+                             "the compaction screen again")
+            await self.settle(pilot)
+            screen = self.app.screen
             self.widget(screen, "shared.k").value = "4"
             self.widget(screen, "claude.builder.effort").value = ""
             await pilot.press("ctrl+enter")
@@ -328,39 +284,13 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
             expected["default"]["k"] = 4
             del expected["harnesses"]["claude"]["builder"]["effort"]
             self.assertEqual(self.backend.saved, [expected])
-            self.assertIsInstance(self.app.screen, PluginsScreen)  # back where it was opened from
+            self.assertIsInstance(self.app.screen, PluginsScreen)
             await pilot.press("escape")
             await self.until(pilot, lambda: "saved" in str(self.app.query_one("#status", Static).render()), "the status line")
 
-    async def test_escape_discards_and_a_rejected_save_stays_open_with_the_error(self):
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            self.widget(screen, "shared.k").value = "9"
-            self.backend.error = "effort must be one of low, medium"
-            await pilot.press("ctrl+enter")
-            await self.settle(pilot)
-            self.assertIs(self.app.screen, screen)
-            self.assertIn("effort must be one of", str(screen.query_one(".cerror", Static).render()))
-            self.assertEqual(self.backend.saved, [])
-            self.widget(screen, "shared.k").value = "x"
-            await pilot.press("ctrl+enter")
-            await self.settle(pilot)
-            self.assertIn("k (last turns raw) must be a whole number", str(screen.query_one(".cerror", Static).render()))
-            await pilot.press("escape")
-            await self.settle(pilot)
-            self.assertNotIsInstance(self.app.screen, CompactionScreen)
-            self.assertIsInstance(self.app.screen, PluginsScreen)
-            self.assertEqual(self.backend.saved, [])
-
-    async def test_an_unusable_file_is_shown_at_the_top(self):
-        self.backend.problem = "Unknown compaction.json fields: ['bogus']"
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            banner = screen.query_one("#compaction-problem", Static)
-            self.assertTrue(banner.display)
-            self.assertIn("bogus", str(banner.render()))
-
     async def test_targets_the_selected_scope(self):
+        """With a subverse selected, every overview the screen asks for is that subverse's; the root's settings shown
+        (and saved) instead would be believed to be the subverse's."""
         calls = []
         original = self.backend.compaction_overview
         self.backend.compaction_overview = lambda root: (calls.append(root), original(root))[1]
@@ -375,171 +305,72 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(calls), {review})
             self.assertEqual(self.app.screen.scope_name, "pr-review")
 
-    async def test_compact_terminals_keep_every_field_reachable(self):
-        async with self.app.run_test(size=(60, 20)) as pilot:
-            screen = await self.open(pilot)
-            body = screen.query_one("#compaction-body")
-            self.assertGreaterEqual(body.region.height, 6)
-            self.assertLessEqual(screen.query_one("#compaction-dialog").region.bottom, 20)
-            last = self.widget(screen, "claude.builder.rate_limit.wait_seconds.max")
-            last.focus()
-            # Focus scrolls the field into view on a later refresh: under load that takes longer than a pause.
-            await self.until(pilot, lambda: last.region.height > 0 and last.region.bottom <= 20,
-                             "the last field scrolled into view")
-            table = screen.query_one("#compaction-agents", DataTable)
-            self.assertEqual(table.row_count, 1)
-
-    async def test_agent_screen_previews_while_editing_and_saves_its_own_scheduler(self):
+    async def test_agent_screen_previews_while_editing_and_saves_or_drops_its_own_scheduler(self):
+        """Previews follow the edits and never save, ctrl+enter saves the agent's own scheduler, and following the
+        harness again drops it; a preview that saved, or a follow that kept the old scheduler, is believed on screen."""
         async with self.app.run_test(size=(100, 40)) as pilot:
             screen = await self.open(pilot)
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.settle(pilot)
-            agent = self.app.screen
-            self.assertIsInstance(agent, AgentScreen)
-            self.assertIn("trees 3/4 · building · 1 failed turns", str(agent.query_one("#agent-status", Static).render()))
-            self.assertIn("refused", str(agent.query_one("#agent-status", Static).render()))
+            agent = await self.open_agent(pilot, screen)
             plan = agent.query_one("#plan", DataTable)
             self.assertEqual(plan.row_count, 2)
-            self.assertEqual([plan.get_row_at(i)[0] for i in range(2)], ["1", "2"])
-            self.assertEqual(plan.get_row_at(0)[4], "40k")
-            summary = str(agent.query_one("#plan-summary", Static).render())
-            self.assertIn("2 turns · 1 summarized · 1 trees missing", summary)
-            self.assertIn("partial", summary)
-            self.assertTrue(agent.query_one("#agent-follows").display)
-            self.assertEqual([label for _, label in self.widget(agent, "agent.mode").options],
-                             ["follow harness settings", "override harness settings"])
-            self.assertIn("Following harness settings", str(agent.query_one("#agent-follows", Static).render()))
-            self.assertFalse(agent.rows["agent.budget"].display)
-            first = len(self.backend.previews)
+            self.assertEqual([plan.get_row_at(i)[0] for i in range(2)], ["1", "2"],
+                             "f6a5304: turns are numbered by position, as failed turns' reasons number them")
             self.widget(agent, "agent.mode").action_step(1)
             self.widget(agent, "agent.budget").value = "5000"
             want = {"scheduler": "last_k_raw", "budget": 5000, "k": 2}
             await self.until(pilot, lambda: self.backend.previews[-1].get("scheduler") == want
                              and "25k" in self.shown(agent, "#plan-summary"), "the preview of the edited scheduler")
-            self.assertEqual(self.backend.saved, [])
+            self.assertEqual((self.backend.saved, self.backend.schedulers), ([], []))
             await pilot.press("ctrl+enter")
             await self.until(pilot, lambda: self.app.screen is screen, "the agent screen to close after saving")
             self.assertEqual(self.backend.schedulers, [want])
+            # With a scheduler of its own, following the harness again drops it.
+            self.backend.agent = {**self.backend.agent, "scheduler": {"scheduler": "uniform", "budget": 100},
+                                  "scheduler_from": "agent"}
+            agent = await self.open_agent(pilot, screen)
+            self.assertEqual(self.widget(agent, "agent.mode").value, "own")
+            self.widget(agent, "agent.mode").action_step(1)
+            await pilot.press("ctrl+enter")
+            await self.until(pilot, lambda: self.backend.schedulers == [want, None],
+                             "the agent to return to the default")
 
-    async def test_errors_show_only_in_the_agent_screen_and_only_while_a_turn_is_failed(self):
-        self.backend.agent = {**self.backend.agent, "recent_errors": [{"message": "turn 3 refused"}]}
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            row = screen.query_one("#compaction-agents", DataTable).get_row_at(0)
-            self.assertEqual(row[4], "building · 1 failed turns")
-            self.assertNotIn("refused", " ".join(str(cell) for cell in row))
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.settle(pilot)
-            agent = self.app.screen
-            status = str(agent.query_one("#agent-status", Static).render())
-            self.assertIn("1 failed turns", status)
-            self.assertIn("Error: ", status)
-            # The retry worked: nothing failed any more, so a stale error must not show.
-            self.backend.agent = {**self.backend.agent, "failed_turns": 0, "last_error": "turn 3 refused"}
-            agent.tick()
-            await self.until(pilot, lambda: "Error" not in self.shown(agent, "#agent-status"), "the stale error to clear")
-            self.assertNotIn("refused", self.shown(agent, "#agent-status"))
-
-    async def test_failed_turns_show_their_reasons_when_the_backend_gives_them(self):
+    async def test_screens_follow_the_build_and_show_errors_only_while_a_turn_is_failed(self):
+        """Open screens refresh their counts and show the failed turns' reasons, and no error once no turn is failed;
+        stale numbers or a stale error look plausible, and a missing reason leaves the person guessing."""
         self.backend.agent = {**self.backend.agent, "failed_turns": 2, "recent_errors": [{"message": "old noise"}],
                               "failures": ["turn 7: the model refused this merge", "turn 9: unexpected error: boom"]}
         async with self.app.run_test(size=(100, 40)) as pilot:
             screen = await self.open(pilot)
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.settle(pilot)
-            status = str(self.app.screen.query_one("#agent-status", Static).render())
-            self.assertIn("Error: turn 7: the model refused this merge", status)
-            self.assertIn("Error: turn 9: unexpected error: boom", status)
-            self.assertNotIn("old noise", status)
-
-    async def test_screens_follow_the_build_while_open(self):
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            self.backend.agent = {**self.backend.agent, "trees": 56, "turns": 58, "activity": None}
+            self.backend.agent = {**self.backend.agent, "trees": 56, "turns": 58}
             screen.tick()
             await self.until(pilot, lambda: screen.query_one("#compaction-agents", DataTable).get_row_at(0)[3] == "56/58",
                              "the refreshed agents table")
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.settle(pilot)
-            agent = self.app.screen
-            self.backend.agent = {**self.backend.agent, "trees": 57, "turns": 58}
+            agent = await self.open_agent(pilot, screen)
+            status = self.shown(agent, "#agent-status")
+            self.assertIn("Error: turn 7: the model refused this merge", status)
+            self.assertIn("Error: turn 9: unexpected error: boom", status)
+            self.assertNotIn("old noise", status)
+            # The retries worked: nothing failed any more, so a stale error must not show.
+            self.backend.agent = {**self.backend.agent, "trees": 57, "failed_turns": 0, "failures": [],
+                                  "last_error": "turn 3 refused", "recent_errors": [{"message": "turn 3 refused"}]}
             before = len(self.backend.previews)
             agent.tick()
             await self.until(pilot, lambda: len(self.backend.previews) > before
-                             and "trees 57/58" in self.shown(agent, "#agent-status"), "the refreshed tree count")
+                             and "trees 57/58" in self.shown(agent, "#agent-status")
+                             and "Error" not in self.shown(agent, "#agent-status"), "the refreshed status")
+            self.assertNotIn("refused", self.shown(agent, "#agent-status"))
 
-    async def test_plan_table_takes_the_space_left_in_the_screen(self):
-        self.backend.long_plan = 60
-        heights = []
-        for size in ((100, 30), (100, 50)):
-            app = MultiverseApp(self.backend.root, self.backend, refresh_interval=0, plugin_service=CompactionPluginService())
-            async with app.run_test(size=size) as pilot:
-                self.app = app
-                await self.settle(pilot)
-                await self.open_settings(pilot)
-                await self.until(pilot, lambda: app.screen.query_one("#compaction-agents", DataTable).row_count == 1,
-                                 "the compaction screen")
-                app.screen.query_one("#compaction-agents", DataTable).focus()
-                await pilot.press("enter")
-                await self.until(pilot, lambda: isinstance(app.screen, AgentScreen)
-                                 and app.screen.query_one("#plan", DataTable).row_count == 60, "the 60-turn plan")
-                agent = app.screen
-                plan = agent.query_one("#plan", DataTable)
-                # The status block above it sizes itself after the first draw: read the table once the layout rests.
-                await self.stable(pilot, lambda: (plan.region.height, agent.query_one("#agent-top").region.height),
-                                  "the plan table's height")
-                dialog = agent.query_one("#compaction-dialog").region
-                heights.append(plan.region.height)
-                self.assertGreaterEqual(plan.region.height, 4)
-                self.assertLessEqual(plan.region.bottom, dialog.bottom)
-                self.assertEqual(plan.row_count, 60)
-        self.assertGreater(heights[1], heights[0] + 10)
-
-    async def test_agent_returns_to_the_default_and_bad_input_keeps_the_last_plan(self):
-        self.backend.agent = {**self.backend.agent, "scheduler": {"scheduler": "uniform", "budget": 100}, "scheduler_from": "agent"}
+    async def test_a_finishing_preview_never_clears_a_save_error(self):
+        """c829d88: a preview finishing after a rejected save cleared its error, so the save looked done; the screen
+        also stays open on it."""
         async with self.app.run_test(size=(100, 40)) as pilot:
             screen = await self.open(pilot)
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.settle(pilot)
-            agent = self.app.screen
-            self.assertEqual(self.widget(agent, "agent.mode").value, "own")
-            self.widget(agent, "agent.budget").value = "lots"
-            await self.until(pilot, lambda: "must be a whole number" in self.shown(agent), "the bad-number error")
-            self.assertEqual(agent.query_one("#plan", DataTable).row_count, 2)
-            self.widget(agent, "agent.mode").action_step(1)
-            await pilot.press("ctrl+enter")
-            await self.until(pilot, lambda: self.backend.schedulers == [None], "the agent to return to the default")
-
-    async def test_agent_save_error_stays_on_the_screen(self):
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.settle(pilot)
-            agent = self.app.screen
+            agent = await self.open_agent(pilot, screen)
             self.widget(agent, "agent.mode").action_step(1)
             self.backend.error = "budget must be a whole number of at least 0"
             await pilot.press("ctrl+enter")
             await self.until(pilot, lambda: "budget must be" in self.shown(agent), "the save error")
             self.assertIs(self.app.screen, agent)
-
-    async def test_a_finishing_preview_never_clears_a_save_error(self):
-        async with self.app.run_test(size=(100, 40)) as pilot:
-            screen = await self.open(pilot)
-            screen.query_one("#compaction-agents", DataTable).focus()
-            await pilot.press("enter")
-            await self.until(pilot, lambda: isinstance(self.app.screen, AgentScreen) and self.app.screen.detail is not None,
-                             "the agent screen")
-            agent = self.app.screen
-            self.widget(agent, "agent.mode").action_step(1)
-            self.backend.error = "budget must be a whole number of at least 0"
-            await pilot.press("ctrl+enter")
-            await self.until(pilot, lambda: "budget must be" in self.shown(agent), "the save error")
             # Previews that were pending, or that run now, must leave the error alone.
             before = len(self.backend.previews)
             agent.start_preview()

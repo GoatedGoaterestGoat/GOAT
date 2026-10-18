@@ -160,7 +160,8 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
                               'settle', '--agent-dir', str(agent.directory), *(['--turn-ended', marker] if marker else [])],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
         started = agent.settings.builder.background and store.worker_holder() is None
-    return status(agent, emit, building=started, marker=marker)
+    status(agent, emit, building=started, marker=marker)
+    return 0
 
 
 def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=time.monotonic) -> int:
@@ -178,7 +179,8 @@ def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=ti
             break
         sleep(SETTLE_POLL)
     building = agent.settings.builder.background and agent.store.worker_holder() is None
-    status(agent, emit=lambda event: None, building=building, marker=marker)
+    if not status(agent, emit=lambda event: None, building=building, marker=marker, only_for=marker):
+        return 0  # a newer turn end's settle publishes, and builds, instead
     return worker(directory) if agent.settings.builder.background else 0
 
 
@@ -205,32 +207,40 @@ def show(agent, facts: dict):
         pass
 
 
-def status(agent, emit=None, building=False, marker=None) -> int:
+def status(agent, emit=None, building=False, marker=None, only_for=None) -> int:
     """One JSON line on where the agent's compaction stands, written to its status-line item too.
 
     With compaction on: `trees`, `turns` and `missing` as counts() says ("trees
     N/M" means the same everywhere), whether a builder runs, and how many turns'
     builds failed. Off, or when the conversation cannot be read (`problem`),
     there are no counts.
+
+    It is learned and written under the agent's publishing lock. `only_for`, a
+    turn-end marker: write only while it is still the newest recorded (a
+    turn end's `settle` that finishes after a newer one's never puts back its
+    older count); returns False, writing nothing, when it is not.
     """
     emit = emit or json_lines()
     store = agent.store
-    facts = {'event': 'status', 'enabled': agent.settings.enabled,
-             'building': building or store.worker_holder() is not None,
-             'failed': len(store.status().get('failures', {}))}
-    if agent.settings.enabled:
-        try:
-            facts.update(counts(agent, marker))
-        except (OSError, ValueError, KeyError) as error:
-            facts['problem'] = str(error)
-    show(agent, facts)
-    if 'turns' in facts:
-        try:
-            store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
-        except (OSError, ValueError):  # what the settings screen shows; best effort
-            pass
+    with store.publishing():
+        if only_for is not None and store.turn_end() not in (None, only_for):
+            return False
+        facts = {'event': 'status', 'enabled': agent.settings.enabled,
+                 'building': building or store.worker_holder() is not None,
+                 'failed': len(store.status().get('failures', {}))}
+        if agent.settings.enabled:
+            try:
+                facts.update(counts(agent, marker))
+            except (OSError, ValueError, KeyError) as error:
+                facts['problem'] = str(error)
+        show(agent, facts)
+        if 'turns' in facts:
+            try:
+                store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
+            except (OSError, ValueError):  # what the settings screen shows; best effort
+                pass
     emit(facts)
-    return 0
+    return True
 
 
 def counts(agent, marker=None) -> dict:
@@ -337,7 +347,8 @@ def main(argv=None) -> int:
         if args.action == 'background':
             return background(args.agent_dir, args.turn_ended)
         if args.action == 'status':
-            return status(_agent(args.agent_dir), marker=args.turn_ended)
+            status(_agent(args.agent_dir), marker=args.turn_ended)
+            return 0
         if args.action == 'settle':
             return settle(args.agent_dir, args.turn_ended)
         return worker(args.agent_dir)

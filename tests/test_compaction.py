@@ -745,6 +745,59 @@ class EntryPointTest(BaseTest):
             popen.assert_not_called()
         self.assertEqual(Store(self.directory).turn_end(), '9')  # off: nothing recorded
 
+    def test_an_older_settle_that_finishes_late_never_overwrites_a_newer_turn_ends_status(self):
+        # Each turn end starts its own settle; an older one can finish after a newer one (it waited on a slower
+        # transcript, say). It must not put back its older count: the newer marker is the one recorded.
+        item = self.directory / 'status-items' / 'compaction.txt'
+
+        class ByMarker(FakeSource):
+            def completed(self, turns, marker):
+                return turns[:{'m1': 1, 'm2': 2}.get(marker, len(turns))]
+
+        source = ByMarker([turn('t0', 1), turn('t1', 1), turn('t2', 1)])
+        store = Store(self.directory)
+        with self.patched(source, background=False), patch.object(entry, 'worker') as worker:
+            store.mark_turn_end('m2')
+            entry.settle(str(self.directory), 'm2', sleep=lambda seconds: None)
+            self.assertEqual(item.read_text(), 'trees 2/2\n')
+            entry.settle(str(self.directory), 'm1', sleep=lambda seconds: None)  # the older turn end's, late
+            worker.assert_not_called()
+        self.assertEqual(item.read_text(), 'trees 2/2\n')
+        self.assertEqual(store.status()['counts']['turns'], 2)
+        self.assertEqual(store.turn_end(), 'm2')
+
+    def test_settles_publish_one_at_a_time_so_the_newest_turn_end_is_written_last(self):
+        # The older settle is computing its count (holding the publishing lock) when the newer turn end is
+        # recorded and its settle starts: the newer one waits, then writes last.
+        item = self.directory / 'status-items' / 'compaction.txt'
+        entered, release = threading.Event(), threading.Event()
+
+        class Slow(FakeSource):
+            def completed(self, turns, marker):
+                if marker == 'm1':
+                    entered.set()
+                    release.wait(5)
+                return turns[:{'m1': 1, 'm2': 2}.get(marker, len(turns))]
+
+        store = Store(self.directory)
+        quick = {'sleep': lambda seconds: None}
+        with self.patched(Slow([turn('t0', 1), turn('t1', 1), turn('t2', 1)]), background=False), \
+                patch.object(entry, 'worker'):
+            store.mark_turn_end('m1')
+            older = threading.Thread(target=entry.settle, args=(str(self.directory), 'm1'), kwargs=quick)
+            older.start()
+            self.assertTrue(entered.wait(5))
+            store.mark_turn_end('m2')
+            newer = threading.Thread(target=entry.settle, args=(str(self.directory), 'm2'), kwargs=quick)
+            newer.start()
+            newer.join(0.3)
+            self.assertTrue(newer.is_alive())  # waiting for the older one's publication
+            release.set()
+            older.join(5)
+            newer.join(5)
+        self.assertEqual(item.read_text(), 'trees 2/2\n')
+        self.assertEqual(store.status()['counts']['turns'], 2)
+
     def test_settle_waits_for_the_turn_to_be_stored_then_writes_the_status_and_builds(self):
         item = self.directory / 'status-items' / 'compaction.txt'
         source = FakeSource([turn('t0', 3), turn('t1', 3)])

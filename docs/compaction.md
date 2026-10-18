@@ -272,7 +272,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   Claude writes a turn's last rows (its final reply and its `turn_duration`
   row) only after the `Stop` hooks ran, so the hook's helper starts a step of
   its own (`settle`) that waits up to 10 s for them, writes the status, and
-  only then builds: a turn is built whole, never from its first rows. Both
+  only then builds: a turn is built whole, never from its first rows. Statuses
+  are written one at a time, and a `settle` that a newer turn end overtook
+  writes nothing, so the newest count always stands. Both
   build only while background building is on. A hot reload of the mod
   (its files changed) starts its state over: the hook awaits its builder call so
   a reload cannot cancel it, and reads the status again after one.

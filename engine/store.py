@@ -207,6 +207,13 @@ class Store:
         with self._status() as status:
             status['errors'] = [*status.get('errors', []), {**entry, 'at': now()}][-RECENT_ERRORS:]
 
+    @contextmanager
+    def publishing(self):
+        """Held while the status is learned and written (status line item, counts), so writers never interleave."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with lock(self.directory / '.publish.lock'):
+            yield
+
     def set_counts(self, counts: dict):
         """The last "trees N/M" status learned (actions.counts), for screens that must not read transcripts."""
         with self._status() as status:

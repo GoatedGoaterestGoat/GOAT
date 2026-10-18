@@ -37,7 +37,7 @@ from .. import support
 from . import config as settings_file
 from .build import Build, Cancelled, Reporter, json_lines
 from .pipeline import CompactionError, compact, conversation, plan
-from .store import Store
+from .store import AgentGone, Store
 
 # A turn whose background build failed is not retried in the background for this long;
 # a compaction that needs it retries it at once.
@@ -97,7 +97,10 @@ def install(directory: str, request: dict, emit) -> int:
     except ValueError as error:
         return fail(f'the compaction command\'s arguments: {error}')
     store = agent.store
-    held = store.install_lock()
+    try:
+        held = store.install_lock()
+    except AgentGone as error:
+        return fail(str(error))
     if held is None:
         return fail('another compaction of this session is already running')
     cancel = threading.Event()
@@ -150,7 +153,7 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
     """
     agent = _agent(directory)
     started = False
-    if agent.settings.enabled:
+    if agent.settings.enabled and not agent.store.gone:
         store = agent.store
         if marker:
             store.mark_turn_end(marker)
@@ -168,7 +171,7 @@ def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=ti
     """Wait until the harness has stored the turns `marker` ended (at most SETTLE_SECONDS), write the status,
     then run the builder when background building is on."""
     agent = _agent(directory)
-    if not agent.settings.enabled:
+    if not agent.settings.enabled or agent.store.gone:
         return 0
     deadline = clock() + SETTLE_SECONDS
     while True:
@@ -201,6 +204,8 @@ def line(facts: dict, compact_failed: bool = False) -> str:
 
 def show(agent, facts: dict):
     """Write the agent's `compaction` status-line item (state/agents/<id>/status-items/compaction.txt)."""
+    if agent.store.gone:  # never recreate the folder of an agent that is gone
+        return
     try:
         support.MV.statusline.write(agent.directory, 'compaction', line(facts, agent.store.status().get('compact_failed', False)))
     except (OSError, ValueError):  # the status line is best effort
@@ -261,7 +266,10 @@ def counts(agent, marker=None) -> dict:
 def worker(directory: str) -> int:
     agent = _agent(directory)
     store = agent.store
-    held = store.worker_lock()
+    try:
+        held = store.worker_lock()
+    except AgentGone:
+        return 0
     if held is None:
         return 0
     cancel = threading.Event()

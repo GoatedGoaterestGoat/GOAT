@@ -148,7 +148,11 @@ mv2 compaction worker --build                           # build the trees a comp
 
 ## Files
 
-Everything belongs to the agent, under `state/agents/<id>/compaction/`:
+Everything belongs to the agent, under `state/agents/<id>/compaction/`, and is
+written only while the agent exists (its folder holds `properties.json`): a
+builder or helper that outlives its agent (removed, or moved to the trash while
+a build or a turn end's `settle` ran) stops and writes nothing, so it never
+recreates the folder.
 
 | Path | Contents |
 | --- | --- |

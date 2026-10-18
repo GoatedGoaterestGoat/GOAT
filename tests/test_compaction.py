@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import threading
 import time
 import unittest
@@ -25,7 +26,7 @@ Build, BuildFailed, Cancelled, Reporter = (getattr(compaction('engine.build'), n
 Leaf, Node, Turn, tree_from_record, tree_record = (getattr(compaction('engine.model'), name)
                                                    for name in ('Leaf', 'Node', 'Turn', 'tree_from_record', 'tree_record'))
 Merge, MergeError = compaction('engine.protocol').Merge, compaction('engine.protocol').MergeError
-Store = compaction('engine.store').Store
+Store, AgentGone = compaction('engine.store').Store, getattr(compaction('engine.store'), 'AgentGone', None)
 
 FAST = config.Builder(rate_limit=config.RateLimit(retries=3, first=0.01, multiplier=2, maximum=0.05))
 
@@ -96,7 +97,17 @@ class Events:
         return [event for event in self.items if event['event'] == name]
 
 
-class SettingsTest(BaseTest):
+class AgentTest(BaseTest):
+    """A universe with agent `a`, its folder holding properties.json as every real agent's does."""
+
+    def setUp(self):
+        super().setUp()
+        agent = self.root / 'state/agents/a'
+        agent.mkdir(parents=True, exist_ok=True)
+        write(agent / 'properties.json', {'id': 'a', 'name': 'a', 'harness': 'fake'})
+
+
+class SettingsTest(AgentTest):
     def setUp(self):
         super().setUp()
         # These start without a settings file; the template ships one.
@@ -328,7 +339,7 @@ class TreeRecordTest(unittest.TestCase):
         self.assertIsNone(tree_from_record(changed, record))
 
 
-class StoreTest(BaseTest):
+class StoreTest(AgentTest):
     def test_locks_are_exclusive_and_a_dead_holders_lock_is_cleared(self):
         store = Store(self.root / 'state/agents/a')
         held = store.turn_lock('turn', 'test')
@@ -356,7 +367,7 @@ class StoreTest(BaseTest):
         self.assertIsNone(store.recent_failure('t', 60))
 
 
-class BuildTest(BaseTest):
+class BuildTest(AgentTest):
     def setUp(self):
         super().setUp()
         self.store = Store(self.root / 'state/agents/a')
@@ -495,7 +506,7 @@ class BuildTest(BaseTest):
         self.assertEqual(self.store.tree_count(), 4)
 
 
-class PipelineTest(BaseTest):
+class PipelineTest(AgentTest):
     def agent(self, source, schedule_=None):
         settings = config.Settings(True, schedule_ or config.Schedule('last_k_raw', 0, 2), FAST)
         return pipeline.Agent(self.root, self.root / 'state/agents/a', 'fake', settings, source)
@@ -545,11 +556,10 @@ class PipelineTest(BaseTest):
         self.assertEqual([(row['turn'], row['raw'], row['needs_tree']) for row in rows], [('a', False, True), ('b', True, False)])
 
 
-class EntryPointTest(BaseTest):
+class EntryPointTest(AgentTest):
     def setUp(self):
         super().setUp()
         self.directory = self.root / 'state/agents/a'
-        self.directory.mkdir(parents=True)
 
     def patched(self, source, enabled=True, background=True):
         settings = config.Settings(enabled, config.Schedule('last_k_raw', 0, 1),
@@ -797,6 +807,66 @@ class EntryPointTest(BaseTest):
             newer.join(5)
         self.assertEqual(item.read_text(), 'trees 2/2\n')
         self.assertEqual(store.status()['counts']['turns'], 2)
+
+    def test_an_agent_removed_while_its_builder_runs_is_never_recreated(self):
+        # A background builder outlives its caller, and the agent can go to the trash meanwhile: the builder
+        # stops, and nothing it writes afterwards recreates the agent's folder (it would read as a damaged agent).
+        directory = self.directory
+
+        class Removing(FakeSource):
+            def merge(inner, turn, frontier, builder):
+                if directory.exists():
+                    shutil.rmtree(directory)  # moved to the trash mid-build
+                return super().merge(turn, frontier, builder)
+
+        source = Removing([turn('t0', 3), turn('t1', 3), turn('t2', 3)])
+        with self.patched(source):
+            Store(directory).mark_turn_end('all')
+            self.assertEqual(entry.worker(str(directory)), 0)
+        self.assertFalse(directory.exists())
+        self.assertEqual(source.calls, 1)  # no model call is spent on a turn of an agent that is gone
+
+    def test_an_agent_removed_while_its_settle_waits_is_never_recreated(self):
+        # mv2 remove of a Claude agent with compaction on: its session's last turn end started a settle, which is
+        # still waiting for the turn's rows when the folder moves to the trash.
+        source = FakeSource([turn('t0', 3), turn('t1', 3)])
+        source.still_storing = [True, True, True]
+        removed = []
+
+        def sleep(seconds):
+            if not removed:
+                shutil.rmtree(self.directory)
+                removed.append(True)
+
+        with self.patched(source), patch.object(entry.subprocess, 'Popen') as popen:
+            Store(self.directory).mark_turn_end('all')
+            self.assertEqual(entry.settle(str(self.directory), 'all', sleep=sleep), 0)
+            popen.assert_not_called()
+        self.assertEqual(removed, [True])
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(source.calls, 0)
+
+    def test_nothing_writes_into_the_folder_of_an_agent_that_is_gone(self):
+        with self.patched(FakeSource([turn('t0', 3), turn('t1', 3)])), patch.object(entry.subprocess, 'Popen') as popen:
+            agent = entry._agent(str(self.directory))
+            shutil.rmtree(self.directory)
+            store = Store(self.directory)
+            store.log('a line')
+            store.mark_turn_end('m')
+            store.set_failure('t0', 'refused')
+            store.set_counts({'trees': 1, 'turns': 2})
+            store.set_compact_failed(True)
+            self.assertEqual(entry.status(agent, Events()), True)
+            self.assertEqual(entry.background(str(self.directory), 'm', Events()), 0)
+            popen.assert_not_called()  # no settle, no builder, for an agent that is gone
+            self.assertEqual(entry.settle(str(self.directory), 'm', sleep=lambda seconds: None), 0)
+            self.assertEqual(entry.worker(str(self.directory)), 0)
+            events = Events()
+            self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 1)
+            self.assertIn('no longer', events.items[-1]['message'])
+            with self.assertRaises(AgentGone):
+                store.save_tree(turn('t0', 3), Node(0, turn('t0', 3).leaves, 'built', 2))
+        self.assertFalse(self.directory.exists())
 
     def test_settle_waits_for_the_turn_to_be_stored_then_writes_the_status_and_builds(self):
         item = self.directory / 'status-items' / 'compaction.txt'

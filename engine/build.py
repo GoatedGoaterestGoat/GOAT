@@ -26,7 +26,7 @@ import traceback
 from .config import Builder
 from .model import Node, Turn, estimate_tokens
 from .protocol import CompactionSource, MergeError
-from .store import Store
+from .store import AgentGone, Store
 
 
 class BuildFailed(Exception):
@@ -99,7 +99,8 @@ class Build:
         self.built = 0
 
     def _check(self):
-        if self.cancel.is_set():
+        """Stop when cancelled, or when the agent is gone (no more model calls for it)."""
+        if self.cancel.is_set() or self.store.gone:
             raise Cancelled()
 
     def _merge(self, turn: Turn, frontier, builder: Builder):
@@ -232,6 +233,8 @@ class Build:
                 one(position, turn)
             except Cancelled:
                 raise
+            except AgentGone as error:  # its folder went while we built: stop, writing nothing
+                raise Cancelled() from error
             except Exception as error:  # a bug must fail this turn, not leave the others hanging
                 failures[turn.id] = f'unexpected error: {error}'
                 self.store.log(f'turn {turn.id[:8]}: unexpected error:\n{traceback.format_exc()}')

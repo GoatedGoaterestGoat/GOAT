@@ -84,16 +84,35 @@ class Held:
         self.release()
 
 
+class AgentGone(OSError):
+    """The agent's folder is gone (removed, moved to the trash): nothing more is written for it. An OSError, so
+    every caller that already treats a file it cannot write as "not here" does so for this too."""
+
+
 class Store:
+    """One agent's compaction directory. It writes only while the agent still exists (its folder holds
+    properties.json): a builder or helper that outlives its agent never recreates the folder, which mv2 would
+    read as a damaged agent. Bookkeeping (log, status, turn end) is then skipped; work (locks, trees, installs)
+    raises AgentGone so whoever does it stops."""
+
     def __init__(self, agent_dir):
         self.agent_dir = Path(agent_dir)
         self.directory = self.agent_dir / 'compaction'
         self.trees = self.directory / 'trees'
 
+    @property
+    def gone(self) -> bool:
+        return not (self.agent_dir / 'properties.json').is_file()
+
+    def _writable(self):
+        if self.gone:
+            raise AgentGone(f'{self.agent_dir.name} is no longer an agent here (its folder is gone)')
+
     # Locks -----------------------------------------------------------------
 
     def _acquire(self, path: Path, purpose: str) -> Held | None:
         """Create the lock file, clearing one left by a process that is gone; None if held."""
+        self._writable()
         path.parent.mkdir(parents=True, exist_ok=True)
         token = str(uuid4())
         holder = {'pid': os.getpid(), 'host': socket.gethostname(), 'token': token, 'purpose': purpose, 'at': now()}
@@ -168,6 +187,7 @@ class Store:
         return True
 
     def save_tree(self, turn: Turn, root, **meta):
+        self._writable()
         write(self.tree_path(turn.id), tree_record(turn, root, built_at=now(), **meta))
         turn.root = root
 
@@ -177,6 +197,8 @@ class Store:
     # Log and status --------------------------------------------------------
 
     def log(self, message: str):
+        if self.gone:
+            return
         self.directory.mkdir(parents=True, exist_ok=True)
         line = f'{now()} [{os.getpid()}] {message}\n'
         with (self.directory / 'build.log').open('a') as handle:
@@ -184,6 +206,9 @@ class Store:
 
     @contextmanager
     def _status(self):
+        if self.gone:  # nothing to keep for an agent that is gone
+            yield {}
+            return
         path = self.directory / 'status.json'
         with lock(self.directory / '.status.lock'):
             try:
@@ -210,6 +235,9 @@ class Store:
     @contextmanager
     def publishing(self):
         """Held while the status is learned and written (status line item, counts), so writers never interleave."""
+        if self.gone:
+            yield
+            return
         self.directory.mkdir(parents=True, exist_ok=True)
         with lock(self.directory / '.publish.lock'):
             yield
@@ -242,6 +270,8 @@ class Store:
 
     def mark_turn_end(self, marker: str):
         """Remember the harness's marker for the newest finished turn."""
+        if self.gone:
+            return
         write(self.directory / 'turn-end.json', {'marker': marker, 'at': now()})
 
     def turn_end(self) -> str | None:
@@ -254,6 +284,7 @@ class Store:
     # Installs --------------------------------------------------------------
 
     def save_install(self, payload: dict) -> tuple[str, Path]:
+        self._writable()
         install_id = str(uuid4())
         path = self.directory / 'installs' / f'{install_id}.json'
         write(path, {**payload, 'install_id': install_id, 'created_at': now()})
@@ -265,6 +296,7 @@ class Store:
         return read(self.directory / 'installs' / f'{install_id}.json')
 
     def add_installed(self, record: dict):
+        self._writable()
         self.directory.mkdir(parents=True, exist_ok=True)
         with lock(self.directory / '.installed.lock'):
             with (self.directory / 'installed.jsonl').open('a') as handle:

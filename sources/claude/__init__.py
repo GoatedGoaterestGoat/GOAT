@@ -124,6 +124,7 @@ class ClaudeCompaction:
     def work_directory(self) -> Path:
         """The working directory of merge calls: a Claude project of its own."""
         path = self.store.directory / 'work'
+        self.store._writable()  # never recreate the folder of an agent that is gone
         path.mkdir(parents=True, exist_ok=True)
         return path.resolve()
 

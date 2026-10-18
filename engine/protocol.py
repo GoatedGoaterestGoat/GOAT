@@ -69,8 +69,13 @@ class CompactionSource(Protocol):
         """Why this session cannot install a compaction (its harness integration is off), or None."""
         ...
 
-    def turns(self) -> list[Turn]:
+    def turns(self, live: Any = None) -> list[Turn]:
         """The whole conversation, oldest turn first, as it was before any compaction.
+
+        `live`, when given, is what the harness's install trigger passed in about
+        the session as it is live (see verify): the conversation is then the one
+        that ends at its newest message the record holds, so a branch the session
+        rewound away is not read as the conversation.
 
         Rows that a compaction added (summaries, copies of kept rows) are left
         out, so turns and their leaves keep the same identity across compactions.

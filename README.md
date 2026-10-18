@@ -51,7 +51,7 @@ The plugin reaches mv2 only through `multiverse.plugins.api` and
 
 ## Tests
 
-The tests run against mv2 (plugin API 1.9 or later, for its testing helpers): the
+The tests run against mv2 (plugin API 1.11 or later, as the plugin itself needs): the
 enclosing checkout when this is its submodule, else the `multiverse` package
 installed in the environment.
 

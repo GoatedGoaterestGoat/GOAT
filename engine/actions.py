@@ -63,6 +63,26 @@ def off_reason(harness) -> str:
 
 
 def install(directory: str, request: dict, emit) -> int:
+    """The session's compaction, streamed to the harness's hook as events, ending with `result`, `failed` or
+    `unavailable` (the harness compacts on its own).
+
+    Every failure ends as a `failed` event, whatever raised it: an install that died with nothing on stdout would
+    read to the hook as mv2 refusing to run a plugin that is off, which hands /compact to the harness while the
+    guard, seeing compaction on, refuses it, so nothing would compact."""
+    try:
+        return _install(directory, request, emit)
+    except Exception as error:
+        try:
+            import traceback
+            Store(directory).log(f'compaction crashed:\n{traceback.format_exc()}')
+        except Exception:
+            pass
+        kind = "it cannot write its files" if isinstance(error, OSError) else 'unexpected error'
+        emit({'event': 'failed', 'message': f'{kind}: {error}'})
+        return 1
+
+
+def _install(directory: str, request: dict, emit) -> int:
     agent = None
 
     def fail(message):
@@ -79,7 +99,10 @@ def install(directory: str, request: dict, emit) -> int:
     def unavailable(message):
         # Tree compaction is off for this session now: the harness compacts on its own (the guard lets it).
         emit({'event': 'unavailable', 'message': message})
-        Store(directory).log(f'compaction unavailable: {message}')
+        try:
+            Store(directory).log(f'compaction unavailable: {message}')
+        except Exception:  # said above; the log is best effort
+            pass
         return 0
 
     try:
@@ -101,6 +124,8 @@ def install(directory: str, request: dict, emit) -> int:
         held = store.install_lock()
     except AgentGone as error:
         return fail(str(error))
+    except OSError as error:  # its own folder cannot be written: EACCES, a full disk
+        return fail(f"it cannot write its files: {error}")
     if held is None:
         return fail('another compaction of this session is already running')
     cancel = threading.Event()
@@ -113,15 +138,18 @@ def install(directory: str, request: dict, emit) -> int:
         signal.signal(signum, stop)
     reporter = Reporter(store, emit)
     with held:
-        store.set_activity({'phase': 'compacting', 'trigger': request.get('trigger')})
+        _quietly(store.set_activity, {'phase': 'compacting', 'trigger': request.get('trigger')})
         try:
             payload, stats = compact(agent, request.get('offered'), reporter, cancel, changes)
             install_id, path = store.save_install({**payload, 'stats': stats, 'trigger': request.get('trigger')})
         except Cancelled:
             return fail('cancelled')
         except HandOver as error:  # installing would lose part of the conversation: the harness compacts it once
-            store.allow_native(str(error))
-            store.log(f'compaction handed to the harness: {error}')
+            try:
+                store.allow_native(str(error), trigger=request.get('trigger'), session=error.session)
+            except OSError as failure:  # the guard would refuse the harness's compaction: say why instead
+                return fail(f"{error}, and it could not be handed to the harness's own compaction: {failure}")
+            _quietly(store.log, f'compaction handed to the harness: {error}')
             emit({'event': 'unavailable', 'message': str(error)})
             return 0
         except CompactionError as error:
@@ -131,18 +159,26 @@ def install(directory: str, request: dict, emit) -> int:
             store.log(f'compaction crashed:\n{traceback.format_exc()}')
             return fail(f'unexpected error: {error}')
         finally:
-            store.set_activity(None)
-    store.log(f'compaction rendered {payload.get("count")} rows: {stats["tokens_before"]} -> {stats["tokens_after"]} '
-              f'estimated tokens over {stats["turns"]} turns')
+            _quietly(store.set_activity, None)
     for message in payload.get('messages', []):
         emit({'event': 'message', 'message': message})
     emit({'event': 'result', 'path': str(path), 'install_id': install_id, 'count': payload.get('count'), 'stats': stats})
-    store.set_compact_failed(False)
+    _quietly(store.log, f'compaction rendered {payload.get("count")} rows: {stats["tokens_before"]} -> '
+                        f'{stats["tokens_after"]} estimated tokens over {stats["turns"]} turns')
+    _quietly(store.set_compact_failed, False)
     try:
         status(agent, emit=lambda event: None)
     except Exception:  # the compaction is done; the status line is best effort
         pass
     return 0
+
+
+def _quietly(write, *args):
+    """A write of bookkeeping (activity, log, flags) that must never turn a compaction into a crash."""
+    try:
+        write(*args)
+    except Exception:
+        pass
 
 
 def background(directory: str, marker: str | None = None, emit=None) -> int:
@@ -334,7 +370,7 @@ def guard(stdin_text: str) -> int:
         if off:
             print(f"mv2 compaction: {reason}; the harness's own compaction runs.", file=sys.stderr)
             return 0
-        handed = Store(Path(where)).take_native()
+        handed = Store(Path(where)).take_native(event if isinstance(event, dict) else {})
         if handed is not None:  # install handed this compaction over (pipeline.HandOver)
             print(f"mv2 compaction: {handed}; the harness's own compaction runs this time.", file=sys.stderr)
             return 0

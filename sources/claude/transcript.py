@@ -99,12 +99,15 @@ def chain(rows: list[dict]) -> list[dict]:
     return walk(rows).rows
 
 
-def walk(rows: list[dict]) -> History:
+def walk(rows: list[dict], tip: str | None = None) -> History:
     """The rows of the current conversation, oldest first, across every compaction.
 
-    The newest leaf of the parent graph is the live tip (an abandoned branch of
-    a rewound conversation is left out); the walk goes back through parent
-    links and, at a compaction boundary, on to the conversation before it.
+    The walk starts at `tip` when it is stored (the live session's newest
+    message), else at the newest leaf of the parent graph: an abandoned branch
+    of a rewound conversation is left out, except that right after a rewind,
+    before a new prompt, only the live session can say which branch is current.
+    It goes back through parent links and, at a compaction boundary, on to the
+    conversation before it.
     Boundary rows are included so callers can tell what each compaction added.
 
     A parent that is not stored is a gap (History.gap). Behind Claude's own
@@ -131,7 +134,7 @@ def walk(rows: list[dict]) -> History:
         return History([])
     summaries = {row['parentUuid']: row['uuid'] for row in by_uuid.values()
                  if row.get('isCompactSummary') and row.get('parentUuid')}
-    current = max(tips, key=lambda uuid: (by_uuid[uuid].get('timestamp') or '', order[uuid]))
+    current = tip if tip in by_uuid else max(tips, key=lambda uuid: (by_uuid[uuid].get('timestamp') or '', order[uuid]))
     walked, seen, claude = [], set(), None  # claude: the oldest of Claude's own compactions passed
     while current in by_uuid and current not in seen:
         seen.add(current)

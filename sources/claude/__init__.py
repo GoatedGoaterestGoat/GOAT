@@ -208,13 +208,15 @@ class ClaudeCompaction:
             return 'compaction needs the multiverse mod: set "inbox_bridge": true in harnesses/claude/harness.json'
         return None
 
-    def turns(self):
+    def turns(self, live=None):
         rows = transcript.read_rows(self.transcript_path())
         records = self.store.installed()
         records += self._record_installs(rows, records)
         added = {row['uuid'] for record in records for row in record.get('rows', [])}
         self.rows_by_uuid = {row['uuid']: row for row in rows if row.get('uuid')}
-        history = transcript.walk(rows)
+        handles = {entry.get('handle') for entry in live or [] if isinstance(entry, dict)}
+        newest = max((index for index, row in enumerate(rows) if row.get('uuid') in handles), default=None)
+        history = transcript.walk(rows, rows[newest]['uuid'] if newest is not None else None)
         self.gap = history.gap
         self.order = [row['uuid'] for row in history.rows if row.get('uuid')]
         self.turn_ends = sorted(filter(None, (_moment(row.get('timestamp')) for row in rows
@@ -227,13 +229,13 @@ class ClaudeCompaction:
         transcript's conversation does not hold."""
         if getattr(self, 'gap', None):
             raise HandOver("Claude's transcript is missing part of this conversation (a row it never stored, as "
-                           'when its writes failed)')
+                           'when its writes failed)', session=self.session.native_id)
         walked = set(self.order)
         missing = [entry.get('handle') for entry in offered or []
                    if isinstance(entry, dict) and entry.get('handle') and entry.get('handle') not in walked]
         if missing:
             raise HandOver(f"Claude's transcript is missing {len(missing)} of this session's messages (as when its "
-                           'writes failed)')
+                           'writes failed)', session=self.session.native_id)
 
     def _started(self, turn) -> datetime | None:
         row = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt and turn.prompt.refs else {}

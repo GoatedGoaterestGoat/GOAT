@@ -176,8 +176,8 @@ result back. Turns kept whole never wait for a tree. Progress, retries and
 errors are reported as they happen.
 
 If anything fails (a turn whose tree cannot be built, a crash, a settings file
-it cannot read), the compaction is abandoned with the reason and the
-conversation stays as it was. It never falls back to the harness's own
+it cannot read, its own files it cannot write, as on a full disk), the
+compaction is abandoned with the reason and the conversation stays as it was. It never falls back to the harness's own
 compaction, with one exception: when the harness's record of the session does
 not cover the live session, installing would replace the conversation with the
 part it does cover. That compaction is then the harness's own, once, with a
@@ -318,14 +318,17 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   failure (`turn_retries`), unchanged.
 - **History across compactions.** Claude keeps every row in the transcript and
   links each boundary to the conversation before it, so later compactions read
-  the whole conversation as it was. The rows an install added are told apart by
+  the whole conversation as it was. The conversation ends at the live
+  session's newest message, so right after a rewind, before a new prompt, the
+  branch rewound away is not read back. The rows an install added are told apart by
   counting them after its boundary, against the install's payload.
 - **A transcript missing part of the session.** When Claude's writes to the
   transcript fail for a while (permission denied, a full disk), it later stores
   a row whose parent it never stored, and the live session holds messages the
   transcript doesn't. Either one hands that `/compact` to Claude's own
   compaction ("Claude's transcript is missing part of this conversation …;
-  Claude compacts this time"), and the `PreCompact` guard lets it through once.
+  Claude compacts this time"), and the `PreCompact` guard lets that one
+  compaction through: the same session and trigger, within 30 seconds, once.
   Claude keeps its own history, and its summary then stands for everything
   before the gap: later compactions start from that summary and the rows Claude
   kept, as Claude resumes the session itself, so they are tree compactions

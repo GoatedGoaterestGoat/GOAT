@@ -18,7 +18,12 @@ class CompactionError(Exception):
 class HandOver(CompactionError):
     """A compaction that must be the harness's own: what the source read does not cover the live session, so
     installing it would lose the rest of the conversation. The harness compacts this once instead, which also
-    gives the source a record it can read again."""
+    gives the source a record it can read again. `session` is the harness's id for the session, when the source
+    knows it: the guard lets through only that session's compaction."""
+
+    def __init__(self, message: str, session: str | None = None):
+        super().__init__(message)
+        self.session = session
 
 
 @dataclass
@@ -96,7 +101,7 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
         schedule, origin = agent.schedule(changes)
     except ValueError as error:  # the agent's own scheduler file is damaged: say so, as documented
         raise CompactionError(str(error)) from error
-    every = agent.source.turns()
+    every = agent.source.turns(offered)
     agent.source.verify(offered)
     turns = conversation(every)
     if not turns:

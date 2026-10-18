@@ -1007,6 +1007,69 @@ class InstallTest(Fixture):
         self.assertIn("can't be read", events[-1]['message'])
         self.assertNotIn('unexpected error', events[-1]['message'])
 
+    def test_a_crash_or_an_unwritable_folder_is_reported_as_a_failure_never_as_compaction_off(self):
+        """An install that dies with nothing on stdout reads to the hook as mv2 refusing a plugin that is off: it
+        hands /compact to Claude while the guard, rightly seeing compaction on, blocks it, so nothing compacts."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(2)
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
+        self.write_transcript(r.rows)
+        folder = self.agent_dir / 'compaction'
+        folder.mkdir(exist_ok=True)
+        with self.subTest('its folder cannot be written (EACCES, a full disk)'):
+            folder.chmod(0o500)
+            self.addCleanup(folder.chmod, 0o755)
+            code, events = self.install(live)
+            folder.chmod(0o755)
+            self.assertEqual(code, 1)
+            self.assertEqual(events[-1]['event'], 'failed', events)
+            self.assertIn('install.lock', events[-1]['message'])
+        with self.subTest('a hand-over whose allowance cannot be written'):
+            self.write_transcript([row for index, row in enumerate(r.rows) if index != 2])
+            (folder / 'hand-over.json').mkdir()  # the allowance cannot be stored there
+            code, events = self.install(live)
+            self.assertEqual(code, 1)
+            self.assertEqual([event['event'] for event in events if event['event'] in ('unavailable', 'failed')],
+                             ['failed'], events)
+            self.assertIn('hand', events[-1]['message'])
+            self.assertEqual(self.guard(), 2)  # nothing was handed over, so Claude's own compaction is refused
+
+    def test_after_a_rewind_the_live_branch_is_the_conversation(self):
+        """After a rewind with no new prompt the newest row is the abandoned branch: compacting from it would put
+        back what the person rewound away."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(3)
+        self.write_transcript(r.rows)
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows[:-4]]  # rewound to before task 2
+        code, events = self.install(live)
+        self.assertEqual(code, 0, events)
+        self.assertEqual(events[-1]['event'], 'result', events)
+        texts = ' '.join(str(event['message'].get('text')) for event in events if event['event'] == 'message')
+        self.assertIn('Task 1', texts)
+        self.assertNotIn('Task 2', texts)
+
+    def test_a_hand_over_lets_through_only_that_sessions_compaction_and_only_soon(self):
+        """The guard's allowance must not outlive the compaction it was made for: any Claude compaction it lets
+        through while tree compaction is on is the summary the person chose against."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(2)
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
+        self.write_transcript([row for index, row in enumerate(r.rows) if index != 2])
+
+        def guard(event):
+            with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
+                return entry.guard(json.dumps(event))
+
+        mine = {'session_id': self.session_id, 'trigger': 'manual', 'hook_event_name': 'PreCompact'}
+        self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')
+        self.assertEqual(guard({**mine, 'session_id': str(uuid4())}), 2)  # another session's compaction
+        self.assertEqual(guard({**mine, 'trigger': 'auto'}), 2)  # another compaction of this session
+        self.assertEqual(guard(mine), 0)
+        self.assertEqual(guard(mine), 2)  # used up
+        self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')
+        with patch.object(Store, 'HAND_OVER_SECONDS', -1):
+            self.assertEqual(guard(mine), 2)  # too late: some other compaction
+
 
 if __name__ == '__main__':
     unittest.main()

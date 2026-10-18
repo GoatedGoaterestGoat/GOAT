@@ -335,31 +335,46 @@ class Store:
             return None
         return marker if isinstance(marker, str) and marker else None
 
-    HAND_OVER_SECONDS = 120
+    HAND_OVER_SECONDS = 30  # the harness's compaction starts at once after the hand-over
 
-    def allow_native(self, reason: str):
-        """Let the harness's own compaction run this once (pipeline.HandOver): the guard refuses it otherwise
-        while tree compaction is on. The allowance lasts HAND_OVER_SECONDS, and the guard uses it up."""
+    def allow_native(self, reason: str, trigger: str | None = None, session: str | None = None):
+        """Let the harness's own compaction of this one compaction run (pipeline.HandOver): the guard refuses it
+        otherwise while tree compaction is on. The allowance names the session and the trigger it was made for,
+        lasts HAND_OVER_SECONDS, and the guard uses it up. Raises OSError when it cannot be stored."""
         if self.gone:
             return
         try:
-            write(self.directory / 'hand-over.json', {'reason': reason, 'at': now(), 'time': time.time()})
+            write(self.directory / 'hand-over.json', {'reason': reason, 'at': now(), 'time': time.time(),
+                                                      'trigger': trigger, 'session': session})
         except AgentGone:
             return
 
-    def take_native(self) -> str | None:
-        """The reason of a hand-over still allowed, used up; None when there is none."""
+    def take_native(self, event: dict) -> str | None:
+        """The reason of the hand-over this compaction (the guard's event) was allowed by, used up; None when
+        there is none: another session's, another trigger's, a stale one or none at all."""
         path = self.directory / 'hand-over.json'
         try:
             value = read(path)
-            path.unlink()
         except (OSError, ValueError):
             return None
         try:
-            fresh = time.time() - float(value.get('time')) <= self.HAND_OVER_SECONDS
+            fresh = 0 <= time.time() - float(value.get('time')) <= self.HAND_OVER_SECONDS
         except (AttributeError, TypeError, ValueError):
+            fresh = False
+        if not fresh:
+            path.unlink(missing_ok=True)
             return None
-        return str(value.get('reason') or 'the compaction was handed over') if fresh else None
+        session, theirs = value.get('session'), event.get('session_id')
+        if session and theirs and session != theirs:
+            return None
+        trigger, asked = value.get('trigger'), event.get('trigger')
+        if trigger in ('manual', 'auto') and asked in ('manual', 'auto') and trigger != asked:
+            return None
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return None  # another guard used it first
+        return str(value.get('reason') or 'the compaction was handed over')
 
     # Installs --------------------------------------------------------------
 

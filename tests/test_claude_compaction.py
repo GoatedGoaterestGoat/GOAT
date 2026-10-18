@@ -747,7 +747,7 @@ class AdapterTest(Fixture):
         self.assertTrue(any(manifest.match(pattern) for pattern in patterns if '**' not in pattern))
 
     def test_converting_keeps_every_harness_exactly_as_the_old_file_resolved_it(self):
-        # Never a harness turned on or off: with the development template's old file (top-level off, claude on),
+        # Never a harness turned on or off: with an old file of top-level off and claude on,
         # another Claude harness such as claude-opus must stay off and spend no tokens on background trees.
         plugin = compaction('plugin')
         claude = json.loads((self.root / 'harnesses/claude/harness.json').read_text())

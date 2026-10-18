@@ -158,21 +158,19 @@ class SettingsTest(AgentTest):
         self.assertFalse((self.root / 'plugin-settings' / 'compaction.json').exists())
         self.assertIn('has not been converted', command.overview(self.root)['problem'])
 
-    def test_the_templates_ship_the_plugins_settings_and_development_turns_it_on(self):
+    def test_the_base_template_ships_the_plugins_settings_and_leaves_it_off(self):
         ClaudeCompaction = compaction('sources.claude').ClaudeCompaction
         from multiverse.plugins import config as plugins_config
         import multiverse
-        templates = Path(multiverse.__file__).resolve().parent / 'templates'
+        base = Path(multiverse.__file__).resolve().parent / 'templates' / 'base'
         defaults = json.loads((Path(config.__file__).resolve().parents[1] / 'defaults' / 'settings.json').read_text())
-        for name, on in (('base', False), ('development', True)):
-            with self.subTest(template=name):
-                self.assertFalse((templates / name / config.LEGACY).exists())
-                value = json.loads((templates / name / config.SETTINGS).read_text())
-                self.assertEqual(value, defaults)  # the plugin's own defaults, written out
-                loaded = config.parse(value)
-                self.assertEqual(loaded.schema, 2)
-                self.assertEqual(value['harnesses']['claude']['builder']['model'], ClaudeCompaction.builder_defaults['model'])
-                self.assertEqual(plugins_config.load(templates / name).enabled.get('compaction', False), on)
+        self.assertFalse((base / config.LEGACY).exists())
+        value = json.loads((base / config.SETTINGS).read_text())
+        self.assertEqual(value, defaults)  # the plugin's own defaults, written out
+        loaded = config.parse(value)
+        self.assertEqual(loaded.schema, 2)
+        self.assertEqual(value['harnesses']['claude']['builder']['model'], ClaudeCompaction.builder_defaults['model'])
+        self.assertFalse(plugins_config.load(base).enabled.get('compaction', False))
 
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
         write(self.root / 'plugin-settings' / 'compaction.json', {

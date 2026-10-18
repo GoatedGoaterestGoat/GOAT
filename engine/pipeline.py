@@ -55,7 +55,7 @@ def open_agent(root, directory, harness, source: CompactionSource) -> Agent:
     try:
         source.check_builder(settings.builder)
     except ValueError as error:
-        raise ValueError(f'{settings_file.path(root)}: harnesses.{harness}.builder: {error}') from error
+        raise settings_file.Unusable(f'{settings_file.path(root)}: harnesses.{harness}.builder: {error}') from error
     return Agent(root, directory, harness, settings, source)
 
 

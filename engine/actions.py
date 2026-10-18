@@ -7,9 +7,11 @@ install     compact the session now: read the install trigger's request on
             stdin (its `instructions`, the compaction command's arguments,
             are one-off scheduler settings); write progress, then each
             message, then the result as JSON lines on stdout
-background  note that a turn ended (--turn-ended MARKER) and start the background
-            tree builder unless one is running; returns at once, printing the
-            status
+background  note that a turn ended (--turn-ended MARKER) and start `settle`
+            in a process of its own; returns at once, printing the status
+settle      wait (at most SETTLE_SECONDS) until the harness has stored the turns
+            the marker ended, write the status, then build their trees when
+            background building is on
 status      print where the agent's compaction stands, as one JSON line: on or
             off, completed turns with their tree out of all completed turns,
             trees a compaction would still need, whether a builder runs, turns
@@ -17,6 +19,7 @@ status      print where the agent's compaction stands, as one JSON line: on or
             turns ended by then as completed
 worker      the background builder itself
 guard       a harness's last line of defence: refuse its own compaction (exit 2)
+            while tree compaction is on for the session; allow it otherwise
 
 These are not `mv2` commands; people use `mv2 compaction` (command.py).
 """
@@ -28,6 +31,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from .. import support
 from . import config as settings_file
@@ -38,6 +42,12 @@ from .store import Store
 # A turn whose background build failed is not retried in the background for this long;
 # a compaction that needs it retries it at once.
 BACKGROUND_RETRY_AFTER = 3600
+# How long `settle` waits for the harness to store the turns a turn end names, and how often it looks.
+SETTLE_SECONDS, SETTLE_POLL = 10.0, 0.25
+
+
+# The helper actions, as plugin.py registers them.
+ACTIONS = ('install', 'background', 'settle', 'status', 'worker', 'guard')
 
 
 def _agent(directory: str):
@@ -46,6 +56,10 @@ def _agent(directory: str):
     if root is None or directory.parent.name != 'agents' or not (root / 'universe.json').is_file():
         raise ValueError(f'Not an agent directory: {directory}')
     return support.open_agent(root, directory.name)
+
+
+def off_reason(harness) -> str:
+    return f'compaction is off for the {harness} harness in this universe'
 
 
 def install(directory: str, request: dict, emit) -> int:
@@ -62,18 +76,20 @@ def install(directory: str, request: dict, emit) -> int:
             pass
         return 1
 
+    def unavailable(message):
+        # Tree compaction is off for this session now: the harness compacts on its own (the guard lets it).
+        emit({'event': 'unavailable', 'message': message})
+        Store(directory).log(f'compaction unavailable: {message}')
+        return 0
+
     try:
         agent = _agent(directory)
-    except settings_file.NotConverted as error:
-        # Fail closed, but toward the harness: this time it compacts on its own (the guard lets it).
-        emit({'event': 'unavailable', 'message': str(error)})
-        Store(directory).log(f'compaction unavailable: {error}')
-        return 0
+    except settings_file.Unusable as error:  # not converted yet, or settings it cannot use: it acts as off
+        return unavailable(str(error))
     except (OSError, ValueError, KeyError, CompactionError) as error:
         return fail(str(error))
     if not agent.settings.enabled:
-        return fail(f'compaction is no longer enabled for the {agent.harness} harness in this universe; '
-                    'restart the agent to use its native compaction')
+        return unavailable(off_reason(agent.harness))
     try:
         changes = settings_file.parse_arguments(request.get('instructions'))
         if changes:
@@ -122,14 +138,15 @@ def install(directory: str, request: dict, emit) -> int:
 
 
 def background(directory: str, marker: str | None = None, emit=None) -> int:
-    """Start the builder in its own session so it outlives the caller; never wait for it.
+    """Note a turn end and start `settle` in its own session so it outlives the caller; never wait for it.
 
     `marker` is the harness's turn-end signal: where the finished turn ended (at
-    a session's start, the start itself: every turn so far has ended). A
-    builder already running takes it up on its next pass. The marker is
-    recorded while compaction is on; a builder starts only while background
-    building is on. Prints the status, counting the turns `marker` says have
-    ended.
+    a session's start, the start itself: every turn so far has ended). It is
+    recorded while compaction is on. The harness may still be storing that
+    turn's last rows (it called us from its turn-end hook), so the status
+    printed here leaves such a turn out, and `settle` writes the status again,
+    and builds, once the turn is whole. Background building off: `settle` only
+    writes the status.
     """
     agent = _agent(directory)
     started = False
@@ -137,22 +154,40 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
         store = agent.store
         if marker:
             store.mark_turn_end(marker)
-        if agent.settings.builder.background and store.worker_holder() is None:
-            store.directory.mkdir(parents=True, exist_ok=True)
-            with (store.directory / 'build.log').open('a') as log:
-                subprocess.Popen([sys.executable, '-m', 'multiverse.plugins', '-u', str(agent.root), 'run', 'compaction',
-                                  'worker', '--agent-dir', str(agent.directory)],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
-            started = True
+        store.directory.mkdir(parents=True, exist_ok=True)
+        with (store.directory / 'build.log').open('a') as log:
+            subprocess.Popen([sys.executable, '-m', 'multiverse.plugins', '-u', str(agent.root), 'run', 'compaction',
+                              'settle', '--agent-dir', str(agent.directory), *(['--turn-ended', marker] if marker else [])],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+        started = agent.settings.builder.background and store.worker_holder() is None
     return status(agent, emit, building=started, marker=marker)
 
 
+def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=time.monotonic) -> int:
+    """Wait until the harness has stored the turns `marker` ended (at most SETTLE_SECONDS), write the status,
+    then run the builder when background building is on."""
+    agent = _agent(directory)
+    if not agent.settings.enabled:
+        return 0
+    deadline = clock() + SETTLE_SECONDS
+    while True:
+        try:
+            if not agent.source.storing(agent.source.turns(), marker or agent.store.turn_end()) or clock() >= deadline:
+                break
+        except (OSError, ValueError, KeyError):  # an unreadable transcript: status says so
+            break
+        sleep(SETTLE_POLL)
+    building = agent.settings.builder.background and agent.store.worker_holder() is None
+    status(agent, emit=lambda event: None, building=building, marker=marker)
+    return worker(directory) if agent.settings.builder.background else 0
+
+
 def line(facts: dict, compact_failed: bool = False) -> str:
-    """The status-line item: "trees 51/52 · building", failed turns and a failed compaction; '' while off."""
-    if not facts.get('enabled'):
+    """The status-line item: "trees 51/52 · building", failed turns and a failed compaction; '' while off or
+    while the conversation cannot be read (no count to show)."""
+    if not facts.get('enabled') or facts.get('turns') is None:
         return ''
-    trees, turns = facts.get('trees'), facts.get('turns')
-    parts = [f'trees {trees}' if turns is None else f'trees {trees}/{turns}']
+    parts = [f"trees {facts.get('trees')}/{facts['turns']}"]
     if facts.get('building'):
         parts.append('building')
     if facts.get('failed'):
@@ -171,35 +206,46 @@ def show(agent, facts: dict):
 
 
 def status(agent, emit=None, building=False, marker=None) -> int:
-    """One JSON line on where the agent's compaction stands.
+    """One JSON line on where the agent's compaction stands, written to its status-line item too.
 
-    With compaction on, `turns` counts the completed turns (ended by `marker`,
-    else by the last recorded turn end; a turn in progress never counts) and
-    `trees` those that have their tree (a turn of one leaf is its own tree; one
-    with none needs no tree); `missing` counts the trees a compaction now would
-    build. Otherwise, or when the conversation cannot be read, `trees` counts
-    the tree files.
+    With compaction on: `trees`, `turns` and `missing` as counts() says ("trees
+    N/M" means the same everywhere), whether a builder runs, and how many turns'
+    builds failed. Off, or when the conversation cannot be read (`problem`),
+    there are no counts.
     """
     emit = emit or json_lines()
     store = agent.store
-    facts = {'event': 'status', 'enabled': agent.settings.enabled, 'trees': store.tree_count(),
+    facts = {'event': 'status', 'enabled': agent.settings.enabled,
              'building': building or store.worker_holder() is not None,
              'failed': len(store.status().get('failures', {}))}
     if agent.settings.enabled:
         try:
-            schedule, _ = agent.schedule()
-            turns = conversation(agent.source.turns())
-            rows = plan(turns, schedule, store)
-            ended = {turn.id for turn in agent.source.completed(turns, marker or store.turn_end())}
-            completed = [row for row in rows if row['turn'] in ended]
-            facts['missing'] = sum(1 for row in rows if row['needs_tree'] and not row['has_tree'])
-            facts['trees'] = sum(1 for row in completed if row['has_tree'] or not row['leaves'])
-            facts['turns'] = len(completed)
+            facts.update(counts(agent, marker))
         except (OSError, ValueError, KeyError) as error:
             facts['problem'] = str(error)
     show(agent, facts)
+    if 'turns' in facts:
+        try:
+            store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
+        except (OSError, ValueError):  # what the settings screen shows; best effort
+            pass
     emit(facts)
     return 0
+
+
+def counts(agent, marker=None) -> dict:
+    """What "trees N/M" means everywhere (status line, mv2 compaction, the settings screen): `turns` the completed
+    turns (ended by `marker`, else the last recorded turn end, and stored in full; a turn in progress never counts),
+    `trees` those of them with their tree (a turn of one leaf is its own tree, one with none needs none), and
+    `missing` the trees a compaction now would still build."""
+    store = agent.store
+    schedule, _ = agent.schedule()
+    turns = conversation(agent.source.turns())
+    rows = plan(turns, schedule, store)
+    ended = {turn.id for turn in agent.source.completed(turns, marker or store.turn_end())}
+    completed = [row for row in rows if row['turn'] in ended]
+    return {'trees': sum(1 for row in completed if row['has_tree'] or not row['leaves']), 'turns': len(completed),
+            'missing': sum(1 for row in rows if row['needs_tree'] and not row['has_tree'])}
 
 
 def worker(directory: str) -> int:
@@ -233,7 +279,9 @@ def worker(directory: str) -> int:
 
 
 def guard(stdin_text: str) -> int:
-    """Claude-style PreCompact hook: allow a subagent's own compaction, refuse the session's."""
+    """Claude-style PreCompact hook: allow a subagent's own compaction; refuse the session's while tree
+    compaction is on for it, allow it once compaction is off there (the harness or the universe's settings
+    turned it off, or they cannot be used), as the session.compact hook then does."""
     try:
         event = json.loads(stdin_text or '{}')
     except ValueError:
@@ -246,6 +294,17 @@ def guard(stdin_text: str) -> int:
         print(f"mv2 compaction: {settings_file.NOT_CONVERTED}; the harness's own compaction runs until then.",
               file=sys.stderr)
         return 0
+    if where:
+        try:
+            agent = _agent(where)
+            off, reason = not agent.settings.enabled, off_reason(agent.harness)
+        except settings_file.Unusable as error:
+            off, reason = True, str(error)
+        except (OSError, ValueError, KeyError, CompactionError):  # on, but the session cannot be read: refuse
+            off, reason = False, ''
+        if off:
+            print(f"mv2 compaction: {reason}; the harness's own compaction runs.", file=sys.stderr)
+            return 0
     log = f' See {Path(where) / "compaction" / "build.log"}.' if where else ''
     print('mv2 compaction is enabled for this session, but it did not install a compaction, so the '
           f"harness's own compaction was blocked.{log}", file=sys.stderr)
@@ -255,9 +314,10 @@ def guard(stdin_text: str) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog='python -m multiverse.plugins run compaction', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('action', choices=('install', 'background', 'status', 'worker', 'guard'))
+    parser.add_argument('action', choices=ACTIONS)
     parser.add_argument('--agent-dir', default=os.environ.get('MV2_AGENT_DIR'))
-    parser.add_argument('--turn-ended', help="background: the harness's marker for where the finished turn ended")
+    parser.add_argument('--turn-ended', help="background, settle, status: the harness's marker for where the finished "
+                                             'turn ended')
     args = parser.parse_args(argv)
     if args.action == 'guard':
         return guard(sys.stdin.read())
@@ -278,6 +338,8 @@ def main(argv=None) -> int:
             return background(args.agent_dir, args.turn_ended)
         if args.action == 'status':
             return status(_agent(args.agent_dir), marker=args.turn_ended)
+        if args.action == 'settle':
+            return settle(args.agent_dir, args.turn_ended)
         return worker(args.agent_dir)
     except settings_file.NotConverted as error:
         # Nothing to build or show until the settings are converted; the status line drops the item.

@@ -9,6 +9,7 @@ import sys
 from multiverse.plugins.api import files
 
 from . import support
+from .engine import actions
 from .engine import config as settings_file
 from .engine.build import Build, Cancelled, Reporter
 from .engine.config import IMAGE_MODES, SCHEDULERS
@@ -72,7 +73,7 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
     result = {'agent': target.directory.name, 'harness': target.harness, 'enabled': target.settings.enabled,
               'unavailable': target.source.unavailable(),
               'scheduler': schedule.settings(), 'scheduler_from': origin,
-              'builder': settings_file.describe(target.settings)['builder'], 'trees_cached': store.tree_count(),
+              'builder': settings_file.describe(target.settings)['builder'], **_counts(target),
               'activity': status.get('activity'), 'failed_turns': status.get('failures', {}),
               'recent_errors': status.get('errors', [])[-5:]}
     if not (plan or build):
@@ -88,6 +89,7 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
             failures = {'*': 'cancelled'}
         result['built'] = len(missing) - len(failures)
         result['build_failures'] = failures
+        result.update(_counts(target))  # and the status line learns the new count
         rows = planned(turns, schedule, store)
     if plan:
         result['plan'] = rows
@@ -95,6 +97,21 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
         result['dropped_turns'] = [{'turn': turn.id, 'reason': turn.dropped} for turn in every if turn.dropped]
         result['trees_missing'] = sum(1 for row in rows if row['needs_tree'] and not row['has_tree'])
     return result
+
+
+def _counts(target) -> dict:
+    """`trees` and `turns`, as the status line says "trees N/M" (actions.counts), learned now; the status line's
+    item and the stored copy the settings screen shows are written too. None while compaction is off or the
+    conversation cannot be read."""
+    facts = {}
+    actions.status(target, emit=facts.update)
+    return {'trees': facts.get('trees') if 'turns' in facts else None, 'turns': facts.get('turns')}
+
+
+def _stored_counts(store) -> dict:
+    """The last `trees` and `turns` the status learned (a screen refreshed every few seconds reads no transcript)."""
+    counts = store.status().get('counts') or {}
+    return {'trees': counts.get('trees'), 'turns': counts.get('turns')}
 
 
 def _harnesses(root):
@@ -162,7 +179,7 @@ def overview(root=None):
         store, status = Store(directory), Store(directory).status()
         errors = status.get('errors', [])
         members.append({'id': item.id, 'name': item.name, 'harness': item.harness, 'live': item.live,
-                        'scheduler': schedule.settings(), 'scheduler_from': origin, 'trees_cached': store.tree_count(),
+                        'scheduler': schedule.settings(), 'scheduler_from': origin, **_stored_counts(store),
                         'activity': _activity(store), 'failed_turns': len(status.get('failures', {})),
                         'last_error': errors[-1].get('message') if errors else None})
     return {'universe': str(root), 'path': str(path), 'exists': path.exists(), 'schema': loaded.schema,
@@ -217,7 +234,7 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
         name = None
     result = {'agent': target.directory.name, 'name': name, 'harness': target.harness, 'enabled': target.settings.enabled,
               'unavailable': target.source.unavailable(), 'scheduler': written.settings(), 'scheduler_from': origin,
-              'default': target.settings.default.settings(), 'trees_cached': store.tree_count(),
+              'default': target.settings.default.settings(), **_stored_counts(store),
               'activity': _activity(store), 'failed_turns': len(status.get('failures', {})),
               'recent_errors': status.get('errors', [])[-5:]}
     failed = status.get('failures', {})
@@ -230,6 +247,10 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
     turns = conversation(every)
     result['failures'] = _failures(failed, turns)
     rows = planned(turns, schedule, store)
+    if target.settings.enabled:  # the same "trees N/M" as the status line, from the turns read here
+        ended = {turn.id for turn in target.source.completed(turns, store.turn_end())}
+        completed = [row for row in rows if row['turn'] in ended]
+        result.update(trees=sum(1 for row in completed if row['has_tree'] or not row['leaves']), turns=len(completed))
     shares, images = allocate(turns, schedule)
     before = after = 0
     partial = False

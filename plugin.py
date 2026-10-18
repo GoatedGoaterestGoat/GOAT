@@ -28,7 +28,7 @@ from .support import builder_support, state
 # subagent's own compaction is never blocked by a plugin that cannot load.
 GUARD = '"${MV2_PYTHON:-python3}" -m multiverse.plugins run compaction guard; [ $? = 2 ] && exit 2; exit 0'
 # The helper actions harness integrations run (`python -m multiverse.plugins run compaction ACTION`).
-ACTIONS = ('install', 'background', 'status', 'worker', 'guard')
+ACTIONS = actions.ACTIONS
 
 
 def launch(info):

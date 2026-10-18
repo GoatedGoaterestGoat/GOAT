@@ -111,11 +111,17 @@ def builder_fields(entry, data):
     return fields
 
 
+def trees_text(entry) -> str:
+    """ "N/M" as the status line says "trees N/M": completed turns with their tree out of completed turns."""
+    trees, turns = entry.get('trees'), entry.get('turns')
+    return '—' if turns is None else f"{trees if trees is not None else 0}/{turns}"
+
+
 def sections(overview):
     """[(title, fields)] for a universe's plugin-settings/compaction.json, from the overview."""
     data = overview.get('file') or {}
-    shared = [field('shared.enabled', ('enabled',), 'enabled', 'choice', data, options=((None, 'default: false'), *BOOL_OPTIONS))]
-    shared += scheduler_fields('shared', ('default',), data, config.Schedule().settings())
+    # No top-level "enabled": plugins.json is the switch (Space on the dashboard's P list), and the settings refuse it.
+    shared = scheduler_fields('shared', ('default',), data, config.Schedule().settings())
     found = [('All harnesses', shared)]
     for entry in overview.get('harnesses', ()):
         name = entry['name']
@@ -278,7 +284,7 @@ class CompactionScreen(SchedulerScreen):
         table.clear()
         for agent in self.overview.get('agents', ()):
             table.add_row(clean(agent['name']), clean(agent['harness']), scheduler_summary(agent),
-                          str(agent.get('trees_cached', 0)), agent_state(agent), key=agent['id'])
+                          trees_text(agent), agent_state(agent), key=agent['id'])
         if table.row_count:
             table.move_cursor(row=min(row, table.row_count - 1), animate=False)
 
@@ -418,7 +424,7 @@ class AgentScreen(SchedulerScreen):
         state = ['enabled' if detail.get('enabled') else 'off']
         if detail.get('unavailable'):
             state.append(clean(detail['unavailable']))
-        state += [f"{detail.get('trees_cached', 0)} trees", clean(detail.get('activity') or 'idle')]
+        state += [f"trees {trees_text(detail)}", clean(detail.get('activity') or 'idle')]
         failed = detail.get('failed_turns') or 0
         if failed:
             state.append(f"{failed} failed turns")
@@ -486,7 +492,7 @@ class AgentScreen(SchedulerScreen):
                 if self.preview_error:
                     self.error("")
                     self.preview_error = False
-                self.detail = {**self.detail, **{k: detail[k] for k in ('trees_cached', 'activity', 'failed_turns',
+                self.detail = {**self.detail, **{k: detail[k] for k in ('trees', 'turns', 'activity', 'failed_turns',
                                                                           'recent_errors', 'failures', 'enabled', 'unavailable')
                                                  if k in detail}}
                 self.show_status(self.detail)

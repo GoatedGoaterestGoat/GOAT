@@ -56,7 +56,7 @@ class FakeBackend(DemoBackend):
         self.long_plan = 0
         self.agent = {"id": "a1", "name": "reviewer", "harness": "claude", "live": "alive",
                       "scheduler": {"scheduler": "last_k_raw", "budget": 0, "k": 2}, "scheduler_from": "universe",
-                      "trees_cached": 3, "activity": "building", "failed_turns": 1, "last_error": "refused"}
+                      "trees": 3, "turns": 4, "activity": "building", "failed_turns": 1, "last_error": "refused"}
 
     def compaction_overview(self, root):
         return overview(self.file, self.problem, [self.agent])
@@ -164,10 +164,16 @@ class EditLogicTests(unittest.TestCase):
                 self.edit(file, **{key: text})
 
     def test_null_fallback_and_boolean_choices(self):
-        new = self.edit(claude__builder__fallback_model="null", claude__builder__background=False, shared__enabled=True)
+        new = self.edit(claude__builder__fallback_model="null", claude__builder__background=False, claude__enabled=False)
         self.assertIsNone(new["harnesses"]["claude"]["builder"]["fallback_model"])
         self.assertIs(new["harnesses"]["claude"]["builder"]["background"], False)
-        self.assertIs(new["enabled"], True)
+        self.assertIs(new["harnesses"]["claude"]["enabled"], False)
+
+    def test_there_is_no_top_level_enabled_field(self):
+        # plugins.json is the switch (Space on the P list); the settings refuse a top-level "enabled".
+        keys = {item.key for _, items in screens.sections(overview(FILE)) for item in items}
+        self.assertNotIn("shared.enabled", keys)
+        self.assertIn("claude.enabled", keys)
 
 
 class CompactionPluginService(FakeService):
@@ -389,7 +395,7 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
             await self.settle(pilot)
             agent = self.app.screen
             self.assertIsInstance(agent, AgentScreen)
-            self.assertIn("3 trees · building · 1 failed turns", str(agent.query_one("#agent-status", Static).render()))
+            self.assertIn("trees 3/4 · building · 1 failed turns", str(agent.query_one("#agent-status", Static).render()))
             self.assertIn("refused", str(agent.query_one("#agent-status", Static).render()))
             plan = agent.query_one("#plan", DataTable)
             self.assertEqual(plan.row_count, 2)
@@ -450,19 +456,19 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
     async def test_screens_follow_the_build_while_open(self):
         async with self.app.run_test(size=(100, 40)) as pilot:
             screen = await self.open(pilot)
-            self.backend.agent = {**self.backend.agent, "trees_cached": 56, "activity": None}
+            self.backend.agent = {**self.backend.agent, "trees": 56, "turns": 58, "activity": None}
             screen.tick()
-            await self.until(pilot, lambda: screen.query_one("#compaction-agents", DataTable).get_row_at(0)[3] == "56",
+            await self.until(pilot, lambda: screen.query_one("#compaction-agents", DataTable).get_row_at(0)[3] == "56/58",
                              "the refreshed agents table")
             screen.query_one("#compaction-agents", DataTable).focus()
             await pilot.press("enter")
             await self.settle(pilot)
             agent = self.app.screen
-            self.backend.agent = {**self.backend.agent, "trees_cached": 57}
+            self.backend.agent = {**self.backend.agent, "trees": 57, "turns": 58}
             before = len(self.backend.previews)
             agent.tick()
             await self.until(pilot, lambda: len(self.backend.previews) > before
-                             and "57 trees" in self.shown(agent, "#agent-status"), "the refreshed tree count")
+                             and "trees 57/58" in self.shown(agent, "#agent-status"), "the refreshed tree count")
 
     async def test_plan_table_takes_the_space_left_in_the_screen(self):
         self.backend.long_plan = 60

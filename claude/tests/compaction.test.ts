@@ -5,11 +5,11 @@
 // it runs, and the status line, notices and toasts it shows.
 import type { On, SessionMessage } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { oneOff, parseStatus } from '../hooks/compaction'
+import { oneOff, parseStatus, refused } from '../hooks/compaction'
 
 type Spawned = { argv: readonly string[]; input?: string }
 
-type Options = { enabled?: boolean; exit?: number | null; statuses?: object[] }
+type Options = { enabled?: boolean; exit?: number | null; statuses?: object[]; stderr?: string; off?: boolean }
 
 // `statuses` answer the status and background runs in turn, the last one repeating.
 function world(on: On, events: object[], options: Options = {}) {
@@ -19,17 +19,26 @@ function world(on: On, events: object[], options: Options = {}) {
   on('process.spawn', async function* ($, e) {
     spawned.push({ argv: e.argv, input: e.input })
     for (const event of events) yield { stream: 'stdout' as const, text: JSON.stringify(event) + '\n' }
+    if (options.stderr) yield { stream: 'stderr' as const, text: options.stderr }
     return { value: { code: options.exit === undefined ? 0 : options.exit, signal: null } }
   })
   const runs: (readonly string[])[] = []
   const reports = [...(options.statuses ?? [{ enabled: true, trees: 0, missing: 0, building: false, failed: 0 }])]
   on('process.run', async ($, e) => {
     runs.push(e.argv)
+    if (options.off) {  // mv2 refuses the plugin's helper: the plugin is off here now
+      const stderr = `mv2 plugin compaction ${e.argv[5]}: compaction is off here\n`
+      return { value: { exitCode: 1, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const asked = e.argv[5] === 'status' || e.argv[5] === 'background'
     const status = asked ? (reports.length > 1 ? reports.shift() : reports[0]) : undefined
     const stdout = status ? JSON.stringify({ event: 'status', ...status }) + '\n' : ''
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
+  // The status-line item file, as the plugin's Python writes it.
+  const writes: { path: string; text: string }[] = []
+  on('fs.exists', async ($, e) => ({ value: e.path === '/agent/status-items/compaction.txt' }))
+  on('fs.write', async ($, e) => { writes.push({ path: e.path, text: e.text }); return { value: undefined } })
   // Claude's own compaction, beneath the mod.
   const core: string[] = []
   on('session.compact', async ($, e) => {
@@ -43,7 +52,7 @@ function world(on: On, events: object[], options: Options = {}) {
   on('ui.status', async ($, e) => { statuses.push(e.text); return { value: undefined } })
   on('ui.log', async ($, e) => { logs.push(e.text); return { value: undefined } })
   on('ui.toast', async ($, e) => { toasts.push(e.text); return { value: undefined } })
-  return { clock, spawned, runs, core, statuses, logs, toasts }
+  return { clock, spawned, runs, core, statuses, logs, toasts, writes }
 }
 
 const offered: SessionMessage[] = [
@@ -99,6 +108,35 @@ describe('session.compact', () => {
     expect(w.toasts).toEqual([])
   })
 
+  test('the plugin turned off while the agent runs: this /compact is Claude\'s, at once and with one notice', async ($, on) => {
+    // mv2 refuses the plugin's install (exit 1, nothing on stdout): tree compaction is off for this session.
+    const w = world(on, [], { exit: 1, stderr: 'mv2 plugin compaction install: compaction is off here\n' })
+    const result = await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(result).toEqual({ messages: [{ role: 'user', text: 'Claude summary', toolUses: [] }] })
+    expect(w.core).toEqual(['manual'])
+    expect(w.logs).toContain('mv2 compaction: tree compaction is not on here (mv2 plugin compaction install: ' +
+      'compaction is off here); Claude compacts this time')
+    expect(w.toasts).toEqual([])
+    expect(w.writes).toContainEqual({ path: '/agent/status-items/compaction.txt', text: '' })
+  })
+
+  test('the harness turned off while the agent runs: the install says so and Claude compacts', async ($, on) => {
+    const reason = 'compaction is off for the claude harness in this universe'
+    const w = world(on, [{ event: 'unavailable', message: reason }])
+    const result = await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(w.core).toEqual(['manual'])
+    expect(result).toEqual({ messages: [{ role: 'user', text: 'Claude summary', toolUses: [] }] })
+    expect(w.logs).toContain(`mv2 compaction: ${reason}; Claude compacts this time`)
+  })
+
+  test('mv2 refusing a helper is told from a helper that ran, stopped or timed out', () => {
+    expect(refused(1, '')).toBe(true)
+    expect(refused(1, '{"event":"failed"}\n')).toBe(false)
+    expect(refused(0, '')).toBe(false)
+    expect(refused(null, '')).toBe(false)
+    expect(refused(2, '')).toBe(false)
+  })
+
   const broken: [string, object[], number | null, string][] = [
     ['a stopped process', [], null, 'the compaction process stopped'],
     ['a short stream', [{ event: 'message', message: built }, { event: 'result', count: 2, install_id: 'i' }], 0,
@@ -149,6 +187,17 @@ describe('turn end', () => {
     await w.clock.settle()
     expect(w.runs.filter((run) => run.includes('background'))).toEqual([])
   })
+
+  test('the plugin turned off while the agent runs: turn ends say nothing and the status line drops the item', async ($, on) => {
+    const w = world(on, [], { off: true })
+    await $.classic.Stop({ stop_hook_active: false })
+    await $.classic.Stop({ stop_hook_active: false })
+    await w.clock.settle()
+    expect(w.runs.filter((run) => run[5] === 'background').length).toBe(2)
+    expect(w.logs).toEqual([])
+    expect(w.toasts).toEqual([])
+    expect(w.writes).toContainEqual({ path: '/agent/status-items/compaction.txt', text: '' })
+  })
 })
 
 const statusRuns = (runs: (readonly string[])[]) => runs.filter((run) => run[5] === 'status')
@@ -176,6 +225,15 @@ describe('status line', () => {
     await w.clock.settle()
     expect(w.runs).toEqual([['/python', '-m', 'multiverse.plugins', 'run', 'compaction', 'background', '--agent-dir', '/agent',
                              '--turn-ended', String(w.clock.now())]])
+  })
+
+  test('a status read the plugin can no longer answer drops the item', async ($, on) => {
+    const w = world(on, [], { off: true })
+    await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+    await w.clock.settle()
+    expect(statusRuns(w.runs).length).toBe(1)
+    expect(w.writes).toEqual([{ path: '/agent/status-items/compaction.txt', text: '' }])
+    expect(w.logs).toEqual([])
   })
 
   test('a reload (session.start) reads the status again in an interactive session', async ($, on) => {

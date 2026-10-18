@@ -59,9 +59,23 @@ def source(harness, session):
     return getattr(module, name)(harness, session)
 
 
+# How each harness family with a compaction source is named to a person.
+FAMILY_NAMES = {'claude': 'Claude'}
+
+
+def unsupported(name, harness) -> str:
+    """Why an agent of a harness without a compaction source cannot use tree compaction: an answer, not a failure."""
+    families = ' and '.join(FAMILY_NAMES.get(family, family) for family in sorted(SOURCES))
+    return f'{name} runs the {harness} harness, which does not support compaction: tree compaction works only for {families} agents'
+
+
 def open_agent(root, reference):
-    """An agent's compaction context (pipeline.Agent), found by name, ID or directory name."""
+    """An agent's compaction context (pipeline.Agent), found by name, ID or directory name.
+
+    ValueError (shown as a plain `mv2: ...`) for an agent of a harness with no compaction source."""
     agent = MV.universe(root).agent(reference)
-    session = agent.session()
     harness = MV.harness_info(agent.universe.path, agent.harness)
+    if _module(harness.family)[0] is None:
+        raise ValueError(unsupported(agent.name, agent.harness))
+    session = agent.session()
     return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, source(harness, session))

@@ -331,7 +331,11 @@ def parse(value) -> Config:
     return config
 
 
-class NotConverted(ValueError):
+class Unusable(ValueError):
+    """The universe's compaction settings cannot be used: tree compaction acts as off there."""
+
+
+class NotConverted(Unusable):
     """The universe still has its pre-plugin compaction.json and no plugin-settings/compaction.json."""
 
 
@@ -357,7 +361,7 @@ def load(root) -> Config:
     try:
         return parse(json.loads(file.read_text()) if file.exists() else {'schema': 2})
     except ValueError as error:
-        raise ValueError(f'{file}: {error}') from error
+        raise Unusable(f'{file}: {error}') from error
 
 
 def agent_file(agent_dir) -> Path:

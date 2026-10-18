@@ -26,6 +26,14 @@ from . import render as rendering
 from . import transcript
 
 
+def _moment(text) -> datetime | None:
+    """A stored row's timestamp, or None."""
+    try:
+        return datetime.fromisoformat(text) if isinstance(text, str) else None
+    except ValueError:
+        return None
+
+
 class TranscriptError(ValueError):
     pass
 
@@ -69,6 +77,7 @@ class ClaudeCompaction:
         self.store = Store(self.agent_dir)
         self.rows_by_uuid: dict[str, dict] = {}
         self.order: list[str] = []
+        self.turn_ends: list[datetime] = []  # when Claude stored each main-loop turn's end (its turn_duration row)
         self._processes: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
         self._cancelled = False
@@ -147,25 +156,51 @@ class ClaudeCompaction:
         added = {row['uuid'] for record in records for row in record.get('rows', [])}
         self.rows_by_uuid = {row['uuid']: row for row in rows if row.get('uuid')}
         self.order = [row['uuid'] for row in transcript.chain(rows) if row.get('uuid')]
+        self.turn_ends = sorted(filter(None, (_moment(row.get('timestamp')) for row in rows
+                                               if row.get('type') == 'system' and row.get('subtype') == 'turn_duration')))
         return transcript.turns(rows, added)
 
-    def completed(self, turns, marker):
-        """Every turn whose prompt was stored before the turn end the marker gives; without one, all but the newest."""
+    def _started(self, turn) -> datetime | None:
+        row = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt and turn.prompt.refs else {}
+        return _moment(row.get('timestamp'))
+
+    def _ended(self, turns, marker):
+        """The turns the marker says have ended: those whose prompt was stored before the turn end it gives;
+        without a marker, all but the newest, which may still be running."""
         try:
             ended = datetime.fromtimestamp(int(marker) / 1000, timezone.utc)
         except (TypeError, ValueError, OverflowError):
             return turns[:-1]
-        complete = []
+        found = []
         for turn in turns:
-            row = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt else {}
-            try:
-                started = datetime.fromisoformat(row['timestamp'])
-            except (KeyError, TypeError, ValueError):
-                started = None
+            started = self._started(turn)
             if started is not None and started > ended:
                 break
-            complete.append(turn)
-        return complete
+            found.append(turn)
+        return found
+
+    def _stored(self, turns, index) -> bool:
+        """Whether Claude has stored the whole of turns[index]. It writes a turn's last rows (its final reply, its
+        turn_duration row) only after the turn-end hooks ran, so a turn just ended can still look short. A turn
+        is whole once a later turn or its own turn_duration row is in the transcript; a command's run (a
+        /multiverse inbox or send turn) once it has its output."""
+        turn = turns[index]
+        if index + 1 < len(turns) or turn.prompt is None:
+            return True
+        prompt = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt.refs else {}
+        if prompt.get('type') == 'system':
+            return bool(turn.leaves)
+        started = self._started(turn)
+        return started is not None and any(end >= started for end in self.turn_ends)
+
+    def completed(self, turns, marker):
+        """The turns the marker says have ended (see _ended) that Claude has stored in full (see _stored)."""
+        ended = self._ended(turns, marker)
+        return [turn for index, turn in enumerate(ended) if self._stored(turns, index)]
+
+    def storing(self, turns, marker):
+        """Whether a turn the marker says has ended is still being written to the transcript."""
+        return len(self.completed(turns, marker)) < len(self._ended(turns, marker))
 
     def merge(self, turn, frontier, builder):
         return merging.run(self, turn, frontier, builder)

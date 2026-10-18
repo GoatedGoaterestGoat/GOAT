@@ -13,9 +13,12 @@ import type { EngineInterface, On, SessionCompactResult, SessionMessage } from '
 //   still missing, expands them by the agent's scheduler and streams back the
 //   compacted conversation. Progress, retries and errors show in the status
 //   line, as transcript notices and as toasts while it runs. The hook answers
-//   with those messages, or skips with the reason: it never hands the
-//   compaction to Claude's own summarizer (the launch's PreCompact hook refuses
-//   that too). A subagent's own compaction is left to Claude.
+//   with those messages, or skips with the reason: while tree compaction is on
+//   it never hands the compaction to Claude's own summarizer (the launch's
+//   PreCompact hook refuses that too). Once it is off for this session (the
+//   plugin turned off, missing or broken, the harness turned off, settings it
+//   cannot use), Claude compacts at once, without a restart. A subagent's own
+//   compaction is left to Claude.
 // - classic.Stop: the main conversation's turn has ended. The background tree
 //   builder is told when (its turn-end marker), so it builds that turn's tree
 //   at once. It returns at once when a builder is running (which takes the new
@@ -41,8 +44,9 @@ import type { EngineInterface, On, SessionCompactResult, SessionMessage } from '
 const HELPER = ["-m", "multiverse.plugins", "run", "compaction"] as const
 
 type Event = { event: string; [key: string]: unknown }
-// install's answer when tree compaction cannot run for a reason that should not block the session (its
-// pre-plugin compaction.json is not converted yet): the hook hands the compaction to Claude.
+// install's answer when tree compaction is off for this session now (the plugin is off, missing or broken here,
+// so its helper never ran; or the plugin says so: the harness turned off, settings it cannot use, a pre-plugin
+// compaction.json not converted yet): the hook hands the compaction to Claude.
 const NATIVE = Symbol("native")
 // What the compaction plugin's `status` helper action reports.
 export type Status = { enabled?: boolean; trees?: number; turns?: number; missing?: number; building?: boolean; failed?: number }
@@ -68,6 +72,25 @@ function readStatus(stdout: string) {
   known.status = parseStatus(stdout) ?? known.status
 }
 
+// A helper that exited 1 having printed nothing on stdout never ran: mv2 refused it (the plugin is off, missing
+// or broken here; mv2's own failures always exit 1). Tree compaction is then off for this session, as the guard
+// counts it. A process stopped or timed out is not a refusal.
+export function refused(exitCode: number | null, stdout: string): boolean {
+  return exitCode === 1 && stdout.trim() === ""
+}
+
+// Tree compaction is off here: drop the status-line item the plugin can no longer update. The mod shows an
+// empty item as nothing; the plugin writes it again once it is back on.
+async function clearItem($: EngineInterface, directory: string) {
+  known.status = undefined
+  const path = `${directory}/status-items/compaction.txt`
+  try {
+    if (await $.fs.exists(path)) await $.fs.write(path, "")
+  } catch {
+    // the status line is best effort
+  }
+}
+
 // A running /compact's progress: this plugin's own status slot, cleared when it ends.
 function showProgress($: EngineInterface, line: string | undefined) {
   $.ui.status(line)
@@ -86,6 +109,7 @@ async function refresh($: EngineInterface) {
   const result = await $.process.run([python, ...HELPER, "status", "--agent-dir", directory],
     { timeoutMs: 15000 })
   if (result.exitCode === 0) readStatus(result.stdout)
+  else if (refused(result.exitCode, result.stdout)) await clearItem($, directory)
 }
 
 // While a builder runs, look again every 15 s until it is done (at most 10 minutes per start).
@@ -170,7 +194,9 @@ async function install($: EngineInterface, trigger: string, instructions: string
     argv: [python, ...HELPER, "install", "--agent-dir", directory], input: request })
   const returned: Message[] = []
   let buffer = "", stderr = "", result: Event | undefined, failure: string | undefined, unavailable: string | undefined
+  let events = 0
   const handle = (event: Event) => {
+    events += 1
     if (event.event === "progress") {
       const line = progressLine(event)
       if (line !== undefined) showProgress($, line)
@@ -219,6 +245,13 @@ async function install($: EngineInterface, trigger: string, instructions: string
     $.ui.log(`mv2 compaction: ${unavailable}; Claude compacts this time`)
     return NATIVE
   }
+  if (events === 0 && refused(exit.code, "")) {
+    // mv2 refused to run the plugin's install: tree compaction is off for this session.
+    const said = stderr.trim().split("\n").slice(-1).join(" ")
+    $.ui.log(`mv2 compaction: tree compaction is not on here${said ? ` (${said})` : ""}; Claude compacts this time`)
+    await clearItem($, directory)
+    return NATIVE
+  }
   if (failure !== undefined) return failed($, failure)
   if (result === undefined || exit.code !== 0) {
     const how = exit.signal ?? `exit ${exit.code}`
@@ -252,6 +285,11 @@ async function background($: EngineInterface) {
   const result = await $.process.run(
     [python, ...HELPER, "background", "--agent-dir", directory, "--turn-ended", String(ended)],
     { timeoutMs: 15000 })
+  if (refused(result.exitCode, result.stdout)) {
+    // Tree compaction is off for this session now: nothing to build, and nothing to say at every turn end.
+    await clearItem($, directory)
+    return
+  }
   if (result.exitCode !== 0) {
     $.ui.log(`mv2 compaction: the background builder did not start: ${result.stderr.trim()}`)
     return

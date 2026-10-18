@@ -234,6 +234,7 @@ class TranscriptTest(Fixture):
         for index in range(3):
             r.user(f'prompt {index}', f'p{index}')
             r.assistant(f'm{index}', {'type': 'text', 'text': 'answer'}, 5)
+            r.add('system', subtype='turn_duration', content='')
         self.write_transcript(r.rows)
         source = self.source()
         turns = source.turns()
@@ -241,6 +242,31 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(source.completed(turns, str(int(ended.timestamp() * 1000)))), 2)
         self.assertEqual(len(source.completed(turns, str(int(r.clock.timestamp() * 1000) + 1))), 3)
         self.assertEqual(len(source.completed(turns, None)), 2)
+
+    def test_a_turn_is_completed_only_once_claude_has_stored_its_end(self):
+        # Claude writes a turn's final reply and its turn_duration row after the Stop hooks ran: at the turn end
+        # the turn can look like its tool call alone (one leaf, which would count as its own tree).
+        r = Rows()
+        r.user('first', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
+        r.add('system', subtype='turn_duration', content='')
+        r.user('run ls', 'p1')
+        r.assistant('m1', {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'ls'}}, 5)
+        r.result('tu1', 'a b', 'p1')
+        self.write_transcript(r.rows)
+        source = self.source()
+        marker = str(int(r.clock.timestamp() * 1000) + 1000)
+        turns = source.turns()
+        self.assertEqual([turn.id for turn in source.completed(turns, marker)], ['p0'])
+        self.assertTrue(source.storing(turns, marker))
+        r.assistant('m2', {'type': 'text', 'text': 'done'}, 5)
+        r.add('system', subtype='turn_duration', content='')
+        self.write_transcript(r.rows)
+        turns = source.turns()
+        self.assertEqual([turn.id for turn in source.completed(turns, marker)], ['p0', 'p1'])
+        self.assertFalse(source.storing(turns, marker))
+        # Without a marker, the newest turn may still be running, stored or not.
+        self.assertEqual([turn.id for turn in source.completed(turns, None)], ['p0'])
 
     def test_display_command_turns_are_marked_dropped(self):
         r = Rows()
@@ -803,6 +829,19 @@ class AdapterTest(Fixture):
 
 
 class DashboardDataTest(Fixture):
+    def test_an_agent_of_a_harness_without_compaction_is_refused_plainly(self):
+        # An answer to the person, as mv2 gives for an unknown agent: a ValueError (a plain "mv2: ..."), never a
+        # plugin failure with an exception name and a traceback in errors.log.
+        import dataclasses
+        command, support = compaction('command'), compaction('support')
+        real = support.MV.harness_info
+        other = lambda universe, harness: dataclasses.replace(real(universe, harness), family='sleeper')
+        with patch.object(support.MV, 'harness_info', side_effect=other):
+            with self.assertRaises(ValueError) as caught:
+                command.run(self.root, agent=self.agent_dir.name)
+        self.assertNotIsInstance(caught.exception, pipeline.CompactionError)
+        self.assertIn('does not support compaction: tree compaction works only for Claude agents', str(caught.exception))
+
     def test_the_settings_screens_read_and_save_through_the_command(self):
         command, agent = compaction('command'), self.agent_dir.name
         r = Rows()
@@ -818,7 +857,14 @@ class DashboardDataTest(Fixture):
                          (True, ['claude_max_retries'], 'sonnet', None))
         self.assertEqual(view['file'], {'schema': 2, 'harnesses': {'claude': {'enabled': True}}})
         row = next(row for row in view['agents'] if row['id'] == agent)
-        self.assertEqual((row['scheduler_from'], row['trees_cached']), ('universe', 0))
+        # "trees N/M" as the status line says it; the agents table shows the last count learned, none yet.
+        self.assertEqual((row['scheduler_from'], row['trees'], row['turns']), ('universe', None, None))
+        shown = command.run(self.root, agent=agent)
+        self.assertEqual((shown['trees'], shown['turns']), (0, 3))  # every turn but the newest has ended; no trees
+        self.assertNotIn('trees_cached', shown)
+        row = next(row for row in command.overview(self.root)['agents'] if row['id'] == agent)
+        self.assertEqual((row['trees'], row['turns']), (0, 3))
+        self.assertEqual((self.agent_dir / 'status-items' / 'compaction.txt').read_text(), 'trees 0/3\n')
         # The whole file and Claude's own checks run before anything is written.
         with self.assertRaisesRegex(ValueError, 'effort'):
             command.save_settings(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}})
@@ -831,6 +877,7 @@ class DashboardDataTest(Fixture):
         current = command.agent_view(self.root, agent=agent)
         self.assertEqual((current['scheduler_from'], current['summary']['turns'], current['summary']['summarized']),
                          ('universe', 4, 4))
+        self.assertEqual((current['trees'], current['turns']), (0, 3))
         kept = command.agent_view(self.root, agent=agent, scheduler={'scheduler': 'last_k_raw', 'k': 4, 'budget': 0})
         self.assertEqual((kept['summary']['summarized'], kept['summary']['after_partial']), (0, False))
         self.assertEqual(kept['summary']['tokens_after'], kept['summary']['tokens_before'])

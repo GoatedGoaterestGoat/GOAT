@@ -99,7 +99,7 @@ model, effort and own options, and checks them.
 
 | Field | Meaning |
 | --- | --- |
-| `harnesses.<name>.enabled` | `false` keeps this harness's sessions on their own compaction while the plugin is on. Read at launch, as the plugin switch is: restart an agent after changing either. |
+| `harnesses.<name>.enabled` | `false` keeps this harness's sessions on their own compaction while the plugin is on. Turning it (or the plugin) off takes effect at once, in running agents too: their next `/compact` is the harness's own. Turning it on reaches an agent at its next launch; one launched with compaction on and turned off meanwhile gets it back at once. |
 | `default` | The scheduler of every agent that has none of its own, its budget and `image_mode`. |
 | `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). |
 | `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead. Claude: default `claude-sonnet-4-6`. Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
@@ -239,35 +239,55 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   resume) brings back the old rows beside the copies. A built message cannot
   hold an image, so a prompt notes how many images it had, and the budget
   spends nothing on them.
-- **Claude's own summary only while compaction is off.** With tree compaction
-  enabled, the hook answers every main-session compaction, or skips it with the
-  reason; if it ever cannot answer (the mod failed to load, the hook ran out of
-  time), the `PreCompact` hook refuses Claude's own compaction with a message.
-  It refuses only when the guard means it (exit 2): when the plugin itself is
-  missing, off or broken, Claude compacts, and a subagent's own compaction is
-  always left to Claude. With the plugin off, or the harness opted out, there is
-  no guard and Claude compacts as usual.
+- **Claude's own summary only while compaction is off.** While tree compaction
+  is on for the session, the hook answers every main-session compaction, or
+  skips it with the reason; if it ever cannot answer (the mod failed to load,
+  the hook ran out of time), the `PreCompact` hook refuses Claude's own
+  compaction with a message. Both follow the switch as it is now, not as it was
+  at launch: once compaction is off for a running session (the plugin turned
+  off, missing or broken, the harness turned off, settings it cannot use), its
+  next `/compact` is Claude's own, at once and without a restart, with one
+  notice saying why ("tree compaction is not on here …; Claude compacts this
+  time"). Turn ends then say nothing, and the status line drops the item. A
+  subagent's own compaction is always left to Claude. With the plugin off, or
+  the harness opted out, at launch there is no guard and Claude compacts as
+  usual.
 - **An unusable settings file** (invalid, or builder settings Claude rejects)
   never stops a launch or resume: the session starts as if compaction were off,
   so Claude's own `/compact` works until the file is fixed and the agent
-  restarted. The reason shows in the inspector (as the launch's
-  fallback), in the `compaction` capability and in `mv2 doctor`.
+  restarted. mv2 leaves the plugin out of that launch: `mv2 spawn` says
+  "(Claude, bridge)", and `mv2 inspect` shows the reason as a note, "Note:
+  plugin compaction was left out: its settings cannot be used: <the problem>".
+  The `compaction` capability and `mv2 doctor` ("Plugin compaction: its
+  settings cannot be used: …") say it too. (A pre-plugin `compaction.json` not
+  converted yet is the plugin's own case: the launch says "bridge without
+  compaction", with the note "Launched without compaction: compaction.json has
+  not been converted: run mv2 plugins migrate".) Settings that become unusable
+  while an agent runs turn compaction off for it at once, as above.
 - **Background building.** The mod's `Stop` hook starts the builder with the time
   the turn ended, so the turn that just finished gets its tree at once. A turn
   end can be lost (a turn that ends in an error runs no `Stop` hook; a restart
   can interrupt one), so the session's start counts as a turn end too: every
-  turn so far has ended, and the builder catches up on any left unbuilt. Both
-  start a builder only while background building is on. A hot reload of the mod
+  turn so far has ended, and the builder catches up on any left unbuilt.
+  Claude writes a turn's last rows (its final reply and its `turn_duration`
+  row) only after the `Stop` hooks ran, so the hook's helper starts a step of
+  its own (`settle`) that waits up to 10 s for them, writes the status, and
+  only then builds: a turn is built whole, never from its first rows. Both
+  build only while background building is on. A hot reload of the mod
   (its files changed) starts its state over: the hook awaits its builder call so
   a reload cannot cancel it, and reads the status again after one.
 - **Status line.** The mod's status line (`statusline.json`'s `compaction` item)
   shows completed turns that have their tree out of all completed turns,
-  `trees 51/52` (a turn of one leaf is its own tree; the turn in progress never
-  counts), with `· building` while the background builder works, turns whose
-  build failed, and a failed `/compact`. It is read when the session starts,
-  when a turn ends, every 15 s while a builder runs and after each `/compact`
-  (the plugin's `status` helper action). A running `/compact` shows its
-  progress in the same slot.
+  `trees 51/52`, with `· building` while the background builder works, turns
+  whose build failed, and a failed `/compact`. A turn is completed once Claude
+  has stored all its rows (its `turn_duration` row, or a later turn): the turn
+  in progress never counts, nor one whose last rows are still being written.
+  A turn of one leaf is its own tree; one with none needs none. "trees N/M"
+  means the same in `mv2 compaction AGENT` (`trees`, `turns`) and on the
+  dashboard's compaction screens. It is learned when the session starts, when a
+  turn ends (again once its rows are stored), every 15 s while a builder runs,
+  after each `/compact` and by `mv2 compaction AGENT` (the plugin's `status`
+  helper action). A running `/compact` shows its progress in the same slot.
 - **Merges** are v1's privileged CLI merges, unchanged: `claude -p --resume
   <synthetic session>` with no tools, using your Claude login, v1's newest
   system prompt and instruction. The first step's session holds the turn's own
@@ -286,6 +306,14 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 
 - Token counts are v1's estimates: about four characters a token, images by
   their pixel size.
+- **The estimate after a compaction is the conversation only.** Until the
+  agent's next real response, its Context reads "~N, estimated after
+  compaction: conversation only": the installed turns at the estimate above. It
+  leaves out what every request also carries (Claude's system prompt, tool and
+  skill listings, CLAUDE.md, the re-announced reminders: about 45k tokens on a
+  typical mv2 agent), and four characters a token undercounts, so it reads well
+  below the next real request. The next response replaces it with the measured
+  value.
 - **Why no thinking.** A signed thinking block can only be delivered by keeping
   Claude's own row, which breaks resume (see above). And Claude records what
   the API did to each request: Opus 5.5 drops a thinking block whose preceding

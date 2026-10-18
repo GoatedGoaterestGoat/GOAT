@@ -85,8 +85,19 @@ class CompactionSource(Protocol):
 
         `marker` is what the harness's turn-end signal passed to the background
         builder, opaque here (for Claude, when the turn ended, in milliseconds).
-        Every turn up to the one it names is complete. Without a marker, every
-        turn but the newest, which may still be running.
+        Every turn up to the one it names has ended. Without a marker, every
+        turn but the newest, which may still be running. A turn the harness is
+        still storing (storing()) is left out until it is whole.
+        """
+        ...
+
+    def storing(self, turns: list[Turn], marker: str | None) -> bool:
+        """Whether a turn the marker says has ended is still being written to the transcript.
+
+        A harness may store a turn's last rows after its turn-end signal (Claude
+        writes the final reply and its turn_duration row after the Stop hooks);
+        completed() leaves such a turn out until it is whole, and the builder
+        waits for it.
         """
         ...
 

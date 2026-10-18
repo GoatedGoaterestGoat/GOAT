@@ -7,7 +7,7 @@
       worker.lock, install.lock  the background builder and a running compaction
       turn-end.json            where the newest finished turn ended (the harness's marker)
       build.log                every build event, errors and retries included
-      status.json              current activity, recent errors, failed turns
+      status.json              current activity, recent errors, failed turns, the last tree counts
       installs/<id>.json       what a compaction rendered, for its install record
       installed.jsonl          the rows each install added, as the harness recorded them
 """
@@ -205,6 +205,11 @@ class Store:
     def add_error(self, entry: dict):
         with self._status() as status:
             status['errors'] = [*status.get('errors', []), {**entry, 'at': now()}][-RECENT_ERRORS:]
+
+    def set_counts(self, counts: dict):
+        """The last "trees N/M" status learned (actions.counts), for screens that must not read transcripts."""
+        with self._status() as status:
+            status['counts'] = {**counts, 'at': now()}
 
     def set_compact_failed(self, failed: bool):
         """Whether the session's last compaction failed (the status line says so until one succeeds)."""

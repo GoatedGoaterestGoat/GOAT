@@ -51,6 +51,7 @@ class FakeSource:
         self.calls = 0
         self.rendered = None
         self.cancelled = False
+        self.still_storing = []  # what storing() answers, one call at a time; then False
 
     def unavailable(self):
         return None
@@ -64,6 +65,9 @@ class FakeSource:
 
     def completed(self, turns, marker):
         return turns if marker == 'all' else turns[:-1]
+
+    def storing(self, turns, marker):
+        return self.still_storing.pop(0) if self.still_storing else False
 
     def merge(self, turn, frontier, builder):
         self.calls += 1
@@ -553,6 +557,30 @@ class EntryPointTest(BaseTest):
         agent = pipeline.Agent(self.root, self.directory, 'fake', settings, source)
         return patch.object(entry, '_agent', return_value=agent)
 
+    def test_compaction_turned_off_while_an_agent_runs_hands_its_compaction_to_the_harness(self):
+        # The harness turned off, or settings that cannot be used, after the agent launched with compaction on:
+        # its /compact is the harness's own at once (no restart), and the guard lets it through.
+        cases = [('off', self.patched(FakeSource([turn('t0', 3)]), enabled=False),
+                  'compaction is off for the fake harness in this universe'),
+                 ('unusable', patch.object(entry, '_agent', side_effect=config.Unusable('k must be a whole number')),
+                  'k must be a whole number')]
+        for name, patched, reason in cases:
+            with self.subTest(name):
+                events = Events()
+                with patched:
+                    self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), 0)
+                    self.assertEqual(events.items, [{'event': 'unavailable', 'message': reason}])
+                    with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), \
+                            patch('sys.stderr', new=io.StringIO()) as err:
+                        self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 0)
+                    self.assertIn(reason, err.getvalue())
+        # On, but the hook did not install: the guard refuses the harness's own compaction.
+        with self.patched(FakeSource([turn('t0', 3)])), patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), \
+                patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(entry.guard(json.dumps({'trigger': 'manual'})), 2)
+        # A subagent's own compaction is always the harness's.
+        self.assertEqual(entry.guard(json.dumps({'agent_id': 'a1'})), 0)
+
     def test_an_unconverted_compaction_json_hands_compaction_to_the_harness(self):
         # A session launched with the guard, in a universe whose compaction.json mv2 has not converted yet:
         # never the defaults in place of its real settings, and never a blocked /compact either.
@@ -618,7 +646,7 @@ class EntryPointTest(BaseTest):
     def test_install_fails_with_a_message_instead_of_a_partial_result(self):
         cases = [(FakeSource([turn('t0', 3), turn('t1', 2)], [MergeError('usage_limit', 'limit reached')]), True,
                   'Could not build'),
-                 (FakeSource([turn('t0', 3)]), False, 'no longer enabled')]
+]
         for source, enabled, expected in cases:
             with self.subTest(expected=expected):
                 events = Events()
@@ -647,8 +675,8 @@ class EntryPointTest(BaseTest):
         item = self.directory / 'status-items' / 'compaction.txt'
         self.assertEqual(entry.line({'enabled': True, 'trees': 70, 'turns': 76, 'building': True, 'failed': 2}, True),
                          'trees 70/76 · building · 2 failed · /compact failed')
-        self.assertEqual(entry.line({'enabled': True, 'trees': 3}), 'trees 3')
-        self.assertEqual(entry.line({'enabled': False, 'trees': 3}), '')
+        self.assertEqual(entry.line({'enabled': True, 'trees': 3}), '')  # no count learned: no item
+        self.assertEqual(entry.line({'enabled': False, 'trees': 3, 'turns': 4}), '')
         with self.patched(FakeSource([turn('t0', 3), turn('t1', 3)])):
             entry.status(entry._agent(str(self.directory)), Events(), marker='all')
             self.assertEqual(item.read_text(), 'trees 0/2\n')
@@ -685,28 +713,58 @@ class EntryPointTest(BaseTest):
         self.assertEqual((events.items[-1]['trees'], events.items[-1]['turns']), (2, 3))
         with self.patched(FakeSource([turn('t0', 3)]), enabled=False):
             entry.status(entry._agent(str(self.directory)), events)
-        self.assertEqual(events.items[-1], {'event': 'status', 'enabled': False, 'trees': 1, 'building': False, 'failed': 1})
+        # Off: no counts ("trees N/M" has one meaning, and there is nothing to count it over).
+        self.assertEqual(events.items[-1], {'event': 'status', 'enabled': False, 'building': False, 'failed': 1})
 
-    def test_background_stores_the_turn_end_and_starts_one_builder(self):
+    def test_background_stores_the_turn_end_and_starts_settle_in_its_own_session(self):
         events = Events()
         with self.patched(FakeSource([turn('t0', 3)])), patch.object(entry.subprocess, 'Popen') as popen:
             self.assertEqual(entry.background(str(self.directory), '1234', events), 0)
             self.assertTrue(events.of('status')[-1]['building'])
             self.assertEqual(Store(self.directory).turn_end(), '1234')
             self.assertEqual(popen.call_count, 1)
-            self.assertIn('worker', popen.call_args.args[0])
+            argv = popen.call_args.args[0]
+            self.assertEqual(argv[argv.index('compaction') + 1:], ['settle', '--agent-dir', str(self.directory),
+                                                                   '--turn-ended', '1234'])
             self.assertTrue(popen.call_args.kwargs['start_new_session'])
+            self.assertEqual(popen.call_args.kwargs['stdin'], entry.subprocess.DEVNULL)
+            # A builder already running: settle still writes the status once the turn is stored.
             held = Store(self.directory).worker_lock()
             self.assertEqual(entry.background(str(self.directory), '5678', events), 0)
-            self.assertEqual(popen.call_count, 1)
+            self.assertEqual(popen.call_count, 2)
+            self.assertTrue(events.of('status')[-1]['building'])
             self.assertEqual(Store(self.directory).turn_end(), '5678')
             held.release()
         with self.patched(FakeSource([turn('t0', 3)]), background=False), patch.object(entry.subprocess, 'Popen') as popen:
             entry.background(str(self.directory), '9', events)
-            popen.assert_not_called()
-        # The turn end is still recorded, so the status counts that turn as completed.
+            self.assertEqual(popen.call_count, 1)  # settle, for the status alone
         self.assertEqual(Store(self.directory).turn_end(), '9')
         self.assertFalse(events.items[-1]['building'])
+        with self.patched(FakeSource([turn('t0', 3)]), enabled=False), patch.object(entry.subprocess, 'Popen') as popen:
+            entry.background(str(self.directory), '10', events)
+            popen.assert_not_called()
+        self.assertEqual(Store(self.directory).turn_end(), '9')  # off: nothing recorded
+
+    def test_settle_waits_for_the_turn_to_be_stored_then_writes_the_status_and_builds(self):
+        item = self.directory / 'status-items' / 'compaction.txt'
+        source = FakeSource([turn('t0', 3), turn('t1', 3)])
+        source.still_storing = [True, True]
+        slept = []
+        with self.patched(source), patch.object(entry, 'worker', return_value=0) as worker:
+            self.assertEqual(entry.settle(str(self.directory), 'all', sleep=slept.append), 0)
+            worker.assert_called_once_with(str(self.directory))
+        self.assertEqual(slept, [entry.SETTLE_POLL] * 2)
+        self.assertEqual(item.read_text(), 'trees 0/2 · building\n')
+        self.assertEqual(Store(self.directory).status()['counts']['turns'], 2)
+        # Background building off: the status alone. A turn never stored in full: waits SETTLE_SECONDS at most.
+        source = FakeSource([turn('t0', 3)])
+        source.still_storing = [True] * 1000
+        moments = iter(range(0, 1000, 5))
+        with self.patched(source, background=False), patch.object(entry, 'worker') as worker:
+            self.assertEqual(entry.settle(str(self.directory), 'all', sleep=lambda seconds: None,
+                                          clock=lambda: next(moments)), 0)
+            worker.assert_not_called()
+        self.assertEqual(item.read_text(), 'trees 0/1\n')
 
     def test_the_worker_builds_every_turn_the_marker_says_has_ended(self):
         source = FakeSource([turn('t0', 3), turn('t1', 3)])

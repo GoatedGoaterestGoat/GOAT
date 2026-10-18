@@ -175,9 +175,14 @@ the background builder working on that turn), expands the trees and streams the
 result back. Turns kept whole never wait for a tree. Progress, retries and
 errors are reported as they happen.
 
-If anything fails (a turn whose tree cannot be built, a crash, a mismatch with
-the session), the compaction is abandoned with the reason and the conversation
-stays as it was. It never falls back to the harness's own compaction.
+If anything fails (a turn whose tree cannot be built, a crash, a settings file
+it cannot read), the compaction is abandoned with the reason and the
+conversation stays as it was. It never falls back to the harness's own
+compaction, with one exception: when the harness's record of the session does
+not cover the live session, installing would replace the conversation with the
+part it does cover. That compaction is then the harness's own, once, with a
+notice naming the reason; the record it writes lets the next compaction be a
+tree compaction again.
 
 ### One-off scheduler settings
 
@@ -245,7 +250,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   spends nothing on them.
 - **Claude's own summary only while compaction is off.** While tree compaction
   is on for the session, the hook answers every main-session compaction, or
-  skips it with the reason; if it ever cannot answer (the mod failed to load,
+  skips it with the reason, or hands it to Claude when the transcript does not
+  cover the live session (below); if it ever cannot answer (the mod failed to load,
   the hook ran out of time), the `PreCompact` hook refuses Claude's own
   compaction with a message. Both follow the switch as it is now, not as it was
   at launch: once compaction is off for a running session (the plugin turned
@@ -314,6 +320,16 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   links each boundary to the conversation before it, so later compactions read
   the whole conversation as it was. The rows an install added are told apart by
   counting them after its boundary, against the install's payload.
+- **A transcript missing part of the session.** When Claude's writes to the
+  transcript fail for a while (permission denied, a full disk), it later stores
+  a row whose parent it never stored, and the live session holds messages the
+  transcript doesn't. Either one hands that `/compact` to Claude's own
+  compaction ("Claude's transcript is missing part of this conversation …;
+  Claude compacts this time"), and the `PreCompact` guard lets it through once.
+  Claude keeps its own history, and its summary then stands for everything
+  before the gap: later compactions start from that summary and the rows Claude
+  kept, as Claude resumes the session itself, so they are tree compactions
+  again.
 - **Finding the transcript.** The reader searches every folder under Claude's
   `projects/` for the session's file and takes the newest copy, since a resume
   from another directory leaves one in each folder. Claude writes the newest

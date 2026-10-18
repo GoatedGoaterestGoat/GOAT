@@ -36,7 +36,7 @@ import time
 from .. import support
 from . import config as settings_file
 from .build import Build, Cancelled, Reporter, json_lines
-from .pipeline import CompactionError, compact, conversation, plan
+from .pipeline import CompactionError, HandOver, compact, conversation, plan
 from .store import AgentGone, Store, ensure
 
 # A turn whose background build failed is not retried in the background for this long;
@@ -119,6 +119,11 @@ def install(directory: str, request: dict, emit) -> int:
             install_id, path = store.save_install({**payload, 'stats': stats, 'trigger': request.get('trigger')})
         except Cancelled:
             return fail('cancelled')
+        except HandOver as error:  # installing would lose part of the conversation: the harness compacts it once
+            store.allow_native(str(error))
+            store.log(f'compaction handed to the harness: {error}')
+            emit({'event': 'unavailable', 'message': str(error)})
+            return 0
         except CompactionError as error:
             return fail(str(error))
         except Exception as error:  # report everything; the harness must never fall back silently
@@ -304,7 +309,8 @@ def worker(directory: str) -> int:
 def guard(stdin_text: str) -> int:
     """Claude-style PreCompact hook: allow a subagent's own compaction; refuse the session's while tree
     compaction is on for it, allow it once compaction is off there (the harness or the universe's settings
-    turned it off, or they cannot be used), as the session.compact hook then does."""
+    turned it off, or they cannot be used), as the session.compact hook then does, and allow it once when
+    install handed this compaction over (Store.allow_native)."""
     try:
         event = json.loads(stdin_text or '{}')
     except ValueError:
@@ -327,6 +333,10 @@ def guard(stdin_text: str) -> int:
             off, reason = False, ''
         if off:
             print(f"mv2 compaction: {reason}; the harness's own compaction runs.", file=sys.stderr)
+            return 0
+        handed = Store(Path(where)).take_native()
+        if handed is not None:  # install handed this compaction over (pipeline.HandOver)
+            print(f"mv2 compaction: {handed}; the harness's own compaction runs this time.", file=sys.stderr)
             return 0
     log = f' See {Path(where) / "compaction" / "build.log"}.' if where else ''
     print('mv2 compaction is enabled for this session, but it did not install a compaction, so the '

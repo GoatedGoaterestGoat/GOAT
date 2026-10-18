@@ -36,6 +36,7 @@ for mv2:
 import json
 from pathlib import Path
 import re
+from typing import NamedTuple
 
 from ...engine.model import Leaf, Turn, estimate_tokens
 from . import images as image_tokens
@@ -79,13 +80,37 @@ def is_boundary(row: dict) -> bool:
     return row.get('type') == 'system' and row.get('subtype') == 'compact_boundary'
 
 
+class History(NamedTuple):
+    """The current conversation's rows as `walk` found them.
+
+    `gap` is the parent the walk could not find: Claude stores a row naming a
+    parent it never stored when writing the transcript failed for a while
+    (permission denied, a full disk), so the rows before the gap are not part of
+    what was read. `summary` is the uuid of Claude's own compaction summary the
+    history starts from when the gap lies behind that compaction.
+    """
+    rows: list
+    gap: str | None = None
+    summary: str | None = None
+
+
 def chain(rows: list[dict]) -> list[dict]:
+    """The rows of the current conversation, oldest first, across every compaction (see `walk`)."""
+    return walk(rows).rows
+
+
+def walk(rows: list[dict]) -> History:
     """The rows of the current conversation, oldest first, across every compaction.
 
     The newest leaf of the parent graph is the live tip (an abandoned branch of
     a rewound conversation is left out); the walk goes back through parent
     links and, at a compaction boundary, on to the conversation before it.
     Boundary rows are included so callers can tell what each compaction added.
+
+    A parent that is not stored is a gap (History.gap). Behind Claude's own
+    compaction a gap does not matter: Claude's summary stands for everything
+    before it, so the history starts there, with the rows Claude kept verbatim
+    after the summary, as Claude itself resumes the session.
 
     Parallel tool calls branch: Claude links each result to its own call, and
     only the last result stored continues the conversation. So the walk also
@@ -103,20 +128,41 @@ def chain(rows: list[dict]) -> list[dict]:
                 parented.add(link)
     tips = [uuid for uuid in by_uuid if uuid not in parented]
     if not tips:
-        return []
+        return History([])
+    summaries = {row['parentUuid']: row['uuid'] for row in by_uuid.values()
+                 if row.get('isCompactSummary') and row.get('parentUuid')}
     current = max(tips, key=lambda uuid: (by_uuid[uuid].get('timestamp') or '', order[uuid]))
-    seen = set()
+    walked, seen, claude = [], set(), None  # claude: the oldest of Claude's own compactions passed
     while current in by_uuid and current not in seen:
         seen.add(current)
+        walked.append(current)
         row = by_uuid[current]
-        current = row.get('logicalParentUuid') if is_boundary(row) else row.get('parentUuid')
+        if is_boundary(row):
+            if row['uuid'] in summaries:
+                claude = (len(walked), row)
+            current = row.get('logicalParentUuid')
+        else:
+            current = row.get('parentUuid')
+    gap = current or None  # a parent not stored, or a link back into the walk
+    position = dict(order)
+    summary = None
+    if gap and claude is not None:
+        count, boundary = claude
+        summary = summaries[boundary['uuid']]
+        kept = ((boundary.get('compactMetadata') or {}).get('preservedMessages') or {}).get('uuids') or []
+        kept = [uuid for uuid in kept if uuid in by_uuid]
+        seen = set(walked[:count]) | set(kept)
+        for index, uuid in enumerate(kept, 1):  # after the summary, as Claude delivers them
+            position[uuid] = order[summary] + index / (len(kept) + 1)
+        gap = None
     responses = {_response(by_uuid[uuid]) for uuid in seen} - {None}
-    seen |= {uuid for uuid, row in by_uuid.items() if _response(row) in responses}
+    seen |= {uuid for uuid, row in by_uuid.items() if _response(row) in responses
+             and (summary is None or position[uuid] > position[summary] or uuid in seen)}
     calls = {block.get('id') for uuid in seen for block in _blocks(by_uuid[uuid])
              if by_uuid[uuid].get('type') == 'assistant' and block.get('type') == 'tool_use'} - {None}
     seen |= {uuid for uuid, row in by_uuid.items() if row.get('type') == 'user' and any(
         block.get('type') == 'tool_result' and block.get('tool_use_id') in calls for block in _blocks(row))}
-    return [by_uuid[uuid] for uuid in sorted(seen, key=order.get)]
+    return History([by_uuid[uuid] for uuid in sorted(seen, key=position.get)], gap, summary)
 
 
 def _response(row) -> str | None:
@@ -386,15 +432,19 @@ def _starts_turn(row, last_prompt) -> bool:
         isinstance(block, dict) and block.get('type') in ('text', 'image') for block in content))
 
 
-def turns(rows: list[dict], added: set[str]) -> list[Turn]:
+def turns(rows: list[dict], added: set[str], history: History | None = None) -> list[Turn]:
     """The conversation's turns, oldest first, without rows any compaction added.
 
     `added` are the rows our installs wrote (from their records); Claude's own
-    compaction summaries carry `isCompactSummary`. A display-only command's turn
-    is marked dropped.
+    compaction summaries carry `isCompactSummary`, and are left out too, except
+    the one a history starts from (History.summary): it is a turn of its own,
+    its text the prompt, kept verbatim like every prompt. A display-only
+    command's turn is marked dropped. `history` is `walk(rows)` when the caller
+    already has it.
     """
-    path = [row for row in chain(rows) if not is_boundary(row) and row['uuid'] not in added
-            and not row.get('isCompactSummary')]
+    history = history or walk(rows)
+    path = [row for row in history.rows if not is_boundary(row) and row['uuid'] not in added
+            and (not row.get('isCompactSummary') or row['uuid'] == history.summary)]
     path = strip_command_rows(path)
     estimates = thinking_estimates(path)
     commands = {}
@@ -428,6 +478,14 @@ def turns(rows: list[dict], added: set[str]) -> list[Turn]:
                 omitted += estimates[row['uuid']]
             else:
                 current.omitted += estimates[row['uuid']]
+        if row['uuid'] == history.summary:
+            if current is not None:
+                result.append(current)
+            last_prompt = row.get('promptId') or last_prompt
+            current = Turn(row['uuid'], leaf, [], omitted=omitted)
+            current.leaves.extend(orphans)
+            orphans, omitted = [], 0
+            continue
         if _starts_turn(row, last_prompt):
             if current is not None:
                 result.append(current)

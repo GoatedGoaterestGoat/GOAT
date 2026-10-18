@@ -335,6 +335,32 @@ class Store:
             return None
         return marker if isinstance(marker, str) and marker else None
 
+    HAND_OVER_SECONDS = 120
+
+    def allow_native(self, reason: str):
+        """Let the harness's own compaction run this once (pipeline.HandOver): the guard refuses it otherwise
+        while tree compaction is on. The allowance lasts HAND_OVER_SECONDS, and the guard uses it up."""
+        if self.gone:
+            return
+        try:
+            write(self.directory / 'hand-over.json', {'reason': reason, 'at': now(), 'time': time.time()})
+        except AgentGone:
+            return
+
+    def take_native(self) -> str | None:
+        """The reason of a hand-over still allowed, used up; None when there is none."""
+        path = self.directory / 'hand-over.json'
+        try:
+            value = read(path)
+            path.unlink()
+        except (OSError, ValueError):
+            return None
+        try:
+            fresh = time.time() - float(value.get('time')) <= self.HAND_OVER_SECONDS
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return str(value.get('reason') or 'the compaction was handed over') if fresh else None
+
     # Installs --------------------------------------------------------------
 
     def save_install(self, payload: dict) -> tuple[str, Path]:

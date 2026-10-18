@@ -993,6 +993,92 @@ class InstallTest(Fixture):
         entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append)
         self.assertEqual(len(self.calls()), 4)
 
+    def tasks(self, count=4):
+        r = Rows()
+        for index in range(count):
+            r.user(f'Task {index}', f'p{index}')
+            for step in range(3):
+                r.assistant(f'm{index}-{step}', {'type': 'text', 'text': f'step {step} of task {index}'}, 5)
+        return r
+
+    def install(self, offered):
+        events = []
+        code = entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append)
+        return code, events
+
+    def guard(self):
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
+            return entry.guard('{}')
+
+    def test_a_transcript_missing_part_of_the_session_hands_that_compaction_to_claude(self):
+        """Installing from a transcript with a gap replaces the live conversation with its tail: data loss."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks()
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
+        for stored, why in (
+                ([row for index, row in enumerate(r.rows) if index != 5], 'a row in task 1 was never stored'),
+                (r.rows[:-4], 'the last turn was never stored'),  # the chain is whole; the live session says more
+        ):
+            with self.subTest(why):
+                self.write_transcript(stored)
+                code, events = self.install(live)
+                self.assertEqual(code, 0, events)
+                self.assertEqual([event['event'] for event in events if event['event'] in ('message', 'result')], [])
+                handed = [event for event in events if event['event'] == 'unavailable']
+                self.assertEqual(len(handed), 1, events)
+                self.assertIn('transcript', handed[0]['message'])
+                # Claude's own compaction may run this once: the guard lets it through, then refuses again.
+                self.assertEqual(self.guard(), 0)
+                self.assertEqual(self.guard(), 2)
+
+    def test_after_claudes_own_compaction_a_gap_behind_it_no_longer_matters(self):
+        """Claude's compaction is how a broken transcript recovers; misreading it would hand over every time."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(3)
+        kept = r.rows[-4:]  # Claude keeps the last turn verbatim
+        stored = [row for index, row in enumerate(r.rows) if index != 2]  # the gap, in task 0
+        summary_id = str(uuid4())
+        boundary = r.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=r.parent,
+                         compactMetadata={'trigger': 'manual', 'preservedMessages': {
+                             'anchorUuid': summary_id, 'uuids': [row['uuid'] for row in kept]}})
+        summary = r.add('user', 'px', uuid=summary_id, isCompactSummary=True,
+                        message={'role': 'user', 'content': 'This session is being continued: tasks 0 to 2.'})
+        r.user('Task 3', 'p3')
+        r.assistant('m3', {'type': 'text', 'text': 'step 0 of task 3'}, 5)
+        stored += r.rows[len(stored) + 1:]
+        self.write_transcript(stored)
+        live = [summary, *kept, *r.rows[-2:]]
+        source = self.source()
+        turns = source.turns()
+        self.assertEqual([turn.prompt.content['text'] for turn in turns],
+                         ['This session is being continued: tasks 0 to 2.', 'Task 2', 'Task 3'])
+        code, events = self.install([{'handle': row['uuid'], 'role': row['type']} for row in live])
+        self.assertEqual(code, 0, events)
+        self.assertEqual(events[-1]['event'], 'result', events)
+        self.assertNotIn(boundary['uuid'], [event.get('message', {}).get('keep') for event in events])
+
+    def test_a_documented_failure_is_reported_without_unexpected_error(self):
+        """The skip message is what the person reads; "unexpected error" sends them to look for a bug."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(2)
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
+        self.write_transcript(r.rows)
+        (self.agent_dir / 'compaction').mkdir(exist_ok=True)
+        (self.agent_dir / 'compaction' / 'config.json').write_text('{"scheduler": "unif')
+        code, events = self.install(live)
+        self.assertNotEqual(code, 0)
+        self.assertIn('config.json', events[-1]['message'])
+        self.assertNotIn('unexpected error', events[-1]['message'])
+        (self.agent_dir / 'compaction' / 'config.json').unlink()
+        mine = self.config / 'projects' / project_key(str(self.work))  # the folder Claude writes this session in
+        mine.mkdir()
+        mine.chmod(0o000)
+        self.addCleanup(mine.chmod, 0o755)
+        code, events = self.install(live)
+        self.assertNotEqual(code, 0)
+        self.assertIn("can't be read", events[-1]['message'])
+        self.assertNotIn('unexpected error', events[-1]['message'])
+
 
 if __name__ == '__main__':
     unittest.main()

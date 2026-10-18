@@ -111,6 +111,16 @@ class CompactionSource(Protocol):
         """
         ...
 
+    def verify(self, offered: Any) -> None:
+        """Raise pipeline.HandOver when the turns just read do not cover the live session.
+
+        `offered` is what the harness's install trigger passed in about the
+        session as it is live (for Claude, the session.compact hook's messages).
+        A record with a gap, or live messages it does not hold, means installing
+        would drop part of the conversation; the harness then compacts this
+        once itself. Called after turns(), before anything is built.
+        """
+
     def render(self, turns: list[Turn], frontiers: dict[str, list[Entry]], offered: Any,
                images: set[str]) -> dict[str, Any]:
         """The harness's installable form of the compacted conversation.

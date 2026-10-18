@@ -21,6 +21,7 @@ import subprocess
 import threading
 import unicodedata
 
+from ...engine.pipeline import CompactionError, HandOver
 from ...engine.store import Store, ensure
 from . import merge as merging
 from . import render as rendering
@@ -35,7 +36,7 @@ def _moment(text) -> datetime | None:
         return None
 
 
-class TranscriptError(ValueError):
+class TranscriptError(CompactionError, ValueError):
     pass
 
 
@@ -213,10 +214,26 @@ class ClaudeCompaction:
         records += self._record_installs(rows, records)
         added = {row['uuid'] for record in records for row in record.get('rows', [])}
         self.rows_by_uuid = {row['uuid']: row for row in rows if row.get('uuid')}
-        self.order = [row['uuid'] for row in transcript.chain(rows) if row.get('uuid')]
+        history = transcript.walk(rows)
+        self.gap = history.gap
+        self.order = [row['uuid'] for row in history.rows if row.get('uuid')]
         self.turn_ends = sorted(filter(None, (_moment(row.get('timestamp')) for row in rows
                                                if row.get('type') == 'system' and row.get('subtype') == 'turn_duration')))
-        return transcript.turns(rows, added)
+        return transcript.turns(rows, added, history)
+
+    def verify(self, offered):
+        """HandOver when Claude's transcript does not cover the live session: a row whose parent it never
+        stored (its writes failed for a while), or a message the session.compact hook offers that the
+        transcript's conversation does not hold."""
+        if getattr(self, 'gap', None):
+            raise HandOver("Claude's transcript is missing part of this conversation (a row it never stored, as "
+                           'when its writes failed)')
+        walked = set(self.order)
+        missing = [entry.get('handle') for entry in offered or []
+                   if isinstance(entry, dict) and entry.get('handle') and entry.get('handle') not in walked]
+        if missing:
+            raise HandOver(f"Claude's transcript is missing {len(missing)} of this session's messages (as when its "
+                           'writes failed)')
 
     def _started(self, turn) -> datetime | None:
         row = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt and turn.prompt.refs else {}

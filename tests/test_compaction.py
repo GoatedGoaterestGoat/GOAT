@@ -64,6 +64,9 @@ class FakeSource:
     def turns(self):
         return [Turn(t.id, t.prompt, list(t.leaves), dropped=t.dropped, omitted=t.omitted) for t in self._turns]
 
+    def verify(self, offered):
+        pass
+
     def completed(self, turns, marker):
         return turns if marker == 'all' else turns[:-1]
 

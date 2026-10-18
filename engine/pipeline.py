@@ -15,6 +15,12 @@ class CompactionError(Exception):
     """A compaction that cannot go ahead; the conversation stays as it is."""
 
 
+class HandOver(CompactionError):
+    """A compaction that must be the harness's own: what the source read does not cover the live session, so
+    installing it would lose the rest of the conversation. The harness compacts this once instead, which also
+    gives the source a record it can read again."""
+
+
 @dataclass
 class Agent:
     """One agent's compaction context: its directory, settings and transcript source."""
@@ -86,8 +92,12 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
     CompactionError when it cannot be made in full: nothing partial is ever
     returned for installing.
     """
-    schedule, origin = agent.schedule(changes)
+    try:
+        schedule, origin = agent.schedule(changes)
+    except ValueError as error:  # the agent's own scheduler file is damaged: say so, as documented
+        raise CompactionError(str(error)) from error
     every = agent.source.turns()
+    agent.source.verify(offered)
     turns = conversation(every)
     if not turns:
         raise CompactionError('There is no conversation to compact yet')

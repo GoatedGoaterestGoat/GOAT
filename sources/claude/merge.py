@@ -17,6 +17,7 @@ directory, never the agent's workspace, and are deleted after each call.
 """
 import json
 import os
+from pathlib import Path
 import re
 import uuid as uuidlib
 
@@ -331,11 +332,21 @@ def interpret(returncode: int, stdout: str, stderr: str) -> Merge:
         raise MergeError('invalid', f'the reply lacked a usable start, end and summary: {error}') from error
 
 
-def environment(retries: int, unset=(), harness=None) -> dict[str, str]:
-    """The builder's Claude sees the harness's `env` too (its endpoint or account, say), never a scrubbed name."""
+def environment(retries: int, unset=(), harness=None, home=None) -> dict[str, str]:
+    """The builder's Claude sees the harness's `env` too (its endpoint or account, say), never a scrubbed name.
+
+    `home` is the Claude home the agent's launches use, where the merge's session is written: the builder's
+    Claude must look there whoever started it (a shell with another CLAUDE_CONFIG_DIR, say). Claude's default
+    home is the absence of CLAUDE_CONFIG_DIR, since setting it moves Claude's own config with it."""
     env = {key: value for key, value in os.environ.items()
            if not key.startswith('MV2_') and key not in SCRUB and key not in unset}
     env.update((key, value) for key, value in (harness or {}).items() if key not in SCRUB)
+    if home is not None:
+        default = Path(os.path.expanduser('~')) / '.claude'
+        if os.path.realpath(home) == os.path.realpath(default):
+            env.pop('CLAUDE_CONFIG_DIR', None)
+        else:
+            env['CLAUDE_CONFIG_DIR'] = str(home)
     env['CLAUDE_CODE_MAX_RETRIES'] = str(retries)
     return env
 
@@ -361,7 +372,8 @@ def run(source, turn, frontier, builder) -> Merge:
     path = projects / f'{session_id}.jsonl'
     path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
     instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
-    env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env())
+    env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env(),
+                      home=source.claude_home())
     try:
         returncode, stdout, stderr = source.call(command(source.executable(), instruction, session_id, builder),
                                                  cwd=work, env=env, timeout=TIMEOUT)

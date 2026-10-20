@@ -104,10 +104,12 @@ async function config($: EngineInterface) {
   return { enabled: enabled === "1", python: python ?? "", directory: directory ?? "" }
 }
 
-async function refresh($: EngineInterface) {
+// `compacted`: Claude's own compaction just succeeded (after a hand-over), so no /compact has failed since.
+async function refresh($: EngineInterface, compacted = false) {
   const { enabled, python, directory } = await config($)
   if (!enabled || !python || !directory) return
-  const result = await $.process.run([python, ...HELPER, "status", "--agent-dir", directory],
+  const result = await $.process.run(
+    [python, ...HELPER, "status", "--agent-dir", directory, ...(compacted ? ["--compacted"] : [])],
     { timeoutMs: 15000 })
   if (result.exitCode === 0) readStatus(result.stdout)
   else if (refused(result.exitCode, result.stdout)) await clearItem($, directory)
@@ -320,8 +322,18 @@ export function registerCompaction(on: On) {
     } finally {
       showProgress($, undefined)
     }
-    $.clock.after(0, () => { refresh($).catch(() => undefined) })
-    return answer === NATIVE ? next(e) : answer
+    if (answer !== NATIVE) {
+      $.clock.after(0, () => { refresh($).catch(() => undefined) })
+      return answer
+    }
+    let compacted = false
+    try {
+      const result = await next(e)
+      compacted = result !== undefined && "messages" in result
+      return result
+    } finally {
+      $.clock.after(0, () => { refresh($, compacted).catch(() => undefined) })
+    }
   }).catch(($, e, next) => {
     if (next.called) return undefined
     return { skip: `mv2 compaction: ${next.error.kind === "timeout" ? "the hook ran out of time" : next.error.message ?? "failed"}` }

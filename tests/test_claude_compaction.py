@@ -156,8 +156,10 @@ class Fixture(BaseTest):
         self.session_id = str(uuid4())
         self.agent_dir = self.root / 'state/agents' / str(uuid4())
         self.agent_dir.mkdir(parents=True)
+        # As launches record it since mv2 3e175d6: the session and the Claude home its launches use.
         write(self.agent_dir / 'properties.json', {'id': self.agent_dir.name, 'name': 'worker', 'harness': 'claude',
-                                                   'workspace': str(self.work), 'native_session_id': self.session_id})
+                                                   'workspace': str(self.work), 'native_session_id': self.session_id,
+                                                   'native_session_home': str(self.config)})
         fake = self.work / 'fake-claude'
         fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
@@ -901,6 +903,27 @@ class DashboardDataTest(Fixture):
         self.assertEqual(agent.source.transcript_path(), path)
 
 
+    def test_merges_run_in_the_claude_home_the_agents_launches_use(self):
+        """From a shell with another CLAUDE_CONFIG_DIR every merge looked for its session in that home, so each one
+        failed and the turn was marked failed: a build there could never succeed, and only the log said why."""
+        r = Rows()
+        r.user('Task', 'p0')
+        for step in range(3):
+            r.assistant(f'm{step}', {'type': 'text', 'text': f'step {step}'}, 5)
+        self.write_transcript(r.rows)
+        agent = compaction('support').open_agent(self.root, self.agent_dir.name)
+        turn = agent.source.turns()[-1]
+        shell = self.work / 'shell-claude'
+        shell.mkdir()
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):
+            merge = agent.source.merge(turn, list(turn.leaves), agent.settings.builder)
+        self.assertEqual((merge.start, merge.end), (0, 2))
+        merging = compaction('sources.claude.merge')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):  # Claude's default home: no variable
+            self.assertNotIn('CLAUDE_CONFIG_DIR', merging.environment(3, home=Path(os.path.expanduser('~')) / '.claude'))
+            self.assertEqual(merging.environment(3, home=self.config)['CLAUDE_CONFIG_DIR'], str(self.config))
+
+
 class InstallTest(Fixture):
     def test_install_streams_the_compacted_conversation_for_the_hook(self):
         """End to end through Claude's source: the stream the hook reads (each message, then the result last), the
@@ -1124,6 +1147,20 @@ class InstallTest(Fixture):
                 event = {'session_id': resumed, 'trigger': trigger, 'hook_event_name': 'PreCompact'}
                 with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
                     self.assertEqual(entry.guard(json.dumps(event)), 0)  # the session Claude compacts is let through
+
+    def test_claudes_own_compaction_after_a_hand_over_clears_compact_failed(self):
+        """After a hand-over Claude's compaction succeeded, yet "/compact failed" stayed on the status line until the
+        next tree compaction: the line said the agent could not compact when it just had."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        self.write_transcript(self.tasks(2).rows)
+        Store(self.agent_dir).set_compact_failed(True)
+        item = self.agent_dir / 'status-items' / 'compaction.txt'
+        with patch('sys.stdout', new=io.StringIO()):
+            entry.main(['status', '--agent-dir', str(self.agent_dir)])
+            self.assertIn('/compact failed', item.read_text())
+            self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir), '--compacted']), 0)
+        self.assertNotIn('/compact failed', item.read_text())
+        self.assertFalse(Store(self.agent_dir).status().get('compact_failed'))
 
 
 if __name__ == '__main__':

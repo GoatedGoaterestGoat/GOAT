@@ -321,6 +321,22 @@ class BuildTest(AgentTest):
         self.events = Events()
         self.reporter = Reporter(self.store, self.events)
 
+    def test_a_failed_turn_is_reported_as_failed_once_never_as_built(self):
+        """--build printed "built 1/1 turn(s)" for a turn whose every merge failed, and the log said "failed: failed:";
+        a person reading either believes the tree was built."""
+        source = FakeSource([turn('t', 3)], failures=[MergeError('failed', 'claude exited 1')] * 30)
+        failures = Build(source, self.store, FAST, self.reporter).turns(source.turns())
+        self.assertEqual(list(failures), ['t'])
+        built = [event for event in self.events.of('progress') if event.get('phase') == 'built']
+        self.assertEqual(built[-1].get('failed'), 1)
+        stderr = io.StringIO()
+        with patch('sys.stderr', stderr):
+            compaction('command')._stderr(built[-1])
+        self.assertIn('built 0/1 turn(s), 1 failed', stderr.getvalue())
+        log = (self.store.directory / 'build.log').read_text()
+        self.assertIn('failed: claude exited 1', log)
+        self.assertNotIn('failed: failed:', log)
+
     def test_a_tree_is_built_merge_by_merge_and_cached(self):
         """Each merge replaces exactly the span the model chose and the stored tree reloads to the same nodes; otherwise
         a summary silently stands over other leaves."""

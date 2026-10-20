@@ -298,7 +298,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 - **Status line.** The mod's status line (`statusline.json`'s `compaction` item)
   shows completed turns that have their tree out of all completed turns,
   `trees 51/52`, with `· building` while the background builder works, turns
-  whose build failed, and a failed `/compact` (until one succeeds; while the
+  whose build failed, and a failed `/compact` (until a compaction succeeds,
+  ours or, after a hand-over, Claude's own; while the
   agent's `compaction/` folder can't be written, where that would be stored,
   the line keeps what it already shows). A turn is completed once Claude
   has stored all its rows (its `turn_duration` row, or a later turn): the turn
@@ -311,7 +312,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   helper action). A running `/compact` shows its progress in the same slot.
 - **Merges** are v1's privileged CLI merges, unchanged: `claude -p --resume
   <synthetic session>` with no tools, using your Claude login, v1's newest
-  system prompt and instruction. The first step's session holds the turn's own
+  system prompt and instruction. They run in the Claude home the agent's
+  launches use, whoever starts the build (a shell with another
+  `CLAUDE_CONFIG_DIR`, say). The first step's session holds the turn's own
   rows, without thinking; later steps rebuild it from the current frontier (the
   prompt, then one assistant message with each summary, text and tool exchange
   as text).

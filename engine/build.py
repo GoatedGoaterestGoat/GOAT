@@ -152,8 +152,8 @@ class Build:
                                        f'continuing this turn with {fallback}')
                     builder, failures = replace(builder, model=fallback), 0
                     continue
-                if not retrying:
-                    raise BuildFailed(turn.id, f'{error.kind}: {error}') from error
+                if not retrying:  # "failed" says nothing the line around it does not
+                    raise BuildFailed(turn.id, str(error) if error.kind == 'failed' else f'{error.kind}: {error}') from error
                 continue
             summary = merge.summary.strip()
             node = Node(next_id, frontier[merge.start:merge.end], summary, estimate_tokens(summary))
@@ -174,15 +174,16 @@ class Build:
         may decide to leave a turn alone (a background retry backoff).
         """
         pending = [turn for turn in turns if len(turn.leaves) > 1 and not self.store.load_tree(turn)]
-        self.total, self.done, self.built = len(pending), 0, 0
+        self.total, self.done, self.built, self.failed = len(pending), 0, 0, 0
         failures: dict[str, str] = {}
         if not pending:
             return failures
 
-        def finish():
+        def finish(failed=False):
             with self._counts:
                 self.done += 1
-            self.reporter.progress(phase='built', turns_done=self.done, turns=self.total)
+                self.failed += bool(failed)
+            self.reporter.progress(phase='built', turns_done=self.done, turns=self.total, failed=self.failed)
 
         def one(position, turn):
             if skip is not None and skip(turn):
@@ -204,7 +205,7 @@ class Build:
                             failures[turn.id] = error.reason
                             self.store.set_failure(turn.id, error.reason)
                             self.store.log(f'turn {turn.id[:8]}: failed: {error.reason}')
-                            finish()
+                            finish(failed=True)
                             return
                         self.store.save_tree(turn, root, harness=self.source.harness, model=self.settings.model,
                                              effort=self.settings.effort, merges=merges)

@@ -110,6 +110,15 @@ describe('session.compact', () => {
     expect(w.toasts).toEqual([])
   })
 
+  test('Claude\'s own compaction after a hand-over clears "/compact failed"', async ($, on) => {
+    const w = world(on, [{ event: 'unavailable', message: "Claude's transcript is missing part of this conversation" }])
+    await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(w.core).toEqual(['manual'])
+    await w.clock.settle()
+    expect(w.runs.filter((run) => run[5] === 'status')).toEqual(
+      [['/python', '-m', 'multiverse.plugins', 'run', 'compaction', 'status', '--agent-dir', '/agent', '--compacted']])
+  })
+
   test('the plugin turned off while the agent runs: this /compact is Claude\'s, at once and with one notice', async ($, on) => {
     // mv2 refuses the plugin's install (exit 1, nothing on stdout): tree compaction is off for this session.
     const w = world(on, [], { exit: 1, stderr: 'mv2 plugin compaction install: compaction is off here\n' })

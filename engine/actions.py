@@ -421,6 +421,8 @@ def main(argv=None) -> int:
     parser.add_argument('--agent-dir', default=os.environ.get('MV2_AGENT_DIR'))
     parser.add_argument('--turn-ended', help="background, settle, status: the harness's marker for where the finished "
                                              'turn ended')
+    parser.add_argument('--compacted', action='store_true',
+                        help="status: the harness's own compaction just succeeded, so no /compact has failed since")
     args = parser.parse_args(argv)
     if args.action == 'guard':
         return guard(sys.stdin.read())
@@ -440,7 +442,10 @@ def main(argv=None) -> int:
         if args.action == 'background':
             return background(args.agent_dir, args.turn_ended)
         if args.action == 'status':
-            status(_agent(args.agent_dir), marker=args.turn_ended)
+            agent = _agent(args.agent_dir)
+            if args.compacted:  # the harness's own compaction just succeeded (after a hand-over)
+                _quietly(agent.store.set_compact_failed, False)
+            status(agent, marker=args.turn_ended, compact_failed=False if args.compacted else None)
             return 0
         if args.action == 'settle':
             return settle(args.agent_dir, args.turn_ended)

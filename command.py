@@ -45,7 +45,9 @@ def _stderr(event):
         retry = f" (retry {event['attempt']}/{event['attempts']})" if event.get('retrying') else ''
         print(f"error: turn {(event.get('turn') or '')[:8]}: {event['kind']}: {event['message']}{retry}", file=sys.stderr)
     elif event.get('event') == 'progress' and event.get('phase') == 'built':
-        print(f"built {event['turns_done']}/{event['turns']} turn(s)", file=sys.stderr)
+        failed = event.get('failed') or 0  # a failed turn is finished, not built
+        print(f"built {event['turns_done'] - failed}/{event['turns']} turn(s)" + (f', {failed} failed' if failed else ''),
+              file=sys.stderr)
     elif event.get('event') == 'log':
         print(event['message'], file=sys.stderr)
 

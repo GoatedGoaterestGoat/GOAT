@@ -22,6 +22,7 @@ import threading
 import unicodedata
 
 from ...engine.pipeline import CompactionError, HandOver
+from ...engine.protocol import MergeError
 from ...engine.store import Store, ensure
 from . import merge as merging
 from . import render as rendering
@@ -154,6 +155,23 @@ class ClaudeCompaction:
         if not found:
             raise TranscriptError(f'Claude has not written a transcript for session {self.session.native_id} yet')
         return max(found)[1]
+
+    def merge_storage(self) -> dict | None:
+        """The Claude storage variables a merge replays (merge.environment): mv2's record of the agent's launches.
+
+        Without a record (an agent launched before mv2 recorded it, until its next resume), the environment is
+        the agent's own only inside its session (its turn-end builder, /compact), which inherits what its launch
+        used; anywhere else (a shell, the dashboard) a merge can't tell which Claude config and login to use, so
+        it fails with the reason."""
+        storage = getattr(self.harness_info, 'storage', None)
+        if isinstance(storage, dict):
+            return dict(storage)
+        here = os.environ.get('MV2_AGENT_DIR')
+        if here and os.path.realpath(here) == os.path.realpath(self.agent_dir):
+            return None
+        raise MergeError('failed', "mv2 has no record of the Claude config this agent's launches use, so a build "
+                                   "outside its session can't tell which to use: let the agent build it (its turn "
+                                   'ends, /compact), or resume the agent once')
 
     def work_directory(self) -> Path:
         """The working directory of merge calls: a Claude project of its own."""

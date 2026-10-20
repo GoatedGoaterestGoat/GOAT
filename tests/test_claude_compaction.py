@@ -156,10 +156,11 @@ class Fixture(BaseTest):
         self.session_id = str(uuid4())
         self.agent_dir = self.root / 'state/agents' / str(uuid4())
         self.agent_dir.mkdir(parents=True)
-        # As launches record it since mv2 3e175d6: the session and the Claude home its launches use.
+        # As launches record it: the session, the Claude home its launches use and their storage variables.
         write(self.agent_dir / 'properties.json', {'id': self.agent_dir.name, 'name': 'worker', 'harness': 'claude',
                                                    'workspace': str(self.work), 'native_session_id': self.session_id,
-                                                   'native_session_home': str(self.config)})
+                                                   'native_session_home': str(self.config),
+                                                   'native_storage_environment': {'CLAUDE_CONFIG_DIR': str(self.config)}})
         fake = self.work / 'fake-claude'
         fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
@@ -178,7 +179,8 @@ class Fixture(BaseTest):
     def source(self):
         """The Claude source as the plugin builds it: the harness and the session as the API describes them."""
         from multiverse.plugins import api
-        harness = compaction('support').MV.harness_info(self.root, 'claude')
+        mv = compaction('support').MV  # as support.open_agent asks: for this agent (its own home and storage)
+        harness = mv.harness_info(self.root, 'claude', agent=mv.universe(self.root).agent(self.agent_dir.name))
         session = api.SessionInfo(self.root, self.agent_dir.name, 'claude', 'claude', self.session_id,
                                   workspace=str(self.work))
         return ClaudeCompaction(harness, session)
@@ -903,9 +905,9 @@ class DashboardDataTest(Fixture):
         self.assertEqual(agent.source.transcript_path(), path)
 
 
-    def test_merges_run_in_the_claude_home_the_agents_launches_use(self):
-        """From a shell with another CLAUDE_CONFIG_DIR every merge looked for its session in that home, so each one
-        failed and the turn was marked failed: a build there could never succeed, and only the log said why."""
+    def test_merges_run_under_the_claude_config_the_agents_launches_use(self):
+        """A merge must find its session and run under the agent's own login whoever starts the build: the caller's
+        CLAUDE_CONFIG_DIR, or an explicit value dropped because it looks like the default, picks another config."""
         r = Rows()
         r.user('Task', 'p0')
         for step in range(3):
@@ -915,13 +917,26 @@ class DashboardDataTest(Fixture):
         turn = agent.source.turns()[-1]
         shell = self.work / 'shell-claude'
         shell.mkdir()
-        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):  # a shell with another config
             merge = agent.source.merge(turn, list(turn.leaves), agent.settings.builder)
         self.assertEqual((merge.start, merge.end), (0, 2))
         merging = compaction('sources.claude.merge')
-        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):  # Claude's default home: no variable
-            self.assertNotIn('CLAUDE_CONFIG_DIR', merging.environment(3, home=Path(os.path.expanduser('~')) / '.claude'))
-            self.assertEqual(merging.environment(3, home=self.config)['CLAUDE_CONFIG_DIR'], str(self.config))
+        default = str(Path(os.path.expanduser('~')) / '.claude')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):
+            for storage, expected in (({'CLAUDE_CONFIG_DIR': default}, default),  # explicit, though default-looking
+                                      ({'CLAUDE_CONFIG_DIR': None}, None),  # the launch had it unset
+                                      (None, str(shell))):  # inside the agent: its own environment
+                with self.subTest(storage=storage):
+                    self.assertEqual(merging.environment(3, storage=storage).get('CLAUDE_CONFIG_DIR'), expected)
+        properties = read(self.agent_dir / 'properties.json')
+        del properties['native_storage_environment']  # launched before mv2 recorded it
+        write(self.agent_dir / 'properties.json', properties)
+        source = compaction('support').open_agent(self.root, self.agent_dir.name).source
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
+            self.assertIsNone(source.merge_storage())  # its own session: what it inherited is its launch's
+        with self.assertRaises(compaction('engine.protocol').MergeError) as caught:
+            source.merge_storage()  # a shell or the dashboard: no way to tell
+        self.assertIn('no record of the Claude config', str(caught.exception))
 
 
 class InstallTest(Fixture):

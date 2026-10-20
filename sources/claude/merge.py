@@ -332,21 +332,22 @@ def interpret(returncode: int, stdout: str, stderr: str) -> Merge:
         raise MergeError('invalid', f'the reply lacked a usable start, end and summary: {error}') from error
 
 
-def environment(retries: int, unset=(), harness=None, home=None) -> dict[str, str]:
+def environment(retries: int, unset=(), harness=None, storage=None) -> dict[str, str]:
     """The builder's Claude sees the harness's `env` too (its endpoint or account, say), never a scrubbed name.
 
-    `home` is the Claude home the agent's launches use, where the merge's session is written: the builder's
-    Claude must look there whoever started it (a shell with another CLAUDE_CONFIG_DIR, say). Claude's default
-    home is the absence of CLAUDE_CONFIG_DIR, since setting it moves Claude's own config with it."""
+    `storage` is the Claude storage the agent's launches use, as mv2 recorded it (ClaudeCompaction.merge_storage):
+    each variable set to its recorded value, or removed where the launch had it unset, so the merge finds its
+    session and runs under the agent's own login whoever started the build. A value and an absence stay apart
+    even where they name one directory: an explicit CLAUDE_CONFIG_DIR moves Claude's login and global config.
+    None: the inherited environment is the agent's own, kept as it is."""
     env = {key: value for key, value in os.environ.items()
            if not key.startswith('MV2_') and key not in SCRUB and key not in unset}
     env.update((key, value) for key, value in (harness or {}).items() if key not in SCRUB)
-    if home is not None:
-        default = Path(os.path.expanduser('~')) / '.claude'
-        if os.path.realpath(home) == os.path.realpath(default):
-            env.pop('CLAUDE_CONFIG_DIR', None)
+    for key, value in (storage or {}).items():
+        if value is None:
+            env.pop(key, None)
         else:
-            env['CLAUDE_CONFIG_DIR'] = str(home)
+            env[key] = value
     env['CLAUDE_CODE_MAX_RETRIES'] = str(retries)
     return env
 
@@ -373,7 +374,7 @@ def run(source, turn, frontier, builder) -> Merge:
     path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
     instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
     env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env(),
-                      home=source.claude_home())
+                      storage=source.merge_storage())
     try:
         returncode, stdout, stderr = source.call(command(source.executable(), instruction, session_id, builder),
                                                  cwd=work, env=env, timeout=TIMEOUT)

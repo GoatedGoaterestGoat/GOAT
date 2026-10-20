@@ -934,9 +934,41 @@ class DashboardDataTest(Fixture):
         source = compaction('support').open_agent(self.root, self.agent_dir.name).source
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
             self.assertIsNone(source.merge_storage())  # its own session: what it inherited is its launch's
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir), 'CLAUDE_CONFIG_DIR': 'relative-config'}):
+            # set relative to the launch directory, not the merge's own: resolved against the agent's workspace
+            self.assertEqual(source.merge_storage(),
+                             {'CLAUDE_CONFIG_DIR': os.path.normpath(os.path.join(str(self.work), 'relative-config'))})
         with self.assertRaises(compaction('engine.protocol').MergeError) as caught:
             source.merge_storage()  # a shell or the dashboard: no way to tell
         self.assertIn('no record of the Claude config', str(caught.exception))
+        before = set(self.config.rglob('*.jsonl'))
+        legacy = source.turns()[-1]
+        with self.assertRaises(compaction('engine.protocol').MergeError):  # and the refusal writes nothing first
+            source.merge(legacy, list(legacy.leaves), agent.settings.builder)
+        self.assertEqual(set(self.config.rglob('*.jsonl')) - before, set())
+
+
+    def test_a_merge_finds_the_agents_store_whatever_home_and_directory_the_builder_runs_in(self):
+        """Unset or empty CLAUDE_CONFIG_DIR means the launch HOME's .claude, and a relative one the launch directory's:
+        replayed without that context, a builder elsewhere silently picks another store and login."""
+        from multiverse.harnesses.claude import claude_home
+        merging = compaction('sources.claude.merge')
+        workspace, original, builder = self.work / 'launch-workspace', self.work / 'agent-user', self.work / 'builder-user'
+        workspace.mkdir()
+        for config in (None, '', 'relative-config'):
+            with self.subTest(config=config):
+                expected = (workspace / config) if config else (original / '.claude')
+                properties = read(self.agent_dir / 'properties.json')
+                write(self.agent_dir / 'properties.json', {  # as a launch records it, its HOME included
+                    **properties, 'workspace': str(workspace), 'native_session_home': str(expected),
+                    'native_storage_environment': {'CLAUDE_CONFIG_DIR': config, 'HOME': str(original)}})
+                source = compaction('support').open_agent(self.root, self.agent_dir.name).source
+                with patch.dict(os.environ, {'HOME': str(builder), 'CLAUDE_CONFIG_DIR': str(self.work / 'caller')}):
+                    env = merging.environment(3, storage=source.merge_storage())
+                    store = claude_home(env)
+                    store = store if store.is_absolute() else source.work_directory() / store  # the merge's own cwd
+                self.assertEqual(os.path.normpath(store), os.path.normpath(expected))
+                self.assertEqual(source.claude_home(), expected)  # where the merge writes its session
 
 
 class InstallTest(Fixture):

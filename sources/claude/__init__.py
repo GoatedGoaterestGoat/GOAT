@@ -165,9 +165,16 @@ class ClaudeCompaction:
         it fails with the reason."""
         storage = getattr(self.harness_info, 'storage', None)
         if isinstance(storage, dict):
-            return dict(storage)
+            return dict(storage)  # resolved by mv2: an absolute value, or unset or empty with the launch's HOME
         here = os.environ.get('MV2_AGENT_DIR')
         if here and os.path.realpath(here) == os.path.realpath(self.agent_dir):
+            inherited = os.environ.get('CLAUDE_CONFIG_DIR')
+            if inherited and not os.path.isabs(inherited):  # it was set from the launch directory, not the merge's
+                workspace = getattr(self.session, 'workspace', None)
+                if not (isinstance(workspace, str) and os.path.isabs(workspace)):
+                    raise MergeError('failed', "this agent's CLAUDE_CONFIG_DIR is relative and mv2 has no record of "
+                                               'the directory it was set from')
+                return {'CLAUDE_CONFIG_DIR': os.path.normpath(os.path.join(workspace, inherited))}
             return None
         raise MergeError('failed', "mv2 has no record of the Claude config this agent's launches use, so a build "
                                    "outside its session can't tell which to use: let the agent build it (its turn "

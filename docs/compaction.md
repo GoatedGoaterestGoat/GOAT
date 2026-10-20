@@ -314,10 +314,12 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   <synthetic session>` with no tools, using your Claude login, v1's newest
   system prompt and instruction. They run under the Claude config the agent's
   launches use, whoever starts the build (a shell with another
-  `CLAUDE_CONFIG_DIR`, say): mv2's record of `CLAUDE_CONFIG_DIR`, its value or
-  its absence, is replayed exactly. An agent launched before mv2 recorded it
-  builds only from its own session (its turn ends, `/compact`) until its next
-  resume; a build started elsewhere fails with the reason. The first step's session holds the turn's own
+  `CLAUDE_CONFIG_DIR`, say): mv2's record of `CLAUDE_CONFIG_DIR` is replayed
+  exactly, a value (a relative one resolved against the agent's workspace, as
+  its launch did) or its absence or empty value together with the launch's
+  `HOME`. An agent launched before mv2 recorded it builds only from its own
+  session (its turn ends, `/compact`) until its next resume; a build started
+  elsewhere fails with the reason, before anything is written. The first step's session holds the turn's own
   rows, without thinking; later steps rebuild it from the current frontier (the
   prompt, then one assistant message with each summary, text and tool exchange
   as text).

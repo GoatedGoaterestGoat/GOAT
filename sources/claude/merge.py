@@ -363,6 +363,9 @@ def command(executable, instruction, session_id, builder) -> list[str]:
 
 def run(source, turn, frontier, builder) -> Merge:
     """Write the synthetic session, run Claude over it, delete it, and read the merge."""
+    # Which Claude config the merge runs under is settled first: a merge that must be refused writes nothing.
+    env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env(),
+                      storage=source.merge_storage())
     work = source.work_directory()
     session_id = str(uuidlib.uuid4())
     first = len(frontier) == len(turn.leaves) and all(isinstance(entry, Leaf) for entry in frontier)
@@ -373,8 +376,6 @@ def run(source, turn, frontier, builder) -> Merge:
     path = projects / f'{session_id}.jsonl'
     path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
     instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
-    env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env(),
-                      storage=source.merge_storage())
     try:
         returncode, stdout, stderr = source.call(command(source.executable(), instruction, session_id, builder),
                                                  cwd=work, env=env, timeout=TIMEOUT)

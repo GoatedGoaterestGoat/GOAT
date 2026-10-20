@@ -186,8 +186,16 @@ async function install($: EngineInterface, trigger: string, instructions: string
   if (!python || !directory) return failed($, "MV2_PYTHON or MV2_AGENT_DIR is missing from this session")
   const offered = new Map<string, SessionMessage>()
   for (const message of messages) if (message.handle !== undefined) offered.set(message.handle, message)
+  // The session Claude runs now, which its PreCompact guard sees: after an in-pane /resume it is not the one mv2
+  // recorded, and install hands the compaction over naming this one.
+  let session: string | null = null
+  try {
+    session = await $.session.id()
+  } catch {
+    session = null
+  }
   const request = JSON.stringify({
-    trigger, instructions: instructions ?? null,
+    trigger, instructions: instructions ?? null, session,
     offered: [...offered.values()].map((message) => ({ handle: message.handle, role: message.role })),
   })
   showProgress($, "compacting…")

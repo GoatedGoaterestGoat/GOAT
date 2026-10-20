@@ -208,6 +208,9 @@ class ClaudeCompaction:
             return 'compaction needs the multiverse mod: set "inbox_bridge": true in harnesses/claude/harness.json'
         return None
 
+    def session_id(self):
+        return self.session.native_id
+
     def turns(self, live=None):
         rows = transcript.read_rows(self.transcript_path())
         records = self.store.installed()

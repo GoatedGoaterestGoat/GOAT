@@ -1,6 +1,7 @@
 """Claude's compaction protocol: transcript reading across compactions, merges through a fake `claude`,
 rendering for the mod's hook, launch settings and an install end to end. No model is called."""
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -1022,13 +1023,21 @@ class InstallTest(Fixture):
             folder.chmod(0o500)
             self.addCleanup(folder.chmod, 0o755)
             code, events = self.install(live)
-            folder.chmod(0o755)
             item = self.agent_dir / 'status-items' / 'compaction.txt'
-            item = item.read_text() if item.exists() else ''
+            shown = item.read_text() if item.exists() else ''
+            # What the hook runs next: a status refresh right away, then the turn-end helper. Neither may exit 1
+            # with nothing on stdout (the hook reads that as compaction off), nor drop "/compact failed".
+            with patch('sys.stdout', new=io.StringIO()):
+                refreshed = entry.main(['status', '--agent-dir', str(self.agent_dir)])
+                ended = entry.main(['background', '--agent-dir', str(self.agent_dir), '--turn-ended', '1'])
+            after = item.read_text() if item.exists() else ''
+            folder.chmod(0o755)
             self.assertEqual(code, 1)
             self.assertEqual(events[-1]['event'], 'failed', events)
             self.assertIn('install.lock', events[-1]['message'])
-            self.assertIn('/compact failed', item)  # the status line says so, though its flag can't be stored
+            self.assertIn('/compact failed', shown)  # the status line says so, though its flag can't be stored
+            self.assertEqual((refreshed, ended), (0, 0))
+            self.assertIn('/compact failed', after)
         with self.subTest('a hand-over whose allowance cannot be written'):
             self.write_transcript([row for index, row in enumerate(r.rows) if index != 2])
             (folder / 'hand-over.json').mkdir()  # the allowance cannot be stored there
@@ -1036,7 +1045,8 @@ class InstallTest(Fixture):
             self.assertEqual(code, 1)
             self.assertEqual([event['event'] for event in events if event['event'] in ('unavailable', 'failed')],
                              ['failed'], events)
-            self.assertIn('hand', events[-1]['message'])
+            self.assertIn("could not be handed to the harness's own compaction", events[-1]['message'])
+            self.assertNotIn('unexpected error', events[-1]['message'])
             self.assertEqual(self.guard(), 2)  # nothing was handed over, so Claude's own compaction is refused
 
     def test_after_a_rewind_the_live_branch_is_the_conversation(self):
@@ -1078,6 +1088,27 @@ class InstallTest(Fixture):
         self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')
         with patch.object(Store, 'HAND_OVER_SECONDS', -1):
             self.assertEqual(guard(mine), 2)  # too late: some other compaction
+
+    def test_a_pane_running_another_claude_session_hands_its_compaction_to_claude(self):
+        """After an in-pane /resume the live session isn't the one mv2 recorded: a hand-over naming mv2's session
+        makes the guard refuse the very compaction the notice promised Claude would do, so nothing compacts."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(2)
+        self.write_transcript(r.rows)
+        resumed = str(uuid4())  # the session the pane runs now
+        for trigger in ('manual', 'auto'):
+            with self.subTest(trigger=trigger):
+                events = []
+                live = [{'handle': str(uuid4()), 'role': 'user'}]
+                code = entry.install(str(self.agent_dir), {'trigger': trigger, 'offered': live, 'session': resumed},
+                                     events.append)
+                self.assertEqual(code, 0, events)
+                handed = [event for event in events if event['event'] == 'unavailable']
+                self.assertEqual(len(handed), 1, events)
+                self.assertIn(resumed[:8], handed[0]['message'])
+                event = {'session_id': resumed, 'trigger': trigger, 'hook_event_name': 'PreCompact'}
+                with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
+                    self.assertEqual(entry.guard(json.dumps(event)), 0)  # the session Claude compacts is let through
 
 
 if __name__ == '__main__':

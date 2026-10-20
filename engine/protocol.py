@@ -69,6 +69,9 @@ class CompactionSource(Protocol):
         """Why this session cannot install a compaction (its harness integration is off), or None."""
         ...
 
+    def session_id(self) -> str | None:
+        """The harness's id for the session this source reads (Claude: mv2's recorded session id), or None."""
+
     def turns(self, live: Any = None) -> list[Turn]:
         """The whole conversation, oldest turn first, as it was before any compaction.
 

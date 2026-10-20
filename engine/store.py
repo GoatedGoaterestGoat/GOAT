@@ -35,12 +35,19 @@ class AgentGone(OSError):
     api.AgentGone (API 1.10) arrives as this."""
 
 
+class Unwritable(OSError):
+    """A file or folder of the agent's compaction state that cannot be written (EACCES, a full disk). mv2's API
+    raises api.Error for these, which is not an OSError; every caller here treats them as one."""
+
+
 def write(path, value):
     """files.write_json: atomic, and never makes a gone agent's folder again (API 1.10)."""
     try:
         return files.write_json(path, value)
     except api.AgentGone as error:
         raise AgentGone(str(error)) from error
+    except api.Error as error:
+        raise Unwritable(str(error)) from error
 
 
 def ensure(path):
@@ -49,16 +56,25 @@ def ensure(path):
         return files.ensure_dir(path)
     except api.AgentGone as error:
         raise AgentGone(str(error)) from error
+    except api.Error as error:
+        raise Unwritable(str(error)) from error
 
 
 @contextmanager
 def lock(path):
-    """files.lock, the exclusive waiting lock; AgentGone for a gone agent's folder."""
+    """files.lock, the exclusive waiting lock; AgentGone for a gone agent's folder, Unwritable for one that
+    cannot be written."""
     try:
-        with files.lock(path):
-            yield
+        held = files.lock(path)
+        held.__enter__()
     except api.AgentGone as error:
         raise AgentGone(str(error)) from error
+    except api.Error as error:
+        raise Unwritable(str(error)) from error
+    try:
+        yield
+    finally:
+        held.__exit__(None, None, None)
 
 RECENT_ERRORS = 20
 
@@ -325,7 +341,7 @@ class Store:
             return
         try:
             write(self.directory / 'turn-end.json', {'marker': marker, 'at': now()})
-        except AgentGone:
+        except OSError:  # gone meanwhile, or its folder cannot be written: nothing to remember it in
             return
 
     def turn_end(self) -> str | None:

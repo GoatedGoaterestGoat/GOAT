@@ -90,10 +90,13 @@ def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None) -> l
 
 
 def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event | None = None,
-            changes: dict | None = None):
+            changes: dict | None = None, session: str | None = None):
     """The installable payload of the agent's conversation compacted by its scheduler.
 
-    `changes` are one-off scheduler settings for this compaction only. Raises
+    `changes` are one-off scheduler settings for this compaction only. `session`
+    is the harness's id for the session it runs, as its install trigger said:
+    when it is not the one the source reads (the agent was resumed into another
+    session in its pane), the compaction is handed over (HandOver). Raises
     CompactionError when it cannot be made in full: nothing partial is ever
     returned for installing.
     """
@@ -101,6 +104,10 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
         schedule, origin = agent.schedule(changes)
     except ValueError as error:  # the agent's own scheduler file is damaged: say so, as documented
         raise CompactionError(str(error)) from error
+    bound = agent.source.session_id()
+    if session and bound and session != bound:  # the harness runs another session than the one the source reads
+        raise HandOver(f'this pane runs {agent.harness} session {session[:8]}, not the session mv2 recorded for '
+                       f'the agent ({bound[:8]}), so its record is not the one compaction reads', session=session)
     every = agent.source.turns(offered)
     agent.source.verify(offered)
     turns = conversation(every)

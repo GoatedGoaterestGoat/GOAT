@@ -137,14 +137,17 @@ def _install(directory: str, request: dict, emit) -> int:
     with held:
         _quietly(store.set_activity, {'phase': 'compacting', 'trigger': request.get('trigger')})
         try:
-            payload, stats = compact(agent, request.get('offered'), reporter, cancel, changes)
+            payload, stats = compact(agent, request.get('offered'), reporter, cancel, changes,
+                                     session=request.get('session'))
             install_id, path = store.save_install({**payload, 'stats': stats, 'trigger': request.get('trigger')})
         except Cancelled:
             return fail('cancelled')
         except HandOver as error:  # installing would lose part of the conversation: the harness compacts it once
             try:
                 trigger = request.get('trigger') if request.get('trigger') in ('manual', 'auto') else None
-                store.allow_native(str(error), trigger=trigger, session=error.session)
+                # The session the harness runs, as its install trigger said (the guard sees that one), else the
+                # one the source read.
+                store.allow_native(str(error), trigger=trigger, session=request.get('session') or error.session)
             except OSError as failure:  # the guard would refuse the harness's compaction: say why instead
                 return fail(f"{error}, and it could not be handed to the harness's own compaction: {failure}")
             _quietly(store.log, f'compaction handed to the harness: {error}')
@@ -199,7 +202,7 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
         try:
             ensure(store.directory)
             log = (store.directory / 'build.log').open('a')
-        except (AgentGone, FileNotFoundError):  # the agent went meanwhile: nothing to start for it
+        except OSError:  # the agent went meanwhile, or its folder cannot be written: nothing to start for it
             status(agent, emit, marker=marker)
             return 0
         with log:
@@ -253,10 +256,26 @@ def show(agent, facts: dict, compact_failed: bool | None = None):
         return
     if compact_failed is None:
         compact_failed = agent.store.status().get('compact_failed', False)
+        if not compact_failed and not _writable(agent.store.directory):
+            # The flag of a failed /compact could not be stored there: keep what the item already says.
+            compact_failed = '/compact failed' in _item(agent)
     try:
         support.MV.statusline.write(agent.directory, 'compaction', line(facts, compact_failed))
     except (OSError, ValueError):  # the status line is best effort
         pass
+
+
+def _writable(directory) -> bool:
+    """Whether the agent's compaction folder takes writes (it is missing, which a write makes, or writable)."""
+    return not os.path.isdir(directory) or os.access(directory, os.W_OK | os.X_OK)
+
+
+def _item(agent) -> str:
+    """The agent's status-line item as last written ('' when there is none)."""
+    try:
+        return (Path(agent.directory) / 'status-items' / 'compaction.txt').read_text()
+    except (OSError, ValueError):
+        return ''
 
 
 def status(agent, emit=None, building=False, marker=None, only_for=None, compact_failed=None) -> int:

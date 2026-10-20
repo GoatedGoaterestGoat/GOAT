@@ -45,6 +45,7 @@ function world(on: On, events: object[], options: Options = {}) {
     core.push(e.trigger)
     return { messages: [{ role: 'user', text: 'Claude summary', toolUses: [] }] }
   })
+  on('session.id', async () => ({ value: 'live-session' }))
   on('classic.Stop', async () => ({}))
   on('classic.SessionStart', async () => ({}))
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
@@ -82,6 +83,7 @@ describe('session.compact', () => {
     const request = JSON.parse(w.spawned[0]!.input ?? '{}')
     expect(request.trigger).toBe('manual')
     expect(request.offered).toEqual([{ handle: 'row-1', role: 'user' }, { handle: 'row-2', role: 'assistant' }])
+    expect(request.session).toBe('live-session')  // the session Claude runs, which the guard will see
     expect(w.statuses).toContain('compacting ▱▱▱▱▱▱▱▱ 0/2 turns · turn turn-aaa: 1 merges, 3 to go')
     expect(w.statuses).toContain('compacting · rate_limit on turn turn-aaa, retrying in 20s')
     expect(w.statuses.at(-1)).toBeUndefined()

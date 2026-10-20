@@ -60,6 +60,9 @@ class FakeSource:
         if builder.options:
             raise ValueError(f'unknown fake settings: {sorted(builder.options)}')
 
+    def session_id(self):
+        return None
+
     def turns(self, live=None):
         return [Turn(t.id, t.prompt, list(t.leaves), dropped=t.dropped, omitted=t.omitted) for t in self._turns]
 

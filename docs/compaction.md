@@ -340,8 +340,10 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   before the gap: later compactions start from that summary and the rows Claude
   kept, as Claude resumes the session itself, so they are tree compactions
   again.
-- **Finding the transcript.** The reader searches every folder under Claude's
-  `projects/` for the session's file and takes the newest copy, since a resume
+- **Finding the transcript.** The reader searches every folder under
+  `projects/` in the Claude home the agent's launches use (as mv2 recorded it,
+  not the dashboard's or the plugin host's) for the session's file and takes the
+  newest copy, since a resume
   from another directory leaves one in each folder. Claude writes the newest
   copy under the folder named after the agent's current workspace, so a folder
   that can't be read stops compaction only when its name could be that one's:

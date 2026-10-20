@@ -74,7 +74,8 @@ def open_agent(root, reference):
 
     ValueError (shown as a plain `mv2: ...`) for an agent of a harness with no compaction source."""
     agent = MV.universe(root).agent(reference)
-    harness = MV.harness_info(agent.universe.path, agent.harness)
+    # The home its launches use (API 1.12): a dashboard or the host may not share the agent's environment.
+    harness = MV.harness_info(agent.universe.path, agent.harness, agent=agent)
     if _module(harness.family)[0] is None:
         raise ValueError(unsupported(agent.name, agent.harness))
     session = agent.session()

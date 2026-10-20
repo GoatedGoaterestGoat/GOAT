@@ -813,7 +813,7 @@ class DashboardDataTest(Fixture):
         import dataclasses
         command, support = compaction('command'), compaction('support')
         real = support.MV.harness_info
-        other = lambda universe, harness: dataclasses.replace(real(universe, harness), family='sleeper')
+        other = lambda universe, harness, **rest: dataclasses.replace(real(universe, harness, **rest), family='sleeper')
         with patch.object(support.MV, 'harness_info', side_effect=other):
             with self.assertRaises(ValueError) as caught:
                 command.run(self.root, agent=self.agent_dir.name)
@@ -884,6 +884,21 @@ class DashboardDataTest(Fixture):
                               if row['id'] == agent)['scheduler_from'], 'agent')
         self.assertEqual(command.set_scheduler(self.root, agent=agent, scheduler=None)['scheduler_from'], 'universe')
         self.assertFalse(config.agent_file(self.agent_dir).exists())
+
+    def test_compaction_reads_the_transcript_store_of_the_agents_own_launches(self):
+        """A dashboard or the plugin host may run with another CLAUDE_CONFIG_DIR than the agent's launches: reading
+        this process's store instead finds no transcript, or another account's, and nothing says why."""
+        home = self.work / 'agent-claude'  # the Claude home the agent's launches use, not this process's
+        properties = read(self.agent_dir / 'properties.json')
+        write(self.agent_dir / 'properties.json', {**properties, 'native_session_home': str(home)})
+        r = Rows()
+        r.user('only in the agent home', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'ok'}, 5)
+        path = home / 'projects' / '-w' / f'{self.session_id}.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(''.join(json.dumps(row) + '\n' for row in r.rows))
+        agent = compaction('support').open_agent(self.root, self.agent_dir.name)
+        self.assertEqual(agent.source.transcript_path(), path)
 
 
 class InstallTest(Fixture):

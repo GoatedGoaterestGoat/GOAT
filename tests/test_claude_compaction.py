@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import unittest
@@ -33,7 +34,8 @@ import json, os, re, sys
 argv = sys.argv[1:]
 session = argv[argv.index('--resume') + 1]
 slug = re.sub(r'[^a-zA-Z0-9]', '-', os.getcwd())
-path = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'projects', slug, session + '.jsonl')
+store = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.environ['HOME'], '.claude')  # as Claude finds it
+path = os.path.join(store, 'projects', slug, session + '.jsonl')
 rows = [json.loads(line) for line in open(path)]
 thinking = any(isinstance(block, dict) and block.get('type') == 'thinking'
                for row in rows for block in (row.get('message', {{}}).get('content') or []) if isinstance(row.get('message', {{}}).get('content'), list))
@@ -1046,6 +1048,41 @@ class InstallTest(Fixture):
                 # Claude's own compaction may run this once: the guard lets it through, then refuses again.
                 self.assertEqual(self.guard(), 0)
                 self.assertEqual(self.guard(), 2)
+
+    def test_an_agent_launched_before_mv2_recorded_its_claude_home_compacts_in_its_own_session(self):
+        """A Claude session running across the update has no recorded home: refusing it in its own session blocks
+        /compact and Claude's own compaction until a resume, while a build from elsewhere can't tell which store."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        properties = read(self.agent_dir / 'properties.json')
+        for key in ('native_session_home', 'native_storage_environment'):
+            properties.pop(key)
+        write(self.agent_dir / 'properties.json', properties)
+        user = self.work / 'agent-user'
+        rows = self.tasks(3).rows  # the first turn needs a tree: two merges, through the same store
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in rows]
+        for inherited, store in ((str(self.config), self.config), ('relative-config', self.work / 'relative-config'),
+                                 ('', user / '.claude'), (None, user / '.claude')):
+            with self.subTest(CLAUDE_CONFIG_DIR=inherited):
+                shutil.rmtree(self.agent_dir / 'compaction', ignore_errors=True)
+                transcript = store / 'projects' / '-work' / f'{self.session_id}.jsonl'
+                transcript.parent.mkdir(parents=True, exist_ok=True)
+                transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                calls = len(self.calls())
+                environment = {'HOME': str(user), 'MV2_AGENT_DIR': str(self.agent_dir),
+                               **({} if inherited is None else {'CLAUDE_CONFIG_DIR': inherited})}
+                with patch.dict(os.environ, environment):
+                    if inherited is None:
+                        os.environ.pop('CLAUDE_CONFIG_DIR')
+                    code, events = self.install(live)
+                self.assertEqual(code, 0, events)
+                self.assertEqual(events[-1]['event'], 'result', events)
+                self.assertEqual(len(self.calls()) - calls, 2)
+                transcript.unlink()
+        with patch.dict(os.environ, {'HOME': str(user)}):  # a shell or the dashboard: no way to tell
+            code, events = self.install(live)
+        self.assertEqual(code, 1, events)
+        self.assertEqual([event['event'] for event in events if event['event'] in ('message', 'result')], [])
+        self.assertIn('no record', events[-1]['message'])
 
     def test_after_claudes_own_compaction_a_gap_behind_it_no_longer_matters(self):
         """Claude's compaction is how a broken transcript recovers; misreading it would hand over every time."""

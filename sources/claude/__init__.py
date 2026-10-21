@@ -118,10 +118,39 @@ class ClaudeCompaction:
     # Paths and process control --------------------------------------------
 
     def claude_home(self) -> Path:
-        """Claude's data directory (CLAUDE_CONFIG_DIR, else ~/.claude), where its transcripts are."""
-        if self.harness_info.home is None:
-            raise TranscriptError("Claude's data directory is not known for this harness")
-        return Path(self.harness_info.home)
+        """Claude's data directory (CLAUDE_CONFIG_DIR, else ~/.claude), where its transcripts are: the one mv2
+        recorded for the agent's launches.
+
+        Without a record (an agent launched before mv2 recorded it, until its next resume), the agent's own
+        session (its turn-end builder, /compact) inherits what its launch used, so it is read from there; anywhere
+        else (a shell, the dashboard) there is no way to tell, and it fails with the reason."""
+        if self.harness_info.home is not None:
+            return Path(self.harness_info.home)
+        if self._own_session():
+            return self._inherited_home()
+        raise TranscriptError("mv2 has no record of the Claude data directory this agent's launches use, so outside "
+                              "its session it can't tell where its transcript is: compact from the agent's own "
+                              'session (/compact), or resume the agent once')
+
+    def _own_session(self) -> bool:
+        """Whether this runs inside the agent's own session, whose environment is the one its launch used."""
+        here = os.environ.get('MV2_AGENT_DIR')
+        return bool(here) and os.path.realpath(here) == os.path.realpath(self.agent_dir)
+
+    def _inherited_home(self) -> Path:
+        """Claude's data directory as this session's environment names it, the way Claude finds it: CLAUDE_CONFIG_DIR,
+        a relative value against the agent's workspace (where its launch set it), else HOME/.claude when unset or
+        empty."""
+        inherited = os.environ.get('CLAUDE_CONFIG_DIR')
+        if not inherited:
+            return Path(os.path.expanduser('~')) / '.claude'
+        if os.path.isabs(inherited):
+            return Path(inherited)
+        workspace = getattr(self.session, 'workspace', None)
+        if not (isinstance(workspace, str) and os.path.isabs(workspace)):
+            raise TranscriptError("this agent's CLAUDE_CONFIG_DIR is relative and mv2 has no record of the directory "
+                                  'it was set from')
+        return Path(os.path.normpath(os.path.join(workspace, inherited)))
 
     def transcript_path(self) -> Path:
         """The session's transcript: `projects/*/<native id>.jsonl`, the newest copy when a resume from another
@@ -166,16 +195,14 @@ class ClaudeCompaction:
         storage = getattr(self.harness_info, 'storage', None)
         if isinstance(storage, dict):
             return dict(storage)  # resolved by mv2: an absolute value, or unset or empty with the launch's HOME
-        here = os.environ.get('MV2_AGENT_DIR')
-        if here and os.path.realpath(here) == os.path.realpath(self.agent_dir):
+        if self._own_session():
             inherited = os.environ.get('CLAUDE_CONFIG_DIR')
             if inherited and not os.path.isabs(inherited):  # it was set from the launch directory, not the merge's
-                workspace = getattr(self.session, 'workspace', None)
-                if not (isinstance(workspace, str) and os.path.isabs(workspace)):
-                    raise MergeError('failed', "this agent's CLAUDE_CONFIG_DIR is relative and mv2 has no record of "
-                                               'the directory it was set from')
-                return {'CLAUDE_CONFIG_DIR': os.path.normpath(os.path.join(workspace, inherited))}
-            return None
+                try:
+                    return {'CLAUDE_CONFIG_DIR': str(self._inherited_home())}
+                except TranscriptError as error:
+                    raise MergeError('failed', str(error)) from error
+            return None  # the store claude_home() reads: inherited as is
         raise MergeError('failed', "mv2 has no record of the Claude config this agent's launches use, so a build "
                                    "outside its session can't tell which to use: let the agent build it (its turn "
                                    'ends, /compact), or resume the agent once')

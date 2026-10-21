@@ -317,9 +317,16 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   `CLAUDE_CONFIG_DIR`, say): mv2's record of `CLAUDE_CONFIG_DIR` is replayed
   exactly, a value (a relative one resolved against the agent's workspace, as
   its launch did) or its absence or empty value together with the launch's
-  `HOME`. An agent launched before mv2 recorded it builds only from its own
-  session (its turn ends, `/compact`) until its next resume; a build started
-  elsewhere fails with the reason, before anything is written. The first step's session holds the turn's own
+  `HOME`.
+- **Agents launched before mv2 recorded their Claude config.** Until its next
+  resume, such an agent compacts and builds from its own session (its turn
+  ends, `/compact`, Claude's automatic compaction): that session inherited
+  what its launch used, so its transcript and merges use the inherited
+  `CLAUDE_CONFIG_DIR` (a relative value against the agent's workspace), or
+  `HOME/.claude` when it is unset or empty. A build started elsewhere (a
+  shell, the dashboard) can't tell which config is the agent's, so it fails
+  with the reason before anything is written.
+- **Merge sessions.** The first step's session holds the turn's own
   rows, without thinking; later steps rebuild it from the current frontier (the
   prompt, then one assistant message with each summary, text and tool exchange
   as text).
@@ -350,7 +357,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   again.
 - **Finding the transcript.** The reader searches every folder under
   `projects/` in the Claude home the agent's launches use (as mv2 recorded it,
-  not the dashboard's or the plugin host's) for the session's file and takes the
+  not the dashboard's or the plugin host's; without a record, as the agent's
+  own session inherited it) for the session's file and takes the
   newest copy, since a resume
   from another directory leaves one in each folder. Claude writes the newest
   copy under the folder named after the agent's current workspace, so a folder

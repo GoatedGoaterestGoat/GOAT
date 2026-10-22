@@ -1078,11 +1078,31 @@ class InstallTest(Fixture):
                 self.assertEqual(events[-1]['event'], 'result', events)
                 self.assertEqual(len(self.calls()) - calls, 2)
                 transcript.unlink()
-        with patch.dict(os.environ, {'HOME': str(user)}):  # a shell or the dashboard: no way to tell
-            code, events = self.install(live)
-        self.assertEqual(code, 1, events)
-        self.assertEqual([event['event'] for event in events if event['event'] in ('message', 'result')], [])
-        self.assertIn('no record', events[-1]['message'])
+        # Only this agent's own session may guess: elsewhere the inherited store is someone else's. The transcript
+        # sits where a wrong guess would look, so accepting one would merge.
+        transcript = self.config / 'projects' / '-work' / f'{self.session_id}.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        other = self.root / 'state/agents' / str(uuid4())  # another agent's pane
+        other.mkdir(parents=True)
+        alias = self.work / 'agent-alias'
+        alias.symlink_to(self.agent_dir)  # this agent's folder by another path: still its own session
+        for here, own in ((None, False), (str(other), False), (str(alias), True)):
+            with self.subTest(MV2_AGENT_DIR=here):
+                shutil.rmtree(self.agent_dir / 'compaction', ignore_errors=True)
+                calls = len(self.calls())
+                with patch.dict(os.environ, {'HOME': str(user), **({} if here is None else {'MV2_AGENT_DIR': here})}):
+                    if here is None:
+                        os.environ.pop('MV2_AGENT_DIR', None)  # a shell or the dashboard
+                    code, events = self.install(live)
+                if own:
+                    self.assertEqual((code, events[-1]['event']), (0, 'result'), events)
+                    self.assertEqual(len(self.calls()) - calls, 2)
+                else:
+                    self.assertEqual(code, 1, events)
+                    self.assertEqual([event['event'] for event in events if event['event'] in ('message', 'result')], [])
+                    self.assertIn('no record', events[-1]['message'])
+                    self.assertEqual(len(self.calls()), calls)  # nothing merged
 
     def test_after_claudes_own_compaction_a_gap_behind_it_no_longer_matters(self):
         """Claude's compaction is how a broken transcript recovers; misreading it would hand over every time."""

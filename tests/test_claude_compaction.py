@@ -675,11 +675,15 @@ class AdapterTest(Fixture):
                 command = self.adapter.spawn(LaunchContext('spawn', self.values()))
                 self.assertNotIn('hooks', self.settings(command))
                 self.assertNotIn('MV2_COMPACTION', command.environment)
-                self.assertIn(detail, command.native_mode['fallback_reason'])
+                # The plugin's own entry in the launch record says why (never the harness's native_mode).
+                entry = command.plugins['plugins']['compaction']
+                self.assertIn(detail, entry.get('problem') or entry.get('reason'))
                 self.assertTrue(any(problem.startswith('Plugin compaction: ') and detail in problem
                                     for problem in doctor.run(self.root)['problems']))
         # Not converted: the plugin itself takes part and says so in the launch and its capability.
-        self.assertEqual(command.native_mode['mode'], 'bridge without compaction')
+        self.assertEqual((entry['state'], entry['added']), ('loaded', ['claude_plugin_dirs']))
+        self.assertTrue(entry['problem'].startswith('Launched without compaction: '))
+        self.assertEqual(entry.get('mode', 'without compaction'), 'without compaction')  # recorded from item 8
         capability = compaction_capability(self.session())
         self.assertEqual(capability.state, 'error')
         self.assertIn(detail, capability.reason)

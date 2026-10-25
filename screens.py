@@ -271,6 +271,7 @@ class CompactionScreen(SchedulerScreen):
             if entry.get('problem'):
                 widgets.append(Static(f"{entry['name']}: {entry['problem']}", classes="cwarn", markup=False))
         widgets.append(Static("Agents · Enter to configure agent-specific compaction settings", classes="csection", markup=False))
+        widgets.append(Static("", id="compaction-agents-note", classes="cwarn", markup=False))
         table = DataTable(id="compaction-agents", cursor_type="row", zebra_stripes=False)
         widgets.append(table)
         await body.mount(*widgets)
@@ -279,6 +280,9 @@ class CompactionScreen(SchedulerScreen):
         self.refresh_rows()
 
     def fill_agents(self):
+        note = self.overview.get('agents_note')  # compaction is off here: no agents to list
+        self.query_one("#compaction-agents-note", Static).update(note or "")
+        self.query_one("#compaction-agents-note").display = bool(note)
         table = self.query_one("#compaction-agents", DataTable)
         row = table.cursor_row
         table.clear()
@@ -308,7 +312,7 @@ class CompactionScreen(SchedulerScreen):
             self.error(str(error))
             return
         self.reloading = False
-        self.overview = {**self.overview, 'agents': overview.get('agents', [])}
+        self.overview = {**self.overview, 'agents': overview.get('agents', []), 'agents_note': overview.get('agents_note')}
         self.fill_agents()
 
     def action_save(self):

@@ -221,6 +221,9 @@ per turn. The result line names the settings used, e.g. `(this time:
 proportional, budget 60000)`; image mode is left out of it. To change an agent's scheduler for good, use `mv2
 compaction AGENT --scheduler ...` or the dashboard (`P`, then compaction's
 Configure: its settings screen, where Enter on an agent opens that agent's).
+Where compaction is off, the screen still shows and saves its settings, so it
+can be set up before it is turned on; from plugin API 1.13 it lists no agents
+there until compaction is on.
 
 ## Claude Code
 

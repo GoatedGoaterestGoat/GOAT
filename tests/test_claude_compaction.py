@@ -828,6 +828,22 @@ class DashboardDataTest(Fixture):
         self.assertNotIsInstance(caught.exception, pipeline.CompactionError)
         self.assertIn('does not support compaction: tree compaction works only for Claude agents', str(caught.exception))
 
+    @unittest.skipUnless(hasattr(__import__('multiverse.plugins.api', fromlist=['api']), 'AccessDenied'),
+                         'a plugin that is off is denied its agents from plugin API 1.13')
+    def test_compaction_can_be_set_up_where_it_is_off(self):
+        """Where compaction is off it may not read agents (plugin API 1.13), yet its settings screen opens there to
+        set it up first: a denial must never fail the screen or its save, nor read as a harness without compaction."""
+        from multiverse.plugins import config as plugins_config
+        command = compaction('command')
+        plugins_config.set_enabled(self.root, 'compaction', False)
+        view = command.overview(self.root)
+        self.assertEqual([row['name'] for row in view['harnesses'] if row['supported']], ['claude'])
+        self.assertEqual((view['agents'], view['agents_note']), ([], command.OFF_HERE))  # this universe has one
+        saved = command.save_settings(self.root, {'harnesses': {'claude': {'enabled': True, 'default': {'k': 3}}}})
+        self.assertEqual(saved['agents_note'], command.OFF_HERE)
+        self.assertEqual(read(self.root / 'plugin-settings' / 'compaction.json')['harnesses']['claude']['default'],
+                         {'k': 3})
+
     def test_the_settings_screens_read_and_save_through_the_command(self):
         """The screens' data: "trees N/M" as the status line counts it (b3d70dc), previews that never save, the whole
         file checked before writing, failures numbered as the plan numbers turns, an agent's own scheduler saved and

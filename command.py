@@ -6,6 +6,7 @@ The CLI runs `run`; the plugin's settings screens (screens.py) call
 import json
 import sys
 
+from multiverse.plugins import api
 from multiverse.plugins.api import files
 
 from . import support
@@ -116,12 +117,20 @@ def _stored_counts(store) -> dict:
     return {'trees': counts.get('trees'), 'turns': counts.get('turns')}
 
 
+# Plugin API 1.13: what a plugin that is off in a universe may not read there (its agents). None before it.
+DENIED = getattr(api, 'AccessDenied', ())
+OFF_HERE = ("Compaction is off in this universe, so its agents aren't listed; turn it on to configure "
+            'them.')
+
+
 def _harnesses(root):
     """This universe's harnesses that support compaction: {name: family}."""
     found = {}
     for manifest in sorted((root / 'harnesses').glob('*/harness.json')):
         try:
             family = support.MV.harness_info(root, manifest.parent.name).family
+        except DENIED:
+            raise  # never read as a harness without compaction (AccessDenied is a ValueError)
         except (OSError, ValueError, KeyError):
             continue
         if support.builder_support(family) is not None:
@@ -168,8 +177,12 @@ def overview(root=None):
                      'default': settings.default.settings(), 'builder': settings_file.describe(settings)['builder'],
                      'defaults': defaults, 'options': [key for key in defaults if key not in settings_file.BUILDER],
                      'problem': state[1]})
-    members = []
-    for item in support.MV.universe(root).agents():
+    members, note = [], None
+    try:
+        listed = support.MV.universe(root).agents()
+    except DENIED:  # its settings can still be read and saved, to set it up before turning it on
+        listed, note = [], OFF_HERE
+    for item in listed:
         if item.harness not in families:
             continue
         directory = item.directory
@@ -187,6 +200,7 @@ def overview(root=None):
     return {'universe': str(root), 'path': str(path), 'exists': path.exists(), 'schema': loaded.schema,
             'problem': problem, 'file': written,
             'enabled': shared.enabled, 'default': shared.default.settings(), 'harnesses': rows, 'agents': members,
+            'agents_note': note,
             'schedulers': {name: list(fields) for name, fields in SCHEDULERS.items()}, 'image_modes': list(IMAGE_MODES)}
 
 

@@ -3,19 +3,25 @@
   "name": "compaction",
   "version": "1.0.0",
   "description": "Tree compaction: per-turn summary trees in place of a harness's own summary",
-  "api": "1.12",
+  "api": "1.13",
   "module": "plugin",
   "default": "off",
   "extends": [
     "launch",
     "capabilities",
-    "usage",
     "doctor",
     "cli",
     "statusline",
     "dashboard.settings",
+    "dashboard.column",
+    "dashboard.inspector",
     "helper"
   ],
+  "access": {
+    "request": "act",
+    "minimum": "act",
+    "why": "Installs compacted conversations into Claude sessions, and builds their summary trees with your Claude login"
+  },
   "permissions": [
     "harness.claude",
     "agents.read",

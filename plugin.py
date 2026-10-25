@@ -144,23 +144,48 @@ def _moment(text):
         return None
 
 
-def usage(info, value):
-    """After our compaction, its own count of the conversation stands in for the context until a response comes.
+def _estimate(row):
+    """{'tokens', 'window'} between our latest install and the agent's next real response, else None.
 
-    The harness's `context.responded_at` says when its latest main-thread
-    response came; a response newer than the compaction has the real size.
+    Until a response, core's reading is still the last real request before the
+    compaction (the rows an install stores carry no usage), so the dashboard
+    would show that stale size. A response newer than the install has the real
+    size, and core's own cell shows again.
     """
-    compaction = latest_compaction(info.directory)
+    try:
+        directory = Path(row['universe']) / 'state' / 'agents' / row['id']
+    except (KeyError, TypeError):
+        return None
+    compaction = latest_compaction(directory)
     if compaction is None:
         return None
+    usage = row.get('usage') if isinstance(row.get('usage'), dict) else {}
+    value = usage.get('value') if usage.get('state') == 'ok' and isinstance(usage.get('value'), dict) else {}
     context = value.get('context') if isinstance(value.get('context'), dict) else {}
     responded, installed = _moment(context.get('responded_at')), _moment(compaction['at'])
     if installed is None or (responded and responded > installed):
         return None
-    context = {key: item for key, item in context.items() if key not in ('tokens', 'percent')}
-    context.update(tokens=compaction['tokens'], estimated=True, estimated_reason='after compaction: conversation only',
-                   estimated_at=compaction['at'], estimated_from=compaction['install'])
-    return {**value, 'context': context}
+    window = context.get('window')
+    window = window if isinstance(window, int) and not isinstance(window, bool) and window > 0 else None
+    return {'tokens': compaction['tokens'], 'window': window}
+
+
+def context_cell(row):
+    """The Context column's cell: compaction's estimate ('~22k/200k') after an install, else None (core's cell)."""
+    found = _estimate(row)
+    if found is None:
+        return None
+    window = f"/{api.text.tokens(found['window'])}" if found['window'] else ''
+    return f"~{api.text.tokens(found['tokens'])}{window}"
+
+
+def estimate_line(row):
+    """The inspector's line on what that estimate is, while it stands in (shown as "compaction: ...")."""
+    found = _estimate(row)
+    if found is None:
+        return None
+    return (f"estimated context ~{api.text.tokens(found['tokens'])}: the conversation only, without the system prompt "
+            "and tools, until the next response")
 
 
 def doctor(mv, universe):
@@ -236,7 +261,9 @@ def register(mv: api.Plugin):
     support.MV = mv  # command, screens and the helper actions reach mv2 through it
     mv.launch.contribute('claude', launch)
     mv.capabilities.add('compaction', lambda info: capability(mv, info))
-    mv.usage.adjust(usage)
+    # Stands in for core's Context column where compaction is on; core's own cell shows wherever it gives None.
+    mv.dashboard.column('context', 'Context', 10, context_cell, replaces='context')
+    mv.dashboard.inspector(estimate_line)
     mv.doctor.check(lambda universe: doctor(mv, universe))
     mv.settings.check(lambda settings, root: check_settings(mv, settings, root))
     mv.settings.migrate(migrate)

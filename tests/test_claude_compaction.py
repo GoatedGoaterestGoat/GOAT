@@ -848,6 +848,32 @@ class DashboardDataTest(Fixture):
         self.assertEqual(read(self.root / 'plugin-settings' / 'compaction.json')['harnesses']['claude']['default'],
                          {'k': 3})
 
+    def test_the_context_column_shows_compactions_estimate_only_until_a_real_response(self):
+        """After an install, core's reading is the stale size from before the compaction (the stored rows carry no
+        usage): the column must stand in for core's Context with the estimate and give way at the next real
+        response, or the dashboard shows a plausible but wrong size."""
+        from multiverse import plugins
+        from multiverse.plugins import loader
+        plugin = compaction('plugin')
+        directory, install = self.agent_dir / 'compaction', str(uuid4())
+        write(directory / 'installs' / f'{install}.json',
+              {'stats': {'tokens_after': 22000}, 'install_id': install, 'created_at': '2026-10-04T00:10:00+00:00'})
+
+        def row(responded='2026-10-04T00:05:00+00:00', window=200000, state='ok'):
+            context = {'tokens': 150010, 'window': window, 'percent': 75, 'responded_at': responded}
+            return {'id': self.agent_dir.name, 'universe': str(self.root),
+                    'usage': {'state': state, 'value': {'context': context}}}
+        self.assertIsNone(plugin.context_cell(row()))  # its install not recorded yet: core's own cell
+        (directory / 'installed.jsonl').write_text(json.dumps({'install': install, 'rows': [], 'at': '2026-10-04T05:00:00+00:00'}) + '\n')
+        for case, expected in ((row(), '~22k/200k'), (row(responded=None), '~22k/200k'), (row(window=None), '~22k'),
+                               (row(state='unavailable'), '~22k'),
+                               (row(responded='2026-10-04T00:11:00+00:00'), None)):  # a real response since
+            with self.subTest(case=case['usage']):
+                self.assertEqual(plugin.context_cell(case), expected)
+                self.assertEqual(plugin.estimate_line(case) is None, expected is None)
+        column = loader.load(plugins.entry(self.root, 'compaction')).registrations.columns['context']
+        self.assertEqual((column.title, column.replaces, column.fallback), ('Context', 'context', 'context'))
+
     def test_the_settings_screens_read_and_save_through_the_command(self):
         """The screens' data: "trees N/M" as the status line counts it (b3d70dc), previews that never save, the whole
         file checked before writing, failures numbered as the plan numbers turns, an agent's own scheduler saved and

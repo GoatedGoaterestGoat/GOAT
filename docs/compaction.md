@@ -375,13 +375,17 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 - Token counts are v1's estimates: about four characters a token, images by
   their pixel size.
 - **The estimate after a compaction is the conversation only.** Until the
-  agent's next real response, its Context reads "~N, estimated after
-  compaction: conversation only": the installed turns at the estimate above. It
-  leaves out what every request also carries (Claude's system prompt, tool and
-  skill listings, CLAUDE.md, the re-announced reminders: about 45k tokens on a
-  typical mv2 agent), and four characters a token undercounts, so it reads well
-  below the next real request. The next response replaces it with the measured
-  value.
+  agent's next real response, mv2's own reading is still the last request from
+  before the compaction (the rows an install stores carry no usage). So the
+  dashboard's Context column is compaction's own where compaction is on: it
+  shows `~N/window`, the installed turns at the estimate above, and the
+  inspector says what it is. It leaves out what every request also carries
+  (Claude's system prompt, tool and skill listings, CLAUDE.md, the re-announced
+  reminders: about 45k tokens on a typical mv2 agent), and four characters a
+  token undercounts, so it reads well below the next real request. At the next
+  response, and for every agent without one of its compactions, the column
+  shows mv2's measured value. `mv2 get-usage` always reports mv2's own reading.
+  A view keeps mv2's column with `core:context`, or `"replace": false`.
 - **Why no thinking.** A signed thinking block can only be delivered by keeping
   Claude's own row, which breaks resume (see above). And Claude records what
   the API did to each request: Opus 5.5 drops a thinking block whose preceding

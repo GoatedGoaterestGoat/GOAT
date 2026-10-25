@@ -146,21 +146,20 @@ class SettingsTest(AgentTest):
         self.assertEqual((loaded.for_harness('claude').enabled, loaded.for_harness('claude').default.budget), (True, 9))
         self.assertFalse(loaded.for_harness('codex').enabled)  # one harness opted out
 
-    def test_the_base_template_ships_the_plugins_settings_and_leaves_it_off(self):
-        """mv2's base template carries a copy of this plugin's defaults that drifts silently between two repositories,
-        and a template turning compaction on would spend tokens in every new universe."""
+    def test_the_plugins_defaults_match_its_builder_and_mv2s_base_template_leaves_it_off(self):
+        """The defaults file is what a universe without settings gets and can drift silently from the builder's own
+        defaults, and a template turning compaction on would spend tokens in every new universe."""
         ClaudeCompaction = compaction('sources.claude').ClaudeCompaction
         from multiverse.plugins import config as plugins_config
         import multiverse
         base = Path(multiverse.__file__).resolve().parent / 'templates' / 'base'
         defaults = json.loads((Path(config.__file__).resolve().parents[1] / 'defaults' / 'settings.json').read_text())
+        self.assertEqual(config.parse(defaults).schema, 2)
+        self.assertEqual(defaults['harnesses']['claude']['builder']['model'], ClaudeCompaction.builder_defaults['model'])
         self.assertFalse((base / config.LEGACY).exists())
-        value = json.loads((base / config.SETTINGS).read_text())
-        self.assertEqual(value, defaults)  # the plugin's own defaults, written out
-        loaded = config.parse(value)
-        self.assertEqual(loaded.schema, 2)
-        self.assertEqual(value['harnesses']['claude']['builder']['model'], ClaudeCompaction.builder_defaults['model'])
         self.assertFalse(plugins_config.load(base).enabled.get('compaction', False))
+        if (base / config.SETTINGS).exists():  # mv2 before it stopped shipping a copy of these defaults
+            self.assertEqual(json.loads((base / config.SETTINGS).read_text()), defaults)
 
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
         """Layered resolution (harness defaults, the file's builder, a harness's own default replacing the shared one,

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from compaction_support import PLUGIN, BaseTest, compaction, configure, plugin_path
+from compaction_support import PLUGIN, BaseTest, compaction, configure, plugin_path, unswitched
 from multiverse import harnesses
 from multiverse.harnesses.types import LaunchContext, SessionHandle
 from multiverse.store import read, write
@@ -623,6 +623,7 @@ class AdapterTest(Fixture):
             item.parent.mkdir(parents=True, exist_ok=True)
             item.write_text('trees 51/52 · building\n')
             return self.adapter.spawn(LaunchContext('spawn', self.values()))
+        unswitched(self.root)  # not set up yet
         off = launch()
         self.assertNotIn('hooks', self.settings(off))
         self.assertNotIn('MV2_COMPACTION', off.environment)
@@ -764,6 +765,7 @@ class AdapterTest(Fixture):
         BUILDER_DEFAULTS = compaction('sources.claude').BUILDER_DEFAULTS
         old = {'schema': 1, 'enabled': False, 'default': {'scheduler': 'last_k_raw', 'k': 2, 'budget': 0},
                'harnesses': {'claude': {'enabled': True, 'default': {'budget': 200000}, 'builder': {'effort': 'high'}}}}
+        unswitched(self.root)  # a universe from before the switch
         write(self.root / 'compaction.json', old)
         before = config.parse(old).for_harness('claude', BUILDER_DEFAULTS)  # what the old file meant
         planned = [item for item in plugins.migrations(self.root) if item['plugin'] == 'compaction']

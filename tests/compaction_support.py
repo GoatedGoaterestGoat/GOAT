@@ -68,6 +68,14 @@ def compaction(name):
     return _modules[name]
 
 
+def unswitched(root):
+    """Take compaction's switch out of plugins.json, as in a universe that never set it (before converting)."""
+    from multiverse.store import read, write
+    path = Path(root) / 'plugins.json'
+    data = read(path)
+    data.get('enabled', {}).pop('compaction', None)
+    write(path, data)
+
 class BaseTest(unittest.TestCase):
     """A universe of its own in a temporary directory, with this plugin found first, no agent's MV2_* variables,
     and a HOME of its own, so nothing a test reaches (plugin discovery's cache, say) writes the real ~/.multiverse."""
@@ -84,3 +92,6 @@ class BaseTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.root = templates.create(self.work / '.multiverse', 'test', workdir=self.work)
+        # Compaction is on, as wherever a real build or install runs: a plugin that is off has no access there.
+        from multiverse.plugins import config as plugins_config
+        plugins_config.set_enabled(self.root, 'compaction', True)

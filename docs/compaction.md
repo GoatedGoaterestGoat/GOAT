@@ -378,8 +378,11 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   copy under the folder named after the agent's current workspace, so a folder
   that can't be read stops compaction only when its name could be that one's:
   the workspace's name or its real path's, or that followed by `-` (Claude's own
-  worktrees, names over 200 characters). Other unreadable folders, such as
-  another user's scratch folder or one left by `sudo claude`, are passed over.
+  worktrees, names over 200 characters). So does a dangling or looping link in
+  that folder's place, or the folder disappearing before it was searched; a
+  link to a real folder is searched through it. Other unreadable folders, such
+  as another user's scratch folder or one left by `sudo claude`, are passed
+  over.
 
 ### Limits
 

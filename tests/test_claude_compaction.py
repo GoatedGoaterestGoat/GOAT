@@ -235,6 +235,54 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(source.turns()), 7)
         self.assertEqual(len(Store(self.agent_dir).installed()), 1)
 
+    def test_a_folder_that_could_hold_the_session_but_is_a_broken_link_or_gone_is_never_read_as_absent(self):
+        """claude-support, after eeadbce: DirEntry.is_dir() is false for a dangling link, and a folder removed between
+        the listing and its search raised FileNotFoundError, so either was passed over and an older copy (a history
+        missing its newest turns) or "not written yet" was read instead."""
+        r = Rows()
+        r.user('first', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
+        older = self.write_transcript(r.rows)  # in another directory's folder: an older copy
+        projects = self.config / 'projects'
+        here = projects / project_key(str(self.work))  # where Claude writes this session's newest copy
+        real = self.work / 'moved-project'
+        real.mkdir()
+        (real / f'{self.session_id}.jsonl').write_text(older.read_text())
+
+        class Listed(list):  # os.scandir's result as listed before the folder went: iterable, and a context manager
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *error):
+                return False
+
+        def gone_mid_listing():
+            here.mkdir()
+            listed = Listed(os.scandir(projects))
+            shutil.rmtree(here)
+            return listed
+        scandir = os.scandir
+        for case in ('dangling link', 'looping link', 'gone mid-listing', 'healthy link'):
+            with self.subTest(case):
+                if here.is_symlink() or here.exists():
+                    here.unlink() if here.is_symlink() else shutil.rmtree(here)
+                if case == 'dangling link':
+                    here.symlink_to(self.work / 'renamed-away')
+                elif case == 'looping link':
+                    here.symlink_to(here)
+                elif case == 'healthy link':
+                    here.symlink_to(real)
+                if case == 'gone mid-listing':
+                    listed = gone_mid_listing()
+                    with patch('os.scandir', lambda path: listed if Path(path) == projects else scandir(path)):
+                        with self.assertRaisesRegex(TranscriptError, "can't be read"):
+                            self.source().transcript_path()
+                elif case == 'healthy link':
+                    self.assertEqual(self.source().transcript_path(), here / f'{self.session_id}.jsonl')
+                else:
+                    with self.assertRaisesRegex(TranscriptError, "can't be read"):
+                        self.source().transcript_path()  # never the older copy
+
     def test_a_project_folder_that_cannot_be_searched_is_never_read_as_no_transcript_or_an_older_copy(self):
         """40c6f96, e9e087e: glob skips a folder it cannot search without saying so, which read as an older copy (a
         history missing its newest turns), while an unrelated unreadable folder must never stop compaction."""

@@ -159,8 +159,10 @@ class ClaudeCompaction:
         It lists the folders itself: glob skips a folder it cannot search without saying so, which would read as
         "no transcript yet", or as an older copy, a history missing its latest turns. A folder that cannot be
         searched is TranscriptError ("can't be read") when it could be this session's (`could_hold`): Claude writes
-        the newest copy under the current workspace's folder. A folder named after another directory can hold
-        only someone else's session, or an older copy, so it is passed over."""
+        the newest copy under the current workspace's folder. So is a dangling or looping link in such a folder's
+        place, or such a folder gone before it was searched (as mv2's own finder, eeadbce); a link to a real folder
+        is searched through it. A folder named after another directory can hold only someone else's session, or an
+        older copy, so it is passed over."""
         projects = self.claude_home() / 'projects'
         name = f'{self.session.native_id}.jsonl'
         try:
@@ -172,15 +174,21 @@ class ClaudeCompaction:
         found = []
         for entry in entries:
             candidate = Path(entry.path) / name
+            holds = could_hold(entry.name, self.session.workspace)
+            unreadable = f"{entry.path} can't be read, and it may hold this session's newest transcript"
             try:
                 if not entry.is_dir():
+                    if holds and entry.is_symlink():
+                        os.stat(entry.path)  # a dangling or looping link where the session could be proves nothing
                     continue
                 found.append((candidate.stat().st_mtime, candidate))
-            except FileNotFoundError:
+            except FileNotFoundError as error:
+                if holds and not os.path.isdir(entry.path):  # the folder itself is gone: a dangling link, or removed
+                    raise TranscriptError(unreadable) from error
                 continue
             except OSError as error:
-                if could_hold(entry.name, self.session.workspace):
-                    raise TranscriptError(f"{entry.path} can't be read, and it may hold this session's newest transcript") from error
+                if holds:
+                    raise TranscriptError(unreadable) from error
         if not found:
             raise TranscriptError(f'Claude has not written a transcript for session {self.session.native_id} yet')
         return max(found)[1]

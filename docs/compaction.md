@@ -376,6 +376,14 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 
 ### Limits
 
+- **Claude's screen right after `/compact`.** Claude Code (checked on
+  2.1.310) doesn't draw the tool calls of the turns GOAT installs: neither its
+  screen nor its transcript view (ctrl+o) shows them, though the prompts and
+  replies around them show. The agent still has them: they are in the
+  conversation it continues from (asked without tools, an agent quoted the
+  output of its last commands) and stored after the boundary, and resuming the
+  agent redraws them. Claude's screen draws a tool result from a record the
+  `session.compact` hook has no way to pass, so this is Claude's to fix.
 - Token counts are v1's estimates: about four characters a token, images by
   their pixel size.
 - **The estimate after a compaction is the conversation only.** Until the

@@ -236,9 +236,9 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(Store(self.agent_dir).installed()), 1)
 
     def test_a_folder_that_could_hold_the_session_but_is_a_broken_link_or_gone_is_never_read_as_absent(self):
-        """claude-support, after eeadbce: DirEntry.is_dir() is false for a dangling link, and a folder removed between
-        the listing and its search raised FileNotFoundError, so either was passed over and an older copy (a history
-        missing its newest turns) or "not written yet" was read instead."""
+        """claude-support, after eeadbce and 4010f67: DirEntry.is_dir() is false for a dangling link, and for a folder
+        gone before a typeless listing's type lookup, and a folder removed before its search raised FileNotFoundError,
+        so each was passed over and an older copy (a history missing its newest turns) or "not written yet" was read."""
         r = Rows()
         r.user('first', 'p0')
         r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
@@ -256,13 +256,23 @@ class TranscriptTest(Fixture):
             def __exit__(self, *error):
                 return False
 
-        def gone_mid_listing():
+        class Untyped:  # an entry from a listing that gave no types (DT_UNKNOWN): typed only by a later lookup
+            def __init__(self, entry):
+                self.name, self.path = entry.name, entry.path
+
+            def is_dir(self):
+                return False  # the lookup found nothing: the folder had gone
+
+            def is_symlink(self):
+                return False
+
+        def gone_mid_listing(untyped=False):
             here.mkdir()
-            listed = Listed(os.scandir(projects))
+            listed = Listed(Untyped(entry) if untyped else entry for entry in os.scandir(projects))
             shutil.rmtree(here)
             return listed
         scandir = os.scandir
-        for case in ('dangling link', 'looping link', 'gone mid-listing', 'healthy link'):
+        for case in ('dangling link', 'looping link', 'gone mid-listing', 'gone before its type is read', 'healthy link'):
             with self.subTest(case):
                 if here.is_symlink() or here.exists():
                     here.unlink() if here.is_symlink() else shutil.rmtree(here)
@@ -272,8 +282,8 @@ class TranscriptTest(Fixture):
                     here.symlink_to(here)
                 elif case == 'healthy link':
                     here.symlink_to(real)
-                if case == 'gone mid-listing':
-                    listed = gone_mid_listing()
+                if case.startswith('gone'):
+                    listed = gone_mid_listing(untyped=case == 'gone before its type is read')
                     with patch('os.scandir', lambda path: listed if Path(path) == projects else scandir(path)):
                         with self.assertRaisesRegex(TranscriptError, "can't be read"):
                             self.source().transcript_path()

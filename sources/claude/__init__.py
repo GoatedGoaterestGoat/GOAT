@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import threading
 import unicodedata
@@ -160,8 +161,8 @@ class ClaudeCompaction:
         "no transcript yet", or as an older copy, a history missing its latest turns. A folder that cannot be
         searched is TranscriptError ("can't be read") when it could be this session's (`could_hold`): Claude writes
         the newest copy under the current workspace's folder. So is a dangling or looping link in such a folder's
-        place, or such a folder gone before it was searched (as mv2's own finder, eeadbce); a link to a real folder
-        is searched through it. A folder named after another directory can hold only someone else's session, or an
+        place, or such a folder gone before it was typed or searched (as mv2's own finder, eeadbce and 4010f67); a
+        link to a real folder is searched through it. A folder named after another directory can hold only someone else's session, or an
         older copy, so it is passed over."""
         projects = self.claude_home() / 'projects'
         name = f'{self.session.native_id}.jsonl'
@@ -177,9 +178,11 @@ class ClaudeCompaction:
             holds = could_hold(entry.name, self.session.workspace)
             unreadable = f"{entry.path} can't be read, and it may hold this session's newest transcript"
             try:
-                if not entry.is_dir():
-                    if holds and entry.is_symlink():
-                        os.stat(entry.path)  # a dangling or looping link where the session could be proves nothing
+                # A folder that could hold the session is typed by a fresh stat through any link: DirEntry's answer
+                # is false for a dangling link, and, from a listing that gives no types, for a folder gone before
+                # its type was looked up. The stat raises for both, and for a looping link.
+                is_dir = stat.S_ISDIR(os.stat(entry.path).st_mode) if holds else entry.is_dir()
+                if not is_dir:
                     continue
                 found.append((candidate.stat().st_mtime, candidate))
             except FileNotFoundError as error:

@@ -569,8 +569,8 @@ class MergeTest(Fixture):
         self.assertIn('Current frontier (3 entries):\n\n  [0] asst_text | "I will look"\n'
                       '  [1] tool_exchange | "Bash(ls) -> a.txt b.txt"\n  [2] asst_text | "done"', call['instruction'])
         self.assertNotIn('thinking', call['instruction'])
-        work = Store(self.agent_dir).directory / 'work'
-        self.assertEqual(list((self.config / 'projects' / merge.project_slug(work.resolve())).glob('*.jsonl')), [])
+        work = source.work_directory()
+        self.assertEqual(list((self.config / 'projects' / merge.project_slug(work)).glob('*.jsonl')), [])
         later = [Node(0, turn.leaves[:2], 'I looked.', 3), *turn.leaves[2:]]
         source.merge(turn, later, builder)
         call = self.calls()[-1]
@@ -579,6 +579,19 @@ class MergeTest(Fixture):
         self.assertEqual(call['assistant'][:2], ['**Compacted summary (2 entries):**\n\nI looked.', 'done'])
         self.assertFalse(call['thinking'])
         self.assertIn('[0] summary node (covers 2 leaves) | "I looked."\n  [1] asst_text | "done"', call['instruction'])
+
+    def test_merges_work_where_claude_keeps_the_project_name_whole_however_deep_the_agent(self):
+        """Claude cuts a project-folder name over 200 characters to its first 200 plus a hash, so a merge working in
+        a deep agent's own folder finds no session and every tree build fails (a 203-character path did)."""
+        from multiverse.plugins import api
+        deep = self.work / ('a-project-folder-nested-deep/' * 6) / '.multiverse'
+        agent = deep / 'state' / 'agents' / self.agent_dir.name
+        write(agent / 'properties.json', read(self.agent_dir / 'properties.json'))
+        self.assertGreater(len(project_key(str(agent / 'compaction' / 'work'))), 200)  # where merges used to run
+        session = api.SessionInfo(deep, self.agent_dir.name, 'claude', 'claude', self.session_id, workspace=str(self.work))
+        work = ClaudeCompaction(self.source().harness_info, session).work_directory()
+        self.assertEqual(work, (Path(os.environ['HOME']) / '.multiverse/runs/compaction' / self.agent_dir.name).resolve())
+        self.assertLessEqual(len(project_key(str(work))), 200)
 
     def test_the_first_steps_session_carries_no_recorded_usage(self):
         """cfe3fe4: Claude Code sizes a resumed session from the last usage it finds, so a turn of a session near its

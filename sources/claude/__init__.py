@@ -208,11 +208,20 @@ class ClaudeCompaction:
                                    'ends, /compact), or resume the agent once')
 
     def work_directory(self) -> Path:
-        """The working directory of merge calls: a Claude project of its own."""
-        path = self.store.directory / 'work'
-        self.store._writable()  # never recreate the folder of an agent that is gone
+        """The working directory of merge calls: a Claude project of its own, ~/.multiverse/runs/compaction/<agent>.
+
+        Claude names a project folder after its working directory and cuts a name longer than 200 characters to its
+        first 200 plus a hash, so the session written for a merge must sit under a path short enough never to be
+        cut: an agent's own folder, deep in a project or a subverse, can run past 200, and Claude then finds no
+        session. Outside every project, no project's CLAUDE.md lies above it either."""
+        self.store._writable()  # never build for an agent that is gone
+        path = Path(os.path.expanduser('~')) / '.multiverse' / 'runs' / 'compaction' / self.agent_dir.name
         ensure(path)
-        return path.resolve()
+        path = path.resolve()
+        if len(project_key(str(path))) > 200:
+            raise MergeError('failed', f'the merge folder {path} is longer than Claude keeps a project name '
+                                       '(200 characters), so Claude could not find its session')
+        return path
 
     def executable(self) -> str:
         return self.harness_info.executable

@@ -333,8 +333,12 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   rows, without thinking; later steps rebuild it from the current frontier (the
   prompt, then one assistant message with each summary, text and tool exchange
   as text).
-  The files live in a Claude project of the agent's compaction directory and
-  are deleted after each call. A refused merge is retried like any other
+  The files live in a Claude project of their own,
+  `~/.multiverse/runs/compaction/<agent id>`, and are deleted after each call.
+  That folder is short on purpose: Claude cuts a project name longer than 200
+  characters to its first 200 plus a hash, so a merge working inside a deep
+  agent folder would find no session. It is outside every project too, so no
+  project's CLAUDE.md lies above it. A refused merge is retried like any other
   failure (`turn_retries`), unchanged.
 - **History across compactions.** Claude keeps every row in the transcript and
   links each boundary to the conversation before it, so later compactions read

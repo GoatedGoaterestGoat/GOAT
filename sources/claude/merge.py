@@ -366,19 +366,29 @@ def run(source, turn, frontier, builder) -> Merge:
     # Which Claude config the merge runs under is settled first: a merge that must be refused writes nothing.
     env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env(),
                       storage=source.merge_storage())
-    work = source.work_directory()
     session_id = str(uuidlib.uuid4())
-    first = len(frontier) == len(turn.leaves) and all(isinstance(entry, Leaf) for entry in frontier)
-    rows = (session_from_rows(turn, source.rows_by_uuid, source.order, session_id, str(work)) if first
-            else session_from_frontier(turn, frontier, source.rows_by_uuid, session_id, str(work)))
+    work = source.work_directory(session_id)  # this call's own folder, so Claude's folder for it is its own too
     projects = source.claude_home() / 'projects' / project_slug(work)
-    projects.mkdir(parents=True, exist_ok=True)
     path = projects / f'{session_id}.jsonl'
-    path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
-    instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
     try:
+        first = len(frontier) == len(turn.leaves) and all(isinstance(entry, Leaf) for entry in frontier)
+        rows = (session_from_rows(turn, source.rows_by_uuid, source.order, session_id, str(work)) if first
+                else session_from_frontier(turn, frontier, source.rows_by_uuid, session_id, str(work)))
+        projects.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
+        instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
         returncode, stdout, stderr = source.call(command(source.executable(), instruction, session_id, builder),
                                                  cwd=work, env=env, timeout=TIMEOUT)
     finally:
         path.unlink(missing_ok=True)
+        _remove_empty(projects, work, work.parent)
     return interpret(returncode, stdout, stderr)
+
+
+def _remove_empty(*folders):
+    """Remove each folder that is empty: one another merge of the agent still uses is never empty, so it stays."""
+    for folder in folders:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass

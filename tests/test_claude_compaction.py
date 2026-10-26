@@ -569,8 +569,10 @@ class MergeTest(Fixture):
         self.assertIn('Current frontier (3 entries):\n\n  [0] asst_text | "I will look"\n'
                       '  [1] tool_exchange | "Bash(ls) -> a.txt b.txt"\n  [2] asst_text | "done"', call['instruction'])
         self.assertNotIn('thinking', call['instruction'])
-        work = source.work_directory()
-        self.assertEqual(list((self.config / 'projects' / merge.project_slug(work)).glob('*.jsonl')), [])
+        # Nothing of the call stays to outlive the agent: not its folder, nor Claude's project folder for it.
+        runs = Path(os.environ['HOME']) / '.multiverse' / 'runs' / 'compaction'
+        self.assertEqual(list(runs.iterdir()), [])
+        self.assertEqual([d.name for d in (self.config / 'projects').iterdir() if 'runs-compaction' in d.name], [])
         later = [Node(0, turn.leaves[:2], 'I looked.', 3), *turn.leaves[2:]]
         source.merge(turn, later, builder)
         call = self.calls()[-1]

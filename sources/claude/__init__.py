@@ -207,8 +207,10 @@ class ClaudeCompaction:
                                    "outside its session can't tell which to use: let the agent build it (its turn "
                                    'ends, /compact), or resume the agent once')
 
-    def work_directory(self) -> Path:
-        """The working directory of merge calls: a Claude project of its own, ~/.multiverse/runs/compaction/<agent>.
+    def work_directory(self, call=None) -> Path:
+        """The working directory of a merge call: ~/.multiverse/runs/compaction/<agent>/<call>, a Claude project of
+        its own that merging.run removes with Claude's folder for it once the call is done (the agent's folder too,
+        once empty), so nothing outlives the agent. Without `call`, the agent's folder.
 
         Claude names a project folder after its working directory and cuts a name longer than 200 characters to its
         first 200 plus a hash, so the session written for a merge must sit under a path short enough never to be
@@ -216,6 +218,8 @@ class ClaudeCompaction:
         session. Outside every project, no project's CLAUDE.md lies above it either."""
         self.store._writable()  # never build for an agent that is gone
         path = Path(os.path.expanduser('~')) / '.multiverse' / 'runs' / 'compaction' / self.agent_dir.name
+        if call is not None:
+            path = path / call
         ensure(path)
         path = path.resolve()
         if len(project_key(str(path))) > 200:

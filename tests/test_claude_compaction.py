@@ -243,6 +243,9 @@ class TranscriptTest(Fixture):
         r.user('first', 'p0')
         r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
         older = self.write_transcript(r.rows)  # in another directory's folder: an older copy
+        # Older for certain: a coarse file-system clock (ext4 on many Linux kernels) can give two files written
+        # back to back the same mtime, and the newest copy is then picked by path, and '-work' sorts last.
+        os.utime(older, (1_000_000_000, 1_000_000_000))
         projects = self.config / 'projects'
         here = projects / project_key(str(self.work))  # where Claude writes this session's newest copy
         real = self.work / 'moved-project'

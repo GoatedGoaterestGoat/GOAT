@@ -86,7 +86,7 @@ model, effort and own options, and checks them.
         "model": "sonnet",
         "fallback_model": "claude-sonnet-4-6",
         "effort": "medium",
-        "transport_retries": 3,
+        "claude_max_retries": 3,
         "background": true,
         "concurrency": 1,
         "turn_retries": 3,
@@ -103,7 +103,7 @@ model, effort and own options, and checks them.
 | `default` | The scheduler of every agent that has none of its own, its budget and `image_mode`. |
 | `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). |
 | `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead. Claude: default `claude-sonnet-4-6`. Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
-| `builder.transport_retries` | How often the harness's run retries a failed request itself before GOAT's own retries (Claude: Claude Code's `CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). Earlier settings called it `claude_max_retries`, which is still read. |
+| `builder.claude_max_retries` | Claude: how often its run retries a failed request itself before GOAT's own retries (Claude Code's `CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). It is the builder's `transport_retries`, which a later harness may store under that name; for Claude it keeps this name, which a GOAT before 469dd94 also reads, so going back to an older GOAT keeps compaction on. Either name is read, the newer winning when both are set; the neutral name becomes Claude's once those GOATs are gone. |
 | `builder.background` | Build each turn's tree as soon as the turn ends. |
 | `builder.concurrency` | How many turns are built at once (each turn's merges run one after another). |
 | `builder.turn_retries` | Immediate retries of a turn whose build failed (a refusal, an unusable reply, a crash), resuming from the merges that succeeded. Never after a usage limit or a merge the harness can't run as it is (its context too long, a request refused before anything is sent, the harness unavailable), where a retry can't help; a run cancelled under it stops the build without recording a failure. |

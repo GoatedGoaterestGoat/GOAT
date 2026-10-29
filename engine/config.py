@@ -8,7 +8,7 @@ universe or subverse, and `plugin-settings/compaction.json` configures it:
      "harnesses": {
        "claude": {
          "builder": {"model": "sonnet", "fallback_model": "claude-sonnet-4-6", "effort": "medium",
-                     "transport_retries": 3,
+                     "claude_max_retries": 3,
                      "background": true, "concurrency": 1, "turn_retries": 3,
                      "rate_limit": {"retries": 10, "wait_seconds": {"first": 20, "multiplier": 2, "max": 300}}}}}}
 
@@ -18,9 +18,10 @@ scheduler is shared by every harness, and `harnesses.<name>.default` may
 replace it. Tree building belongs to one harness, so `builder` exists only
 under `harnesses.<name>`: its model, fallback model and effort name that
 harness's own, `transport_retries` is how often its run retries a failed
-request itself before ours (earlier settings called it Claude's
-`claude_max_retries`, still read), and any field not listed above is an option
-of that harness. The harness supplies their defaults and checks them
+request itself before ours (Claude's settings store it as `claude_max_retries`,
+which a GOAT before 469dd94 also reads; either name is read, the new one winning
+when both are set), and any field not listed above is an option of that
+harness. The harness supplies their defaults and checks them
 (CompactionSource.builder_defaults and check_builder); the other fields mean
 the same for every harness. Every field is optional, and a
 missing file means the defaults.
@@ -53,7 +54,8 @@ SECTION = ('enabled', 'default', 'builder')
 # Builder fields every harness understands; any other field is the harness's own option.
 BUILDER = ('model', 'fallback_model', 'effort', 'transport_retries', 'background', 'concurrency', 'turn_retries',
            'rate_limit')
-# Builder fields an earlier GOAT named otherwise, still read: {old name: name}.
+# Builder fields stored under another name, read as theirs: {stored name: field}. Claude's settings keep
+# claude_max_retries, which a GOAT before 469dd94 also reads, so a downgrade keeps compaction on.
 RENAMED = {'claude_max_retries': 'transport_retries'}
 
 
@@ -137,7 +139,7 @@ class Config:
         """One harness's settings; `defaults` are its builder defaults (CompactionSource.builder_defaults)."""
         override = self.harnesses.get(name, {})
         merged = {**self.shared, **{key: override[key] for key in SHARED if key in override}}
-        merged['builder'] = _merge(defaults or {}, _renamed(override.get('builder', {})))
+        merged['builder'] = _merge(_renamed(defaults or {}), _renamed(override.get('builder', {})))
         return _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
 
 

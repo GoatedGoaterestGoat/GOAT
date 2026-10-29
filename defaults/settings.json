@@ -12,7 +12,7 @@
         "model": "sonnet",
         "fallback_model": "claude-sonnet-4-6",
         "effort": "medium",
-        "transport_retries": 3,
+        "claude_max_retries": 3,
         "background": true,
         "concurrency": 1,
         "turn_retries": 3,

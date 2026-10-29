@@ -47,10 +47,11 @@ TURNS_PER_PAGE, ROWS_PER_PAGE, PAGE_BYTES = 500, 2000, 16 << 20
 
 # Claude's builder settings where the settings file gives none. Sonnet 5.5 builds;
 # Sonnet 4.6 (which refused nothing in testing but builds nearly flat trees)
-# takes over a turn Sonnet 5.5 still refuses. transport_retries is Claude
-# Code's own quick retries inside each call (CLAUDE_CODE_MAX_RETRIES), before ours.
+# takes over a turn Sonnet 5.5 still refuses. claude_max_retries (the builder's
+# transport_retries, stored under Claude's own name so an older GOAT reads it
+# too) is Claude Code's quick retries inside each call (CLAUDE_CODE_MAX_RETRIES).
 BUILDER_DEFAULTS = {'model': 'sonnet', 'fallback_model': 'claude-sonnet-4-6', 'effort': 'medium',
-                    'transport_retries': 3}
+                    'claude_max_retries': 3}
 
 
 # Claude Code's own quick retries of a failed request (CLAUDE_CODE_MAX_RETRIES) take 0 to 15.

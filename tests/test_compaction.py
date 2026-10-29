@@ -172,7 +172,7 @@ class SettingsTest(AgentTest):
                           'codex': {'enabled': False, 'default': {'scheduler': 'uniform', 'budget': 10},
                                     'builder': {'model': 'gpt-x'}}}})
         loaded = config.load(self.root)
-        claude = loaded.for_harness('claude', {'model': 'sonnet', 'effort': 'medium', 'transport_retries': 3})
+        claude = loaded.for_harness('claude', {'model': 'sonnet', 'effort': 'medium', 'claude_max_retries': 3})
         codex = loaded.for_harness('codex', {'model': 'codex-default', 'effort': 'medium'})
         pi = loaded.for_harness('pi')
         self.assertEqual([claude.enabled, codex.enabled, pi.enabled], [True, False, True])  # codex opted out
@@ -189,7 +189,10 @@ class SettingsTest(AgentTest):
         self.assertEqual(config.describe(claude)['builder']['transport_retries'], 5)
         both = config.parse({'schema': 2, 'harnesses': {'claude': {'builder': {'claude_max_retries': 5,
                                                                             'transport_retries': 2}}}})
-        self.assertEqual(both.for_harness('claude', {'transport_retries': 3}).builder.transport_retries, 2)  # the new name wins
+        self.assertEqual(both.for_harness('claude', {'claude_max_retries': 3}).builder.transport_retries, 2)  # the new name wins
+        # Claude's defaults store the old name too: read as the field, never left over as an unknown option.
+        plain = config.parse({'schema': 2}).for_harness('claude', {'claude_max_retries': 3})
+        self.assertEqual((plain.builder.transport_retries, plain.builder.options), (3, {}))
 
     def test_mistakes_are_refused_with_their_place(self):
         """A settings mistake (an unknown key, a misplaced section, a top-level enabled, a bad value) is refused with

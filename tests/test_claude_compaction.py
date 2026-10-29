@@ -902,8 +902,10 @@ class DashboardDataTest(Fixture):
         view = command.overview(self.root)
         claude = next(row for row in view['harnesses'] if row['name'] == 'claude')
         self.assertEqual((claude['enabled'], claude['options'], claude['builder']['model'], claude['problem']),
-                         (True, [], 'sonnet', None))
-        self.assertEqual(claude['builder']['transport_retries'], 3)  # a builder field now, for every harness
+                         (True, ['claude_max_retries'], 'sonnet', None))
+        # Claude's settings keep claude_max_retries, which a GOAT before 469dd94 also reads (a downgrade keeps
+        # compaction on); in effect it is the builder's transport_retries.
+        self.assertEqual(claude['builder']['transport_retries'], 3)
         self.assertEqual(view['file'], {'schema': 2, 'harnesses': {'claude': {'enabled': True}}})
         row = next(row for row in view['agents'] if row['id'] == agent)
         # "trees N/M" as the status line says it; the agents table shows the last count learned, none yet.

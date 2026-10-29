@@ -23,7 +23,7 @@ AgentScreen, CompactionScreen, apply_changes, sections = (screens.AgentScreen, s
 
 FILE = {"schema": 1, "enabled": False,
         "default": {"scheduler": "last_k_raw", "k": 2, "budget": 0, "image_mode": "budget_fit"},
-        "harnesses": {"claude": {"builder": {"model": "sonnet", "effort": "medium", "transport_retries": 3,
+        "harnesses": {"claude": {"builder": {"model": "sonnet", "effort": "medium", "claude_max_retries": 3,
                                              "rate_limit": {"retries": 10, "wait_seconds": {"first": 20, "multiplier": 2, "max": 300}}}}}}
 SCHEDULERS = {'last_k_raw': ['k'], 'proportional': [], 'uniform': [], 'recency_boosted': ['recency_ratio', 'recency_half_life']}
 
@@ -34,8 +34,8 @@ def overview(file, problem=None, agents=()):
             "harnesses": [{"name": "claude", "supported": True, "enabled": False,
                            "default": {"scheduler": "last_k_raw", "budget": 0, "k": 2}, "builder": {},
                            "defaults": {"model": "sonnet", "fallback_model": "claude-sonnet-4-6", "effort": "medium",
-                                        "transport_retries": 3},
-                           "options": [], "problem": None}],
+                                        "claude_max_retries": 3},
+                           "options": ["claude_max_retries"], "problem": None}],
             "agents": list(agents), "schedulers": SCHEDULERS, "image_modes": ["budget_fit", "keep_all", "drop_all"]}
 
 
@@ -114,7 +114,7 @@ class EditLogicTests(unittest.TestCase):
         person never set."""
         builder = ("harnesses", "claude", "builder")
         own = {"harnesses": {"claude": {"default": {"scheduler": "uniform", "budget": 9}, "enabled": False}}}
-        retries = {"harnesses": {"claude": {"builder": {"transport_retries": 7}}}}
+        retries = {"harnesses": {"claude": {"builder": {"claude_max_retries": 7}}}}
         wait = {"harnesses": {"claude": {"enabled": True, "builder": {"rate_limit": {"wait_seconds": {"max": 90.5}}}}}}
         shared = {"budget": 0, "image_mode": "budget_fit"}
         edited = copy.deepcopy(FILE)
@@ -123,9 +123,9 @@ class EditLogicTests(unittest.TestCase):
         cases = [("untouched", FILE, {}, FILE), ("untouched, empty", {}, {}, {}),
                  ("untouched, a key the form does not show", {"enabled": True}, {}, {"enabled": True}),
                  ("one field edited, one cleared", FILE, {"shared__k": "5", "claude__builder__effort": ""}, edited),
-                 ("a new key", {}, {"claude__builder__transport_retries": "7"}, retries),
+                 ("a new key", {}, {"claude__builder__claude_max_retries": "7"}, retries),
                  ("cleared again, its emptied objects pruned", retries,
-                  {"claude__builder__transport_retries": ""}, {}),
+                  {"claude__builder__claude_max_retries": ""}, {}),
                  ("new keys deep down", {},
                   {"claude__enabled": True, "claude.builder.rate_limit.wait_seconds.max": "90.5"}, wait),
                  ("a scheduler without k", FILE, {"shared__scheduler": "proportional"},

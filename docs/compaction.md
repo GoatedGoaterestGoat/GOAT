@@ -146,6 +146,10 @@ mv2 compaction worker --plan                            # each turn's share, raw
 mv2 compaction worker --build                           # build the trees a compaction needs now
 ```
 
+`--build` exits 1 when a turn's tree could not be built, or when it was
+cancelled. Ctrl-C cancels it: each turn stops at its next step and the merge
+in flight is stopped; a second Ctrl-C interrupts at once.
+
 ## Files
 
 Everything belongs to the agent, under `state/agents/<id>/compaction/`, and is

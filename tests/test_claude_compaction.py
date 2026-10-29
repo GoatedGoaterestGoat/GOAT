@@ -49,6 +49,10 @@ with open(os.environ['FAKE_LOG'], 'a') as log:
                           'retries': os.environ.get('CLAUDE_CODE_MAX_RETRIES'),
                           'endpoint': os.environ.get('ANTHROPIC_BASE_URL'), 'effort': os.environ.get('CLAUDE_EFFORT')}}) + '\n')
 mode = os.environ.get('FAKE_MODE', 'merge')
+if mode == 'slow':  # a merge that takes long enough to be interrupted
+    import time
+    time.sleep(30)
+    mode = 'merge'
 if mode == 'refuse':
     print(json.dumps({{'type': 'result', 'is_error': True, 'stop_reason': 'refusal', 'api_error_status': None,
                       'result': "API Error: the model's safeguards flagged this message"}}))
@@ -1008,6 +1012,28 @@ class InstallTest(Fixture):
             for step in range(3):
                 r.assistant(f'm{index}-{step}', {'type': 'text', 'text': f'step {step} of task {index}'}, 5)
         return r
+
+    def test_a_build_with_a_failed_turn_exits_1_and_ctrl_c_cancels_it(self):
+        """mv2 compaction AGENT --build (qa-compaction): a failed turn must fail the command, or a script reads it as
+        built, and Ctrl-C must stop the build and the run in flight, where it printed a traceback and went on
+        building, and spending."""
+        import signal, threading, time
+        configure(self.root, {'harnesses': {'claude': {'enabled': True,
+                                                       'builder': {'fallback_model': None, 'turn_retries': 0}}}})
+        self.write_transcript(self.tasks(3).rows)
+        command = compaction('command')
+        build = dict(agent=self.agent_dir.name, scheduler='last_k_raw', k=0, budget=0, build=True)
+        with patch.dict(os.environ, {'FAKE_MODE': 'refuse'}):
+            result = command.run(self.root, **build)
+        self.assertIs(result['ok'], False)  # mv2 exits 1 for a record with "ok": false
+        self.assertEqual(len(result['build_failures']), 3)
+        with patch.dict(os.environ, {'FAKE_MODE': 'slow'}):
+            threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()
+            started = time.monotonic()
+            result = command.run(self.root, **build)
+        self.assertLess(time.monotonic() - started, 15)  # not the 30 s each slow merge takes
+        self.assertEqual((result['ok'], result['build_failures']), (False, {'*': 'cancelled'}))
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)  # Ctrl-C means itself again
 
     def install(self, offered):
         events = []

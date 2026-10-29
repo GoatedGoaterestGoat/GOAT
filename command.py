@@ -3,8 +3,11 @@
 The CLI runs `run`; the plugin's settings screens (screens.py) call
 `overview`, `save_settings`, `agent_view` and `set_scheduler` directly.
 """
+from contextlib import contextmanager
 import json
+import signal
 import sys
+import threading
 
 from multiverse.plugins import api
 from multiverse.plugins.api import files
@@ -86,12 +89,16 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
     rows = planned(turns, schedule, store)
     if build:
         missing = [turn for turn, row in zip(turns, rows) if needs_tree(turn, row['share']) and turn.root is None]
-        try:
-            failures = Build(target.source, store, target.settings.builder, Reporter(store, _stderr)).turns(missing)
-        except Cancelled:
-            failures = {'*': 'cancelled'}
+        cancel = threading.Event()
+        with _interrupt_cancels(cancel, target.source):
+            try:
+                failures = Build(target.source, store, target.settings.builder, Reporter(store, _stderr),
+                                 cancel).turns(missing)
+            except Cancelled:
+                failures = {'*': 'cancelled'}
         result['built'] = len(missing) - len(failures)
         result['build_failures'] = failures
+        result['ok'] = not failures  # mv2 exits 1 for a build with a failed turn, or one cancelled
         result.update(_counts(target))  # and the status line learns the new count
         rows = planned(turns, schedule, store)
     if plan:
@@ -100,6 +107,28 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
         result['dropped_turns'] = [{'turn': turn.id, 'reason': turn.dropped} for turn in every if turn.dropped]
         result['trees_missing'] = sum(1 for row in rows if row['needs_tree'] and not row['has_tree'])
     return result
+
+
+@contextmanager
+def _interrupt_cancels(cancel, source):
+    """Ctrl-C while a build runs cancels it: each turn stops at its next step and the run in flight is stopped, and
+    the build returns as cancelled. A KeyboardInterrupt would reach only this thread, while the builder's workers
+    went on. A second Ctrl-C interrupts as usual. Outside the main thread (the dashboard) nothing changes."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+
+    def stop(signum, frame):
+        signal.signal(signal.SIGINT, previous)
+        print('mv2 compaction: cancelling the build (Ctrl-C again to interrupt)', file=sys.stderr)
+        cancel.set()
+        source.cancel()
+    signal.signal(signal.SIGINT, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _counts(target) -> dict:

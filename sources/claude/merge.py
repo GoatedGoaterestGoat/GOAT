@@ -268,7 +268,9 @@ def run(source, turn, frontier, builder) -> Merge:
         reply = source.run_once(messages, prompt=instruction, system=SYSTEM_PROMPT, model=builder.model,
                                 effort=builder.effort, transport_retries=builder.transport_retries, timeout=TIMEOUT)
     except api.RunError as error:
-        raise MergeError(KINDS.get(error.kind, 'failed'), f'{error.kind}: {error}', retry_after=error.retry_after) from None
+        kind = KINDS.get(error.kind, 'failed')
+        said = str(error) if kind == error.kind else f'{error.kind}: {error}'  # the run's own kind, where it says more
+        raise MergeError(kind, said, retry_after=error.retry_after) from None
     if reply.stop == 'refusal':
         raise MergeError('refused', 'the model refused this merge')
     return parse(reply.text)

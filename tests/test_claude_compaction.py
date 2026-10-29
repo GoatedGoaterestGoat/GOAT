@@ -383,6 +383,41 @@ class TranscriptTest(Fixture):
         self.assertTrue(store.load_tree(turns[prompts[2]]))
         self.assertFalse(store.tree_path('p2').exists())
 
+    def test_moving_a_tree_to_its_new_id_never_replaces_one_a_builder_publishes_there(self):
+        """The reviewer's race (PR B, finding 4): a builder of the new ID may publish its tree while an old one is being
+        moved there; a move that holds only the old ID's lock then overwrites the newly paid tree with the stale one."""
+        model = compaction('engine.model')
+        store = Store(self.agent_dir)
+        leaves = [model.Leaf('asst_text', ('a',), 1, content={'text': 'a'}), model.Leaf('asst_text', ('b',), 1, content={'text': 'b'})]
+        old, fresh = model.Turn('old-id', None, leaves), model.Turn('new-id', None, [*leaves, model.Leaf('asst_text', ('c',), 1, content={'text': 'c'})])
+        source, target = store.tree_path('old-id'), store.tree_path('new-id')
+        replace, published = compaction('engine.store').os.replace, []
+
+        def moving(src, dst, *rest, **options):  # at the move: a builder of the new ID tries to publish now
+            if Path(src) == source and Path(dst) == target and not published:
+                held = store.turn_lock('new-id', 'a builder of the new ID')
+                published.append(held is not None)
+                if held is not None:
+                    with held:
+                        store.save_tree(fresh, model.Node(0, fresh.leaves, 'the newly paid summary', 2))
+            return replace(src, dst, *rest, **options)
+        store.save_tree(old, model.Node(0, leaves, 'the stale summary', 2))
+        with patch.object(compaction('engine.store').os, 'replace', side_effect=moving):
+            store.rekey({'old-id': 'new-id'})
+        self.assertEqual(published, [False])  # the move holds the new ID too: no builder publishes mid-move
+        self.assertFalse(source.exists())
+        # A builder already holding the new ID: the move waits for a later read, and the builder's tree stands.
+        store.save_tree(old, model.Node(0, leaves, 'the stale summary', 2))
+        target.unlink()
+        with store.turn_lock('new-id', 'a builder of the new ID'):
+            store.rekey({'old-id': 'new-id'})
+            self.assertTrue(source.exists())
+            self.assertFalse(target.exists())
+            store.save_tree(fresh, model.Node(0, fresh.leaves, 'the newly paid summary', 2))
+        store.rekey({'old-id': 'new-id'})
+        self.assertTrue(store.load_tree(fresh))
+        self.assertFalse(source.exists())
+
     def test_parallel_tool_calls_each_pair_with_their_result(self):
         """Claude links parallel tool results as branches (v1's reader lost them, baa41ec); each call must still
         pair with its own result into one leaf, or a summary loses its outputs."""

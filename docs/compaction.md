@@ -328,9 +328,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   ends, `/compact`), which inherited what its launch used, and a build started
   elsewhere fails with mv2's reason. The models and efforts are checked
   against those Claude takes (`harness.check`) before any run. A refused merge
-  is retried like any other failure (`turn_retries`), unchanged. mv2 keeps one
-  empty folder per agent under `~/.multiverse/runs/compaction/`, where its runs
-  for that agent go; nothing of a run stays in it. Earlier versions ran
+  is retried like any other failure (`turn_retries`), unchanged. Nothing of a
+  run stays: mv2 removes its folders under `~/.multiverse/runs/` afterwards.
+  Earlier versions ran
   `claude -p` themselves and could leave an empty folder per agent under
   `~/.claude/projects/`; those hold no files and can be deleted.
 - **History across compactions.** Claude keeps every row in the transcript and
@@ -351,8 +351,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   typed command Claude may have taken as a prompt, are turns of their own. A
   turn is keyed by its prompt row's ID (before mv2 read transcripts, by its
   `promptId`; the first read after the change moves each cached tree and
-  failure to its new ID, never over one already built, and not while an older
-  builder still writes it).
+  failure to its new ID, never over one already built, and not while a builder
+  of either ID is at work).
 - **A transcript missing part of the session.** When Claude's writes to the
   transcript fail for a while (permission denied, a full disk), it later stores
   a row whose parent it never stored, and the live session holds messages the

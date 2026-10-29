@@ -237,22 +237,28 @@ class Store:
         turn.root = root
 
     def rekey(self, moves: dict):
-        """Give trees and failures the IDs a harness's turns have now ({former ID: ID}), once: a tree is moved only
-        while no older builder holds its former ID, and never over one already built under the new ID."""
+        """Give trees and failures the IDs a harness's turns have now ({former ID: ID}), once. A tree is moved only
+        while it holds both IDs' locks, so no builder of either is active, and never over one already built under
+        the new ID: the check and the move happen under both, or a builder of the new ID could publish between
+        them and lose its tree to the stale one."""
         if self.gone:
             return
         for former, turn_id in moves.items():
             source, target = self.tree_path(former), self.tree_path(turn_id)
             if not source.exists():
                 continue
-            held = self.turn_lock(former, f'giving its tree the ID {turn_id}')
-            if held is None:  # an older builder is writing it under its former ID: the next read moves it
+            old = self.turn_lock(former, f'giving its tree the ID {turn_id}')
+            if old is None:  # an older builder is writing it under its former ID: the next read moves it
                 continue
-            with held:
-                if target.exists():
-                    source.unlink(missing_ok=True)
-                else:
-                    os.replace(source, target)
+            with old:
+                new = self.turn_lock(turn_id, f'taking the tree built as {former}')
+                if new is None:  # a builder is building it under its new ID: its tree stands, the next read drops this
+                    continue
+                with new:
+                    if target.exists():
+                        source.unlink(missing_ok=True)
+                    else:
+                        os.replace(source, target)
         failures = self.status().get('failures') or {}
         if any(former in failures for former in moves):
             with self._status() as status:

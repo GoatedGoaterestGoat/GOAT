@@ -13,13 +13,18 @@ for mv2:
   drops thinking whose preceding conversation changed). Its estimated size is
   kept as the turn's `omitted` tokens, for the size before compaction.
 
-- History crosses compactions. `/compact` keeps every earlier row in the same
-  file and adds a boundary row whose `logicalParentUuid` names the row before
-  it, so the walk from the newest row follows that link back. The rows a
-  compaction added (Claude's summary, rows our install wrote, the boundary
-  itself) are left out.
-- Display-only command turns are marked `dropped` instead of being cut out of
-  the rows, so compaction leaves them out wherever it looks. `/compact` and a
+- mv2 reads the transcript (plugin API 1.14, transcripts.read): its history
+  read gives the rows from the live tip back across every compaction, each
+  with its label (prompt, response, tool_result, command, compaction, ...).
+  Rows labelled compaction (Claude's summary, rows an install wrote, the
+  boundary itself) are left out, except Claude's summary when the history
+  starts there because what came before was never stored (RowPage.summary):
+  it is then a turn of its own, the only record of what came before.
+- Turns are mv2's: each row of a history read names its turn (Row.turn). A
+  prompt or command row starts one, a command takes its output, and every
+  other row joins the running prompt turn, or the preamble before the first.
+- Display-only command turns are marked `dropped`, so compaction leaves them
+  out wherever it looks, and their caveat rows are no part of the turn they join. `/compact` and a
   few more display commands join v1's `/context`, `/model` and `/effort`, and
   the plain "/compact" prompt row Claude 2.1 also stores is recognized.
 - The mod's `/multiverse inbox` and `/multiverse send` runs are conversation
@@ -34,9 +39,7 @@ for mv2:
   messages as prompts or queued commands, which are read as they are.
 """
 import json
-from pathlib import Path
 import re
-from typing import NamedTuple
 
 from ...engine.model import Leaf, Turn, estimate_tokens
 from . import images as image_tokens
@@ -49,6 +52,8 @@ SKIP_COMMANDS = frozenset({'/context', '/model', '/effort', '/compact', '/cost',
 COMMAND_NAME = re.compile(r'<command-name>(/[\w:-]+)</command-name>')
 COMMAND_ARGS = re.compile(r'<command-args>(.*?)</command-args>', re.DOTALL)
 COMMAND_OUTPUT = '<local-command-stdout>'
+# The meta row Claude stores with a command it ran locally: never conversation.
+CAVEAT = '<local-command-caveat>'
 # Commands whose runs are conversation, by subcommand: what /multiverse read from
 # the inbox and the messages it sent. Its other forms only display something.
 CONVERSATION = {'/multiverse': frozenset({'inbox', 'send'})}
@@ -60,112 +65,9 @@ EVICTABLE = frozenset({'Read', 'Bash', 'Grep', 'Glob', 'WebSearch', 'WebFetch', 
                        'NotebookEdit', 'BashOutput'})
 
 
-def read_rows(path) -> list[dict]:
-    """Every complete row of a transcript; a row still being written is left for later."""
-    rows = []
-    with Path(path).open(encoding='utf-8') as handle:
-        for line in handle:
-            if not line.endswith('\n'):
-                break
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return rows
-
-
 def is_boundary(row: dict) -> bool:
     return row.get('type') == 'system' and row.get('subtype') == 'compact_boundary'
 
-
-class History(NamedTuple):
-    """The current conversation's rows as `walk` found them.
-
-    `gap` is the parent the walk could not find: Claude stores a row naming a
-    parent it never stored when writing the transcript failed for a while
-    (permission denied, a full disk), so the rows before the gap are not part of
-    what was read. `summary` is the uuid of Claude's own compaction summary the
-    history starts from when the gap lies behind that compaction.
-    """
-    rows: list
-    gap: str | None = None
-    summary: str | None = None
-
-
-def chain(rows: list[dict]) -> list[dict]:
-    """The rows of the current conversation, oldest first, across every compaction (see `walk`)."""
-    return walk(rows).rows
-
-
-def walk(rows: list[dict], tip: str | None = None) -> History:
-    """The rows of the current conversation, oldest first, across every compaction.
-
-    The walk starts at `tip` when it is stored (the live session's newest
-    message), else at the newest leaf of the parent graph: an abandoned branch
-    of a rewound conversation is left out, except that right after a rewind,
-    before a new prompt, only the live session can say which branch is current.
-    It goes back through parent links and, at a compaction boundary, on to the
-    conversation before it.
-    Boundary rows are included so callers can tell what each compaction added.
-
-    A parent that is not stored is a gap (History.gap). Behind Claude's own
-    compaction a gap does not matter: Claude's summary stands for everything
-    before it, so the history starts there, with the rows Claude kept verbatim
-    after the summary, as Claude itself resumes the session.
-
-    Parallel tool calls branch: Claude links each result to its own call, and
-    only the last result stored continues the conversation. So the walk also
-    takes every block of each response it passes and every result answering
-    one of their calls (v1's walk left these out).
-    """
-    by_uuid, parented, order = {}, set(), {}
-    for index, row in enumerate(rows):
-        uuid = row.get('uuid')
-        if not uuid or row.get('isSidechain'):
-            continue
-        by_uuid[uuid], order[uuid] = row, index
-        for link in (row.get('parentUuid'), row.get('logicalParentUuid')):
-            if link:
-                parented.add(link)
-    tips = [uuid for uuid in by_uuid if uuid not in parented]
-    if not tips:
-        return History([])
-    summaries = {row['parentUuid']: row['uuid'] for row in by_uuid.values()
-                 if row.get('isCompactSummary') and row.get('parentUuid')}
-    current = tip if tip in by_uuid else max(tips, key=lambda uuid: (by_uuid[uuid].get('timestamp') or '', order[uuid]))
-    walked, seen, claude = [], set(), None  # claude: the oldest of Claude's own compactions passed
-    while current in by_uuid and current not in seen:
-        seen.add(current)
-        walked.append(current)
-        row = by_uuid[current]
-        if is_boundary(row):
-            if row['uuid'] in summaries:
-                claude = (len(walked), row)
-            current = row.get('logicalParentUuid')
-        else:
-            current = row.get('parentUuid')
-    gap = current or None  # a parent not stored, or a link back into the walk
-    position = dict(order)
-    summary = None
-    if gap and claude is not None:
-        count, boundary = claude
-        summary = summaries[boundary['uuid']]
-        kept = ((boundary.get('compactMetadata') or {}).get('preservedMessages') or {}).get('uuids') or []
-        kept = [uuid for uuid in kept if uuid in by_uuid]
-        seen = set(walked[:count]) | set(kept)
-        for index, uuid in enumerate(kept, 1):  # after the summary, as Claude delivers them
-            position[uuid] = order[summary] + index / (len(kept) + 1)
-        gap = None
-    responses = {_response(by_uuid[uuid]) for uuid in seen} - {None}
-    seen |= {uuid for uuid, row in by_uuid.items() if _response(row) in responses
-             and (summary is None or position[uuid] > position[summary] or uuid in seen)}
-    calls = {block.get('id') for uuid in seen for block in _blocks(by_uuid[uuid])
-             if by_uuid[uuid].get('type') == 'assistant' and block.get('type') == 'tool_use'} - {None}
-    seen |= {uuid for uuid, row in by_uuid.items() if row.get('type') == 'user' and any(
-        block.get('type') == 'tool_result' and block.get('tool_use_id') in calls for block in _blocks(row))}
-    return History([by_uuid[uuid] for uuid in sorted(seen, key=position.get)], gap, summary)
 
 
 def _response(row) -> str | None:
@@ -220,30 +122,6 @@ def _command(row) -> str | None:
 
 def _command_leaf(row, text: str) -> Leaf:
     return Leaf('user_text', (row['uuid'],), estimate_tokens(text), _preview(text, 'user'), {'text': text})
-
-
-def strip_command_rows(rows: list[dict]) -> list[dict]:
-    """Drop the rows of display-only commands stored outside any turn.
-
-    Some versions store a command as `system`/`local_command` rows followed by
-    meta user rows, all without a promptId, which would otherwise read as part
-    of the turn before. Commands stored as user rows under a promptId of their
-    own form a turn, which `turns` marks as dropped.
-    """
-    result, in_command = [], False
-    for row in rows:
-        if row.get('type') == 'system' and row.get('subtype') == 'local_command':
-            text = row.get('content') if isinstance(row.get('content'), str) else ''
-            if COMMAND_NAME.search(text):
-                in_command = display_only(*_invocation(text))
-            if in_command:
-                continue
-        elif in_command and row.get('type') == 'user' and row.get('isMeta'):
-            continue
-        elif row.get('type') != 'system':
-            in_command = False
-        result.append(row)
-    return result
 
 
 def _preview(text: str, kind: str, limit: int = 120) -> str:
@@ -426,101 +304,96 @@ def discount_evictable(leaves: list[Leaf]) -> None:
             leaf.weight = 0
 
 
-def _starts_turn(row, last_prompt) -> bool:
-    """A real prompt starts a turn: Claude gives each a new promptId, inherited by its rows."""
-    if row.get('type') != 'user' or not row.get('promptId') or row.get('promptId') == last_prompt:
-        return False
-    content = (row.get('message') or {}).get('content')
-    return isinstance(content, str) or (isinstance(content, list) and any(
-        isinstance(block, dict) and block.get('type') in ('text', 'image') for block in content))
-
-
-def turns(rows: list[dict], added: set[str], history: History | None = None) -> list[Turn]:
-    """The conversation's turns, oldest first, without rows any compaction added.
-
-    `added` are the rows our installs wrote (from their records); Claude's own
-    compaction summaries carry `isCompactSummary`, and are left out too, except
-    the one a history starts from (History.summary): it is a turn of its own,
-    its text the prompt, kept verbatim like every prompt. A display-only
-    command's turn is marked dropped. `history` is `walk(rows)` when the caller
-    already has it.
-    """
-    history = history or walk(rows)
-    path = [row for row in history.rows if not is_boundary(row) and row['uuid'] not in added
-            and (not row.get('isCompactSummary') or row['uuid'] == history.summary)]
-    path = strip_command_rows(path)
-    estimates = thinking_estimates(path)
-    commands = {}
-    for row in path:
-        command = row.get('type') == 'user' and row.get('promptId') and _command(row)
-        if command:
-            commands.setdefault(row['promptId'], command)
-    result, current, orphans, last_prompt = [], None, [], None
-    omitted = 0  # thinking before the first prompt
-    output = False  # the next command output belongs to the command turn just started
-    for row in path:
-        if row.get('type') == 'system' and row.get('subtype') == 'local_command':
-            text = row.get('content') if isinstance(row.get('content'), str) else ''
-            found = _invocation(text) if COMMAND_NAME.search(text) else None
-            if found is not None and conversation_command(*found):
-                # A /multiverse run that is conversation: a turn of its own, its output the leaf.
-                if current is not None:
-                    result.append(current)
-                current = Turn(row['uuid'], _command_leaf(row, text), [*orphans], omitted=omitted)
-                orphans, omitted, output = [], 0, True
-            elif output and COMMAND_OUTPUT in text:
-                current.leaves.append(_command_leaf(row, text))
-                output = False
-            else:
-                output = False
-            continue
-        output = False
-        leaf = classify(row)
-        if row['uuid'] in estimates:
-            if current is None:
-                omitted += estimates[row['uuid']]
-            else:
-                current.omitted += estimates[row['uuid']]
-        if row['uuid'] == history.summary:
-            if current is not None:
-                result.append(current)
-            last_prompt = row.get('promptId') or last_prompt
-            current = Turn(row['uuid'], leaf, [], omitted=omitted)
-            current.leaves.extend(orphans)
-            orphans, omitted = [], 0
-            continue
-        if _starts_turn(row, last_prompt):
-            if current is not None:
-                result.append(current)
-            last_prompt = row['promptId']
-            current = Turn(row['promptId'], leaf, [], omitted=omitted)
-            current.leaves.extend(orphans)
-            orphans, omitted = [], 0
-            continue
-        if leaf is None:
-            continue
-        if current is None:
-            orphans.append(leaf)
-        else:
-            current.leaves.append(leaf)
-    if current is not None:
-        result.append(current)
-    elif orphans or omitted:
-        result.append(Turn('turn-0', None, orphans, omitted=omitted))
-    for turn in result:
-        turn.leaves = pair_tools(turn.leaves)
-        discount_evictable(turn.leaves)
-        if turn.id in commands:
-            turn.dropped = f'the display-only command {commands[turn.id]}'
+def groups(rows, kinds) -> list[tuple[str, str, list]]:
+    """mv2's turns over a history read (api.Row, in history order) as (id, kind, rows), in the order each starts:
+    each row names its turn (Row.turn, API 1.14). Turns interleave (a row after a mid-turn command goes back to the
+    prompt turn), so rows are gathered by that name, never sliced. `kinds` is each turn's kind from mv2's turn
+    list; a turn newer than that list (stored between the two reads) takes the label of its first row."""
+    result, by_id = [], {}
+    for row in rows:
+        turn_id = row.turn or 'preamble'
+        group = by_id.get(turn_id)
+        if group is None:
+            kind = kinds.get(turn_id) or ('preamble' if turn_id == 'preamble' else
+                                          'command' if row.label == 'command' else 'prompt')
+            group = by_id[turn_id] = (turn_id, kind, [])
+            result.append(group)
+        group[2].append(row)
     return result
 
 
-def unrecorded_boundaries(rows: list[dict], recorded: set[str]) -> list[dict]:
+def _content(row) -> bool:
+    """Whether a row of a prompt turn holds conversation: not what a compaction added, a command's row or its
+    caveat, nor a row without content (system rows, attachments other than a queued prompt are classified out)."""
+    if row.data is None or row.label in ('compaction', 'command', 'command_output', 'meta'):
+        return False
+    return not (row.label == 'injected' and _text_blob(row.data).lstrip().startswith(CAVEAT))
+
+
+def _turn(turn_id, prompt, rest) -> Turn:
+    """A prompt turn (or the preamble, or Claude's summary): its prompt row's leaf, then its content's leaves."""
+    content = [row for row in rest if _content(row)]
+    estimates = thinking_estimates([row.data for row in ([prompt] if prompt is not None else []) + content])
+    leaves = [leaf for leaf in (classify(row.data) for row in content) if leaf is not None]
+    turn = Turn(turn_id, classify(prompt.data) if prompt is not None and prompt.data is not None else None,
+                pair_tools(leaves), omitted=sum(estimates.values()))
+    discount_evictable(turn.leaves)
+    return turn
+
+
+def _command_turn(turn_id, members) -> Turn:
+    """A command's run. A /multiverse inbox or send run is a turn of its own, its command row the prompt and its
+    recorded output the leaves. A display-only command (/compact, /context, ...), and any command Claude ran
+    locally (a system row), is dropped. A command typed as a user row that is neither ("/rename better") stays a
+    turn: Claude may have taken it as a prompt."""
+    first = members[0]
+    text = _text_blob(first.data or {})
+    found = _invocation(text) or ('', '')
+    local = first.kind.startswith('system')
+    if not conversation_command(*found) and (display_only(*found) or local):
+        turn = Turn(turn_id, None, [])
+        named = found[0] if found[0] in SKIP_COMMANDS or found[0] not in CONVERSATION else ' '.join(part for part in found if part)
+        turn.dropped = f'the display-only command {named or "(unnamed)"}'
+        return turn
+    # Its output, without caveats or another command's rows (Claude 2.1.287 stored a /compact typed next under the
+    # same promptId, which mv2 then labels this command's output).
+    outputs = [row for row in members[1:] if row.label == 'command_output' and row.data is not None
+               and not _text_blob(row.data).lstrip().startswith((CAVEAT, '<command-name>'))]
+    if not conversation_command(*found):  # typed, and maybe a prompt: read as one
+        return _turn(turn_id, first, outputs)
+    return Turn(turn_id, _command_leaf(first.data, text) if first.data is not None else None,
+                [_command_leaf(row.data, _text_blob(row.data)) for row in outputs])
+
+
+def turns(rows, summary=None, kinds=None) -> list[Turn]:
+    """The conversation's turns, oldest first, from mv2's history read (api.Row in history order), without the rows
+    any compaction added. `summary` is RowPage.summary: Claude's own summary the history starts from because what
+    came before it was never stored; it is then a turn of its own, its text the prompt, kept verbatim. `kinds` maps
+    mv2's turn IDs to their kind (prompt, command, preamble)."""
+    result = []
+    for turn_id, kind, members in groups(rows, kinds or {}):
+        if kind == 'command':
+            result.append(_command_turn(turn_id, members))
+            continue
+        if kind == 'preamble':
+            at = next((n for n, row in enumerate(members) if summary is not None and row.ref == summary), None)
+            if at is not None:
+                if members[:at]:
+                    result.append(_turn('preamble', None, members[:at]))
+                result.append(_turn(summary, members[at], members[at + 1:]))
+            else:
+                result.append(_turn('preamble', None, members))
+            continue
+        result.append(_turn(turn_id, members[0], members[1:]))
+    return [turn for turn in result if turn.prompt is not None or turn.leaves or turn.omitted or turn.dropped]
+
+
+def unrecorded_boundaries(path: list[dict], recorded: set[str]) -> list[dict]:
     """Our compaction boundaries with no install record, each with the user and assistant rows after it.
 
-    Claude's own boundaries are followed by its summary (or record kept rows).
+    `path` is the history as stored rows, in history order. Claude's own boundaries are followed by its summary
+    (or record kept rows).
     """
-    path = chain(rows)
     found = []
     for index, row in enumerate(path):
         if is_boundary(row) and row['uuid'] not in recorded:

@@ -309,7 +309,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   in progress never counts, nor one whose last rows are still being written.
   A turn of one leaf is its own tree; one with none needs none. "trees N/M"
   means the same in `mv2 compaction AGENT` (`trees`, `turns`) and on the
-  dashboard's compaction screens. It is learned when the session starts, when a
+  dashboard's compaction screens. Whether a turn is complete is mv2's (its turns'
+  `finished`). It is learned when the session starts, when a
   turn ends (again once its rows are stored), every 15 s while a builder runs,
   after each `/compact` and by `mv2 compaction AGENT` (the plugin's `status`
   helper action). A running `/compact` shows its progress in the same slot.
@@ -349,10 +350,24 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   unchanged.
 - **History across compactions.** Claude keeps every row in the transcript and
   links each boundary to the conversation before it, so later compactions read
-  the whole conversation as it was. The conversation ends at the live
-  session's newest message, so right after a rewind, before a new prompt, the
-  branch rewound away is not read back. The rows an install added are told apart by
-  counting them after its boundary, against the install's payload.
+  the whole conversation as it was. GOAT reads it through mv2 (plugin API
+  1.14): mv2's history read follows those links back from the live session's
+  newest message, so right after a rewind, before a new prompt, the branch
+  rewound away is not read back, and labels every row. Rows labelled
+  compaction (the boundary, Claude's summary, every row an install wrote) are
+  left out; each install's record (`installed.jsonl`) is still matched from
+  the rows after its boundary, for the dashboard's estimate.
+- **Turns.** Turns are mv2's: a prompt or a command row starts one, a command
+  takes its own output, and every other row joins the running prompt turn (or
+  the preamble before the first). So a reply after a mid-turn command, or a
+  meta message Claude answers (a task notice), belongs to the prompt turn it
+  happened in. Display-only commands (`/compact`, `/context`, a command Claude
+  ran locally) are dropped turns; `/multiverse inbox` and `send` runs, and a
+  typed command Claude may have taken as a prompt, are turns of their own. A
+  turn is keyed by its prompt row's ID (before mv2 read transcripts, by its
+  `promptId`; the first read after the change moves each cached tree and
+  failure to its new ID, never over one already built, and not while an older
+  builder still writes it).
 - **A transcript missing part of the session.** When Claude's writes to the
   transcript fail for a while (permission denied, a full disk), it later stores
   a row whose parent it never stored, and the live session holds messages the
@@ -369,20 +384,13 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   before the gap: later compactions start from that summary and the rows Claude
   kept, as Claude resumes the session itself, so they are tree compactions
   again.
-- **Finding the transcript.** The reader searches every folder under
-  `projects/` in the Claude home the agent's launches use (as mv2 recorded it,
-  not the dashboard's or the plugin host's; without a record, as the agent's
-  own session inherited it) for the session's file and takes the
-  newest copy, since a resume
-  from another directory leaves one in each folder. Claude writes the newest
-  copy under the folder named after the agent's current workspace, so a folder
-  that can't be read stops compaction only when its name could be that one's:
-  the workspace's name or its real path's, or that followed by `-` (Claude's own
-  worktrees, names over 200 characters). So does a dangling or looping link in
-  that folder's place, or the folder disappearing before it was looked at; a
-  link to a real folder is searched through it. Other unreadable folders, such
-  as another user's scratch folder or one left by `sudo claude`, are passed
-  over.
+- **Finding the transcript.** mv2 finds it, in the Claude home the agent's
+  launches use (as mv2 recorded it, not the dashboard's or the plugin host's;
+  without a record, only inside the agent's own session, as it inherited it).
+  When mv2 can't tell where it is or what it holds (a folder that could hold
+  it can't be read, say), the read fails and so does that compaction, with
+  mv2's reason ("Claude's transcript can't be read: ..."); a row too large for
+  mv2 to read (over 16 MiB) stops it too, since its turn can't be told whole.
 
 ### Limits
 

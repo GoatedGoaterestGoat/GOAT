@@ -236,6 +236,32 @@ class Store:
         write(self.tree_path(turn.id), tree_record(turn, root, built_at=now(), **meta))
         turn.root = root
 
+    def rekey(self, moves: dict):
+        """Give trees and failures the IDs a harness's turns have now ({former ID: ID}), once: a tree is moved only
+        while no older builder holds its former ID, and never over one already built under the new ID."""
+        if self.gone:
+            return
+        for former, turn_id in moves.items():
+            source, target = self.tree_path(former), self.tree_path(turn_id)
+            if not source.exists():
+                continue
+            held = self.turn_lock(former, f'giving its tree the ID {turn_id}')
+            if held is None:  # an older builder is writing it under its former ID: the next read moves it
+                continue
+            with held:
+                if target.exists():
+                    source.unlink(missing_ok=True)
+                else:
+                    os.replace(source, target)
+        failures = self.status().get('failures') or {}
+        if any(former in failures for former in moves):
+            with self._status() as status:
+                kept = status.setdefault('failures', {})
+                for former, turn_id in moves.items():
+                    if former in kept:
+                        moved = kept.pop(former)
+                        kept.setdefault(turn_id, moved)
+
     def tree_count(self) -> int:
         return len(list(self.trees.glob('*.json'))) if self.trees.is_dir() else 0
 

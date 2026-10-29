@@ -51,12 +51,13 @@ def state(root, harness, family, loaded=None):
     return settings, None
 
 
-def source(harness, session):
-    """The compaction source for this exact session (api.HarnessInfo, api.SessionInfo), or CompactionError."""
+def source(harness, session, agent=None):
+    """The compaction source for this exact session (api.HarnessInfo, api.SessionInfo, and the api.Agent that
+    reads its transcript), or CompactionError."""
     module, name = _module(harness.family)
     if module is None:
         raise pipeline.CompactionError(f'The {session.harness} harness does not support compaction')
-    return getattr(module, name)(harness, session)
+    return getattr(module, name)(harness, session, agent)
 
 
 # How each harness family with a compaction source is named to a person.
@@ -79,4 +80,4 @@ def open_agent(root, reference):
     if _module(harness.family)[0] is None:
         raise ValueError(unsupported(agent.name, agent.harness))
     session = agent.session()
-    return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, source(harness, session))
+    return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, source(harness, session, agent))

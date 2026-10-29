@@ -1,9 +1,11 @@
 """Claude's implementation of the compaction protocol (multiverse.compaction.protocol).
 
-- turns()   reads the session's transcript under Claude's `projects` directory
-            across every compaction, leaving out rows a compaction added.
-- completed() takes the mod's turn-end marker: when the turn ended, in
-            milliseconds.
+- turns()   reads the agent's transcript through mv2 (plugin API 1.14: its
+            history read and labels, across every compaction), leaving out
+            rows a compaction added.
+- completed() is mv2's: a turn has ended once Claude stored its end (or a
+            later turn). The mod's turn-end marker (when the turn ended, in
+            milliseconds) only says which turns `storing()` waits for.
 - merge()   runs one merge step through `claude -p` over a synthetic session.
 - render()  builds the messages the multiverse mod's `session.compact` hook returns.
 Which rows an install added is read back from the transcript: Claude writes
@@ -17,10 +19,11 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import threading
 import unicodedata
+
+from multiverse.plugins import api
 
 from ...engine.pipeline import CompactionError, HandOver
 from ...engine.protocol import MergeError
@@ -41,6 +44,9 @@ def _moment(text) -> datetime | None:
 class TranscriptError(CompactionError, ValueError):
     pass
 
+
+# Page sizes for mv2's transcript reads: its largest.
+TURNS_PER_PAGE, ROWS_PER_PAGE, PAGE_BYTES = 500, 2000, 16 << 20
 
 # Claude Code's --effort levels.
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
@@ -70,7 +76,8 @@ def project_key(path: str) -> str:
     """Claude's name for the project folder of a directory: the path NFC-normalized, each UTF-16 code unit that is
     not an ASCII letter or digit replaced by "-", as Claude (Bun) does, so a character outside the BMP gives "--".
 
-    Claude cuts a name longer than 200 to its first 200 plus "-" and a hash we cannot compute (see could_hold)."""
+    Claude cuts a name longer than 200 to its first 200, "-" and a hash of the path (a 31-multiplier hash of its UTF-16
+    code units, in base 36; GOAT issue #1), so a merge runs where its name stays under 200 and needs no hash."""
     units = unicodedata.normalize('NFC', path).encode('utf-16-le')
     key = []
     for index in range(0, len(units), 2):
@@ -79,39 +86,24 @@ def project_key(path: str) -> str:
     return ''.join(key)
 
 
-def could_hold(name: str, workspace: str | None) -> bool:
-    """Whether a project folder called `name` could hold a session launched in `workspace`.
-
-    Names are lossy and matched loosely, so an unrelated folder sometimes counts (a sibling `<W>-old`) but this
-    session's never fails to: the name of the workspace, or of its real path, ignoring case; or a name starting
-    with it plus "-" (Claude's own worktrees under the workspace, and the hashed form of a name over 200). With no
-    absolute workspace recorded, every folder could. The Claude adapter applies the same rule (mv2's could_hold)."""
-    if not (isinstance(workspace, str) and os.path.isabs(workspace)):
-        return True
-    folded = name.casefold()
-    for path in {workspace, os.path.realpath(workspace)}:
-        prefix = project_key(path)[:200].casefold()
-        if folded == prefix or folded.startswith(prefix + '-'):
-            return True
-    return False
-
-
 class ClaudeCompaction:
     harness = 'claude'
     keeps_images = False  # render() builds every message, and a built message holds only text
     builder_defaults = BUILDER_DEFAULTS
     check_builder = staticmethod(check_builder)
 
-    def __init__(self, harness, session):
-        """`harness` is the agent's api.HarnessInfo, `session` its api.SessionInfo."""
+    def __init__(self, harness, session, agent=None):
+        """`harness` is the agent's api.HarnessInfo, `session` its api.SessionInfo, `agent` its api.Agent (what
+        reads its transcript)."""
         if not session.native_id:
             raise TranscriptError('No Claude session ID recorded for this agent')
-        self.harness_info, self.session = harness, session
+        self.harness_info, self.session, self.agent = harness, session, agent
         self.agent_dir = Path(session.directory)
         self.store = Store(self.agent_dir)
         self.rows_by_uuid: dict[str, dict] = {}
         self.order: list[str] = []
-        self.turn_ends: list[datetime] = []  # when Claude stored each main-loop turn's end (its turn_duration row)
+        self.ends: dict[str, tuple] = {}  # turn ID: (mv2's Turn.finished, when it started)
+        self.gap = self.summary = None
         self._processes: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
         self._cancelled = False
@@ -152,49 +144,6 @@ class ClaudeCompaction:
             raise TranscriptError("this agent's CLAUDE_CONFIG_DIR is relative and mv2 has no record of the directory "
                                   'it was set from')
         return Path(os.path.normpath(os.path.join(workspace, inherited)))
-
-    def transcript_path(self) -> Path:
-        """The session's transcript: `projects/*/<native id>.jsonl`, the newest copy when a resume from another
-        directory left one in each project folder.
-
-        It lists the folders itself: glob skips a folder it cannot search without saying so, which would read as
-        "no transcript yet", or as an older copy, a history missing its latest turns. A folder that cannot be
-        searched is TranscriptError ("can't be read") when it could be this session's (`could_hold`): Claude writes
-        the newest copy under the current workspace's folder. So is a dangling or looping link in such a folder's
-        place, or such a folder gone before it was typed or searched (as mv2's own finder, eeadbce and 4010f67); a
-        link to a real folder is searched through it. A folder named after another directory can hold only someone else's session, or an
-        older copy, so it is passed over."""
-        projects = self.claude_home() / 'projects'
-        name = f'{self.session.native_id}.jsonl'
-        try:
-            entries = list(os.scandir(projects))
-        except FileNotFoundError:
-            entries = []
-        except OSError as error:
-            raise TranscriptError(f"{projects} can't be read, so this session's transcript cannot be found") from error
-        found = []
-        for entry in entries:
-            candidate = Path(entry.path) / name
-            holds = could_hold(entry.name, self.session.workspace)
-            unreadable = f"{entry.path} can't be read, and it may hold this session's newest transcript"
-            try:
-                # A folder that could hold the session is typed by a fresh stat through any link: DirEntry's answer
-                # is false for a dangling link, and, from a listing that gives no types, for a folder gone before
-                # its type was looked up. The stat raises for both, and for a looping link.
-                is_dir = stat.S_ISDIR(os.stat(entry.path).st_mode) if holds else entry.is_dir()
-                if not is_dir:
-                    continue
-                found.append((candidate.stat().st_mtime, candidate))
-            except FileNotFoundError as error:
-                if holds and not os.path.isdir(entry.path):  # the folder itself is gone: a dangling link, or removed
-                    raise TranscriptError(unreadable) from error
-                continue
-            except OSError as error:
-                if holds:
-                    raise TranscriptError(unreadable) from error
-        if not found:
-            raise TranscriptError(f'Claude has not written a transcript for session {self.session.native_id} yet')
-        return max(found)[1]
 
     def merge_storage(self) -> dict | None:
         """The Claude storage variables a merge replays (merge.environment): mv2's record of the agent's launches.
@@ -287,26 +236,71 @@ class ClaudeCompaction:
     def session_id(self):
         return self.session.native_id
 
+    def _read(self, tip):
+        """mv2's turns and history rows (api.Turn, api.Row with bodies) from `tip`, and the first turn page."""
+        if self.agent is None:
+            raise TranscriptError('This agent has no transcript reader')
+        for attempt in (1, 2):
+            try:
+                first, found, after = None, [], None
+                while True:
+                    page = self.agent.transcript_turns(after=after, limit=TURNS_PER_PAGE, tip=tip)
+                    first = first or page
+                    found += page.turns
+                    if page.at_end or not page.turns:
+                        break
+                    after = page.next
+                rows = list(self.agent.iter_transcript_rows(history=True, tip=tip, limit=ROWS_PER_PAGE,
+                                                            max_bytes=PAGE_BYTES))
+                return first, found, rows
+            except api.TranscriptChanged:
+                if attempt == 2:
+                    raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
+            except api.TranscriptUnavailable as error:
+                raise TranscriptError(f"Claude's transcript can't be read: {error}") from None
+
     def turns(self, live=None):
-        rows = transcript.read_rows(self.transcript_path())
+        """The conversation's turns from mv2's history read: from the live session's newest message (the last
+        handle session.compact offers) when given, else from the newest row."""
+        handles = [entry.get('handle') for entry in live or [] if isinstance(entry, dict) and entry.get('handle')]
+        tip = handles[-1] if handles else None
+        page, found, rows = self._read(tip)
+        unreadable = [row.ref for row in rows if row.data is None and row.label not in ('meta', 'compaction')]
+        if unreadable:  # mv2 leaves out a body over 16 MiB: the turn it belongs to can't be told whole
+            raise TranscriptError(f"Claude's transcript has a row too large to read ({unreadable[0]}), so its turn "
+                                  'cannot be compacted')
+        if tip is not None and page.tip != tip:
+            self.store.log(f'read the history from its newest row: the live tip {tip} is not stored')
+        self.gap = page.gap
+        self.rows_by_uuid = {row.ref: row.data for row in rows if row.ref and row.data is not None}
+        self.order = [row.ref for row in rows if row.ref]
         records = self.store.installed()
-        records += self._record_installs(rows, records)
-        added = {row['uuid'] for record in records for row in record.get('rows', [])}
-        self.rows_by_uuid = {row['uuid']: row for row in rows if row.get('uuid')}
-        handles = {entry.get('handle') for entry in live or [] if isinstance(entry, dict)}
-        newest = max((index for index, row in enumerate(rows) if row.get('uuid') in handles), default=None)
-        history = transcript.walk(rows, rows[newest]['uuid'] if newest is not None else None)
-        self.gap = history.gap
-        self.order = [row['uuid'] for row in history.rows if row.get('uuid')]
-        self.turn_ends = sorted(filter(None, (_moment(row.get('timestamp')) for row in rows
-                                               if row.get('type') == 'system' and row.get('subtype') == 'turn_duration')))
-        return transcript.turns(rows, added, history)
+        self._record_installs([row.data for row in rows if row.data is not None], records)
+        self.summary = page.summary
+        result = transcript.turns(rows, self.summary, {turn.id: turn.kind for turn in found})
+        self.ends = {turn.id: (turn.finished, _moment(turn.at)) for turn in found}
+        self._rekey(result)
+        return result
+
+    def _rekey(self, turns):
+        """Move trees and failures from the IDs GOAT gave turns before mv2 read its transcripts (a prompt turn's
+        promptId; 'turn-0' for rows before the first prompt) to mv2's (its prompt row's uuid; 'preamble')."""
+        moves = {}
+        for turn in turns:
+            if turn.id == 'preamble':
+                moves['turn-0'] = turn.id
+            elif turn.prompt is not None and turn.prompt.refs:
+                former = (self.rows_by_uuid.get(turn.prompt.refs[0]) or {}).get('promptId')
+                if former and former != turn.id:
+                    moves[former] = turn.id
+        if moves:
+            self.store.rekey(moves)
 
     def verify(self, offered):
         """HandOver when Claude's transcript does not cover the live session: a row whose parent it never
         stored (its writes failed for a while), or a message the session.compact hook offers that the
         transcript's conversation does not hold."""
-        if getattr(self, 'gap', None):
+        if self.gap:
             raise HandOver("Claude's transcript is missing part of this conversation (a row it never stored, as "
                            'when its writes failed)', session=self.session.native_id)
         walked = set(self.order)
@@ -316,47 +310,35 @@ class ClaudeCompaction:
             raise HandOver(f"Claude's transcript is missing {len(missing)} of this session's messages (as when its "
                            'writes failed)', session=self.session.native_id)
 
-    def _started(self, turn) -> datetime | None:
-        row = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt and turn.prompt.refs else {}
-        return _moment(row.get('timestamp'))
+    def _finished(self, turn) -> bool:
+        """Whether Claude has stored the whole turn: mv2's Turn.finished (its end row, or a later turn stored; a
+        command once its output is). Turns mv2 doesn't group (the preamble, Claude's summary) are history."""
+        if turn.id in self.ends:
+            return self.ends[turn.id][0] is True
+        return turn.id in ('preamble', self.summary)  # else stored after the turn list was read: still running
 
     def _ended(self, turns, marker):
-        """The turns the marker says have ended: those whose prompt was stored before the turn end it gives;
-        without a marker, all but the newest, which may still be running."""
+        """The turns the marker says have ended: those started before the turn end it gives; without a marker,
+        all but the newest, which may still be running."""
         try:
             ended = datetime.fromtimestamp(int(marker) / 1000, timezone.utc)
         except (TypeError, ValueError, OverflowError):
             return turns[:-1]
         found = []
         for turn in turns:
-            started = self._started(turn)
+            started = self.ends.get(turn.id, (None, None))[1]
             if started is not None and started > ended:
                 break
             found.append(turn)
         return found
 
-    def _stored(self, turns, index) -> bool:
-        """Whether Claude has stored the whole of turns[index]. It writes a turn's last rows (its final reply, its
-        turn_duration row) only after the turn-end hooks ran, so a turn just ended can still look short. A turn
-        is whole once a later turn or its own turn_duration row is in the transcript; a command's run (a
-        /multiverse inbox or send turn) once it has its output."""
-        turn = turns[index]
-        if index + 1 < len(turns) or turn.prompt is None:
-            return True
-        prompt = self.rows_by_uuid.get(turn.prompt.refs[0], {}) if turn.prompt.refs else {}
-        if prompt.get('type') == 'system':
-            return bool(turn.leaves)
-        started = self._started(turn)
-        return started is not None and any(end >= started for end in self.turn_ends)
-
     def completed(self, turns, marker):
-        """The turns the marker says have ended (see _ended) that Claude has stored in full (see _stored)."""
-        ended = self._ended(turns, marker)
-        return [turn for index, turn in enumerate(ended) if self._stored(turns, index)]
+        """The turns Claude has stored in full (see _finished)."""
+        return [turn for turn in turns if self._finished(turn)]
 
     def storing(self, turns, marker):
         """Whether a turn the marker says has ended is still being written to the transcript."""
-        return len(self.completed(turns, marker)) < len(self._ended(turns, marker))
+        return any(not self._finished(turn) for turn in self._ended(turns, marker))
 
     def merge(self, turn, frontier, builder):
         return merging.run(self, turn, frontier, builder)
@@ -366,24 +348,25 @@ class ClaudeCompaction:
 
     # Recovery ------------------------------------------------------------------
 
-    def _record_installs(self, rows, records) -> list[dict]:
-        """Records of our installs not yet recorded, read from the transcript.
+    def _record_installs(self, path, records) -> list[dict]:
+        """Records of our installs not yet recorded, read from the history (`path`, stored rows in history order).
 
         An install saves its payload, then Claude writes a boundary and one row
         per message: the newest payload saved before the boundary says how many
-        rows follow it and what each stands for. Without one, the history cannot
-        be told apart from what the install added, and reading stops.
+        rows follow it and what each stands for. mv2 labels those rows
+        compaction either way, so a boundary with no payload to match is only
+        logged.
         """
         recorded = {record.get('boundary') for record in records}
         used = {record.get('install') for record in records}
         recovered = []
-        for found in transcript.unrecorded_boundaries(rows, recorded):
+        for found in transcript.unrecorded_boundaries(path, recorded):
             boundary = found['boundary']
             payload = self._payload_before(boundary.get('timestamp') or '', used)
             if payload is None or len(found['after']) < payload.get('count', 0) or not payload.get('count'):
-                raise TranscriptError(
-                    f'A compaction at {boundary.get("timestamp")} (row {boundary["uuid"]}) has no record of the '
-                    'rows it added, so the conversation before it cannot be told apart from them')
+                self.store.log(f'no install record matches the compaction at {boundary.get("timestamp")} '
+                               f'(row {boundary["uuid"]})')
+                continue
             entries = [{'uuid': row['uuid'], 'stands_for': source.get('stands_for')}
                        for row, source in zip(found['after'][:payload['count']], payload.get('sources') or [])]
             record = {'install': payload['install_id'], 'boundary': boundary['uuid'], 'rows': entries}

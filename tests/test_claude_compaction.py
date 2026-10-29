@@ -23,7 +23,7 @@ Leaf, Node = compaction('engine.model').Leaf, compaction('engine.model').Node
 MergeError = compaction('engine.protocol').MergeError
 Store = compaction('engine.store').Store
 ClaudeCompaction, TranscriptError = compaction('sources.claude').ClaudeCompaction, compaction('sources.claude').TranscriptError
-project_key, could_hold = compaction('sources.claude').project_key, compaction('sources.claude').could_hold
+project_key = compaction('sources.claude').project_key
 merge, render, transcript = (compaction(f'sources.claude.{name}') for name in ('merge', 'render', 'transcript'))
 
 START = datetime(2026, 9, 1, tzinfo=timezone.utc)
@@ -94,6 +94,11 @@ class Rows:
         return row
 
     def user(self, text, prompt, **fields):
+        """A user row; a plain prompt carries the origin Claude stores with each message it sends the model (what
+        tells mv2 a prompt from what a compaction stored), a command, caveat or meta row none."""
+        if isinstance(text, str) and not text.startswith(('<', '/')) and not fields.get('isMeta') \
+                and not fields.get('isCompactSummary') and prompt:
+            fields.setdefault('origin', {'kind': 'human'})
         return self.add('user', prompt, message={'role': 'user', 'content': text}, **fields)
 
     def assistant(self, message_id, block, output=0, **fields):
@@ -139,7 +144,7 @@ def conversation():
     ids['answer5'] = r.assistant('m6', {'type': 'text', 'text': 'four'}, 5)
     r.clock += timedelta(seconds=5)
     ids['ours'] = r.boundary()
-    ids['built'] = r.user('First task', 'p6')
+    ids['built'] = r.user('First task', 'p6', origin=None)  # a row our install wrote: Claude gives it no origin
     r.add('attachment', attachment={'type': 'deferred_tools_delta', 'addedNames': ['X']})
     ids['copy'] = r.assistant('m6', {'type': 'text', 'text': 'four'}, 0)
     r.command('/compact', 'p6')
@@ -182,10 +187,16 @@ class Fixture(BaseTest):
         """The Claude source as the plugin builds it: the harness and the session as the API describes them."""
         from multiverse.plugins import api
         mv = compaction('support').MV  # as support.open_agent asks: for this agent (its own home and storage)
-        harness = mv.harness_info(self.root, 'claude', agent=mv.universe(self.root).agent(self.agent_dir.name))
+        agent = mv.universe(self.root).agent(self.agent_dir.name)
+        harness = mv.harness_info(self.root, 'claude', agent=agent)
         session = api.SessionInfo(self.root, self.agent_dir.name, 'claude', 'claude', self.session_id,
                                   workspace=str(self.work))
-        return ClaudeCompaction(harness, session)
+        return ClaudeCompaction(harness, session, agent)
+
+    def read(self, rows):
+        """The turns of a transcript of `rows`, read as the plugin reads it: through mv2."""
+        self.write_transcript(rows)
+        return self.source().turns()
 
     def save_payload(self, created, count, sources):
         store = Store(self.agent_dir)
@@ -202,13 +213,15 @@ class Fixture(BaseTest):
 
 class TranscriptTest(Fixture):
     def test_history_crosses_both_compactions_without_their_rows(self):
-        """History is read across Claude's compactions and ours, leaving out the rows our install added, and stops
-        when an install has no record of them; misreading either loses turns or feeds our summary back as the
-        conversation."""
+        """History is read across Claude's compactions and ours, leaving out every row a compaction added, recorded
+        or not, and an install found later still gets its record; misreading either loses turns or feeds our
+        summary back as the conversation."""
         r, ids = conversation()
         self.write_transcript(r.rows)
-        with self.assertRaisesRegex(TranscriptError, 'no record of the rows it added'):
-            self.source().turns()  # our boundary, with no payload saved: its rows cannot be told from the conversation
+        # mv2 labels the rows after our boundary compaction, so they are left out even with no record of them.
+        self.assertEqual([t.prompt.content['text'] for t in self.source().turns() if not t.dropped],
+                         ['First task', 'Second', 'Third', 'Fourth', 'Fifth'])
+        self.assertEqual(Store(self.agent_dir).installed(), [])
         install = self.save_payload(ids['built']['timestamp'].replace('+00:00', '+00:00'), 2,
                                     [{'stands_for': None}, {'stands_for': ids['answer5']['uuid']}])
         # The payload must predate its boundary.
@@ -235,170 +248,37 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(source.turns()), 7)
         self.assertEqual(len(Store(self.agent_dir).installed()), 1)
 
-    def test_a_folder_that_could_hold_the_session_but_is_a_broken_link_or_gone_is_never_read_as_absent(self):
-        """claude-support, after eeadbce and 4010f67: DirEntry.is_dir() is false for a dangling link, and for a folder
-        gone before a typeless listing's type lookup, and a folder removed before its search raised FileNotFoundError,
-        so each was passed over and an older copy (a history missing its newest turns) or "not written yet" was read."""
-        r = Rows()
-        r.user('first', 'p0')
-        r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
-        older = self.write_transcript(r.rows)  # in another directory's folder: an older copy
-        # Older for certain: a coarse file-system clock (ext4 on many Linux kernels) can give two files written
-        # back to back the same mtime, and the newest copy is then picked by path, and '-work' sorts last.
-        os.utime(older, (1_000_000_000, 1_000_000_000))
-        projects = self.config / 'projects'
-        here = projects / project_key(str(self.work))  # where Claude writes this session's newest copy
-        real = self.work / 'moved-project'
-        real.mkdir()
-        (real / f'{self.session_id}.jsonl').write_text(older.read_text())
-
-        class Listed(list):  # os.scandir's result as listed before the folder went: iterable, and a context manager
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *error):
-                return False
-
-        class Untyped:  # an entry from a listing that gave no types (DT_UNKNOWN): typed only by a later lookup
-            def __init__(self, entry):
-                self.name, self.path = entry.name, entry.path
-
-            def is_dir(self):
-                return False  # the lookup found nothing: the folder had gone
-
-            def is_symlink(self):
-                return False
-
-        def gone_mid_listing(untyped=False):
-            here.mkdir()
-            listed = Listed(Untyped(entry) if untyped else entry for entry in os.scandir(projects))
-            shutil.rmtree(here)
-            return listed
-        scandir = os.scandir
-        for case in ('dangling link', 'looping link', 'gone mid-listing', 'gone before its type is read', 'healthy link'):
-            with self.subTest(case):
-                if here.is_symlink() or here.exists():
-                    here.unlink() if here.is_symlink() else shutil.rmtree(here)
-                if case == 'dangling link':
-                    here.symlink_to(self.work / 'renamed-away')
-                elif case == 'looping link':
-                    here.symlink_to(here)
-                elif case == 'healthy link':
-                    here.symlink_to(real)
-                if case.startswith('gone'):
-                    listed = gone_mid_listing(untyped=case == 'gone before its type is read')
-                    with patch('os.scandir', lambda path: listed if Path(path) == projects else scandir(path)):
-                        with self.assertRaisesRegex(TranscriptError, "can't be read"):
-                            self.source().transcript_path()
-                elif case == 'healthy link':
-                    self.assertEqual(self.source().transcript_path(), here / f'{self.session_id}.jsonl')
-                else:
-                    with self.assertRaisesRegex(TranscriptError, "can't be read"):
-                        self.source().transcript_path()  # never the older copy
-
-    def test_a_project_folder_that_cannot_be_searched_is_never_read_as_no_transcript_or_an_older_copy(self):
-        """40c6f96, e9e087e: glob skips a folder it cannot search without saying so, which read as an older copy (a
-        history missing its newest turns), while an unrelated unreadable folder must never stop compaction."""
-        # Python's glob skips folders it cannot search, without saying so. A session resumed from another
-        # directory has a copy in each project folder; the newest is the conversation.
-        r = Rows()
-        r.user('first', 'p0')
-        r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
-        older = self.write_transcript(r.rows)
-        os.utime(older, (1_000_000_000, 1_000_000_000))
-        r.user('second', 'p1')
-        r.assistant('m1', {'type': 'text', 'text': 'answer'}, 5)
-        newer = self.config / 'projects' / project_key(str(self.work)) / f'{self.session_id}.jsonl'
-        newer.parent.mkdir(parents=True)
-        newer.write_text(''.join(json.dumps(row) + '\n' for row in r.rows))
-        self.assertEqual(self.source().transcript_path(), newer)
-        # Another directory's folder that can't be read (another tester's scratch folder, a root-owned folder left
-        # by `sudo claude`) cannot hold this session: it must never stop compaction.
-        unrelated = self.config / 'projects' / '-private-tmp-scratch'
-        unrelated.mkdir()
-        unrelated.chmod(0o000)
-        self.addCleanup(unrelated.chmod, 0o755)
-        self.assertEqual(self.source().transcript_path(), newer)
-        newer.parent.chmod(0o000)
-        self.addCleanup(newer.parent.chmod, 0o755)
-        with self.assertRaisesRegex(TranscriptError, "can't be read"):
-            self.source().transcript_path()  # not the older copy, a history missing turn 'second'
-        older.unlink()
-        with self.assertRaisesRegex(TranscriptError, "can't be read"):
-            self.source().transcript_path()  # not "Claude has not written a transcript yet"
-        newer.parent.chmod(0o755)
-        newer.unlink()
-        with self.assertRaisesRegex(TranscriptError, 'has not written a transcript'):
-            self.source().transcript_path()
-        (self.config / 'projects').chmod(0o000)
-        self.addCleanup((self.config / 'projects').chmod, 0o755)
-        with self.assertRaisesRegex(TranscriptError, "can't be read"):
-            self.source().transcript_path()
-
-    def test_a_folder_name_could_hold_the_session_only_as_claude_names_the_workspace_folder(self):
-        """Claude's folder naming is lossy and Bun-specific, and a wrong "no" reads an older copy as the conversation."""
-        # The table the Claude adapter tests too: Bun replaces UTF-16 code units after NFC, and past 200 units adds
-        # a hash only Bun can compute, so a long name is matched by its first 200 plus "-".
-        for path, key in (('/Users/x/proj', '-Users-x-proj'), ('/private/tmp/claude-501/-Users-x', '-private-tmp-claude-501--Users-x'),
-                          ('/w/run-2.1.289', '-w-run-2-1-289'), ('/w/caf\u00e9', '-w-caf-'), ('/w/cafe\u0301', '-w-caf-'),
-                          ('/w/\U0001F600', '-w---')):
-            with self.subTest(path=path):
-                self.assertEqual(project_key(path), key)
-        long = '/' + 'a' * 229  # 230 code units
-        for name, workspace, holds in (
-                ('-Users-x-proj', '/Users/x/proj', True), ('-users-X-PROJ', '/Users/x/proj', True),
-                ('-Users-x-proj--claude-worktrees-a', '/Users/x/proj', True),
-                ('-Users-x-proj-old', '/Users/x/proj', True),  # a sibling over-blocks: rare and safe
-                ('-Users-x-other', '/Users/x/proj', False), ('-private-tmp-scratch', '/Users/x/proj', False),
-                ('-Users-x-pro', '/Users/x/proj', False),
-                (project_key(long)[:200] + '-1x2y3z', long, True), ('-' + 'a' * 199 + 'b-1x2y3z', long, False),
-                ('-Users-x-other', None, True), ('-Users-x-other', 'relative/proj', True)):  # no usable workspace
-            with self.subTest(name=name[:40], workspace=(workspace or '')[:20]):
-                self.assertIs(could_hold(name, workspace), holds)
-
     def test_a_turn_is_completed_only_once_claude_has_stored_its_end(self):
-        """COMPACTION-3: a turn counts as completed only once the turn-end marker is past its start and Claude has
-        stored its end; otherwise a turn is counted, and built, by its tool call alone ("trees 30/30")."""
-        r = Rows()
-        for index in range(3):
-            r.user(f'prompt {index}', f'p{index}')
-            r.assistant(f'm{index}', {'type': 'text', 'text': 'answer'}, 5)
-            r.add('system', subtype='turn_duration', content='')
-        self.write_transcript(r.rows)
-        source = self.source()
-        turns = source.turns()
-        ended = datetime.fromisoformat(r.rows[3]['timestamp']) + timedelta(seconds=1)
-        self.assertEqual(len(source.completed(turns, str(int(ended.timestamp() * 1000)))), 2)
-        self.assertEqual(len(source.completed(turns, str(int(r.clock.timestamp() * 1000) + 1))), 3)
-        self.assertEqual(len(source.completed(turns, None)), 2)
+        """COMPACTION-3: a turn counts as completed only once Claude has stored its end (mv2's Turn.finished: its
+        turn_duration row, or a later turn); otherwise it is counted, and built, by its tool call alone ("trees
+        30/30"). The turn-end marker only says which turns storing() still waits for."""
         # Claude writes a turn's final reply and its turn_duration row after the Stop hooks ran: at the turn end
         # the turn can look like its tool call alone (one leaf, which would count as its own tree).
         r = Rows()
-        r.user('first', 'p0')
+        first = r.user('first', 'p0')['uuid']
         r.assistant('m0', {'type': 'text', 'text': 'answer'}, 5)
         r.add('system', subtype='turn_duration', content='')
-        r.user('run ls', 'p1')
+        second = r.user('run ls', 'p1')['uuid']
         r.assistant('m1', {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'ls'}}, 5)
         r.result('tu1', 'a b', 'p1')
-        self.write_transcript(r.rows)
-        source = self.source()
         marker = str(int(r.clock.timestamp() * 1000) + 1000)
+        source = self.source()
+        self.write_transcript(r.rows)
         turns = source.turns()
-        self.assertEqual([turn.id for turn in source.completed(turns, marker)], ['p0'])
+        self.assertEqual([turn.id for turn in source.completed(turns, marker)], [first])
         self.assertTrue(source.storing(turns, marker))
         r.assistant('m2', {'type': 'text', 'text': 'done'}, 5)
         r.add('system', subtype='turn_duration', content='')
         self.write_transcript(r.rows)
         turns = source.turns()
-        self.assertEqual([turn.id for turn in source.completed(turns, marker)], ['p0', 'p1'])
+        self.assertEqual([turn.id for turn in source.completed(turns, marker)], [first, second])
         self.assertFalse(source.storing(turns, marker))
-        # Without a marker, the newest turn may still be running, stored or not.
-        self.assertEqual([turn.id for turn in source.completed(turns, None)], ['p0'])
+        self.assertEqual([turn.id for turn in source.completed(turns, None)], [first, second])
 
     def test_display_command_turns_are_dropped_and_every_other_turn_is_kept(self):
-        """Which command turns are display-only (/compact, /context, /multiverse list or help) and which are
-        conversation (/rename, inbox and send runs, "/compactly ..."), in both of Claude's storage formats; dropping a
-        real turn loses it silently."""
+        """Which command turns are display-only (/compact, /context, /multiverse list or help, a command Claude ran
+        locally) and which are conversation (inbox and send runs, a typed "/rename better" or "/compactly ..."), in
+        both of Claude's storage formats; dropping a real turn loses it silently."""
         r = Rows()
         r.user('Real work', 'p1')
         r.assistant('m1', {'type': 'text', 'text': 'done'}, 5)
@@ -410,12 +290,14 @@ class TranscriptTest(Fixture):
         r.add('system', subtype='local_command', content='<command-name>/model</command-name>')
         r.user('<local-command-stdout>Set model</local-command-stdout>', None, isMeta=True)
         r.assistant('m2', {'type': 'text', 'text': 'after'}, 5)
-        turns = transcript.turns(r.rows, set())
-        self.assertEqual([(t.prompt.content['text'][:20], bool(t.dropped)) for t in turns],
-                         [('Real work', False), ('/compact', True), ('/compact keep the pl', True),
-                          ('<local-command-cavea', True), ('/rename better', False),
-                          ('/compactly is not a ', False)])
-        self.assertEqual([leaf.content['text'] for leaf in turns[-1].leaves], ['after'])  # older command rows go
+        turns = self.read(r.rows)
+        self.assertEqual([(t.prompt.content['text'][:20] if t.prompt else None, t.dropped) for t in turns],
+                         [('Real work', None), (None, 'the display-only command /compact'),
+                          (None, 'the display-only command /compact'), (None, 'the display-only command /context'),
+                          ('/rename better', None), ('/compactly is not a ', None),
+                          (None, 'the display-only command /model')])
+        # A command's caveat is no conversation; a reply after commands joins the running prompt turn (mv2's rule).
+        self.assertEqual([leaf.content['text'] for leaf in turns[0].leaves], ['done', 'after'])
         # /multiverse inbox and send runs are turns; its other forms are left out.
         r = Rows()
         r.user('Reply with just: ok', 'p1')
@@ -432,9 +314,12 @@ class TranscriptTest(Fixture):
         run('help', 'Running help.')
         r.user('Explain this universe.', 'p2')  # the prompt /multiverse help submitted
         r.assistant('m2', {'type': 'text', 'text': 'It has a help command.'}, 5)
-        turns = transcript.turns(r.rows, set())
+        every = self.read(r.rows)
+        self.assertEqual([t.dropped for t in every if t.dropped],
+                         ['the display-only command /multiverse list', 'the display-only command /multiverse',
+                          'the display-only command /multiverse help'])
+        turns = [t for t in every if not t.dropped]
         self.assertEqual(len(turns), 4)
-        self.assertEqual([t.dropped for t in turns], [None] * 4)
         inbox, send = turns[1], turns[2]
         self.assertIn('<command-args>inbox</command-args>', inbox.prompt.content['text'])
         self.assertEqual([leaf.content['text'] for leaf in inbox.leaves],
@@ -457,13 +342,51 @@ class TranscriptTest(Fixture):
         old.user('<local-command-stdout>No unread inbox-only messages.</local-command-stdout>', 'q2')
         old.user('/multiverse help', 'q3')
         old.user('/compact', 'q4')
-        self.assertEqual([t.dropped for t in transcript.turns(old.rows, set())],
+        self.assertEqual([t.dropped for t in self.read(old.rows)],
                          ['the display-only command /multiverse list', None,
                           'the display-only command /multiverse help', 'the display-only command /compact'])
 
-    def test_the_walk_keeps_parallel_tool_calls_and_leaves_out_rewound_branches_and_sidechains(self):
-        """Claude links parallel tool results as branches (v1's reader lost them, baa41ec), and a rewind or a sidechain
-        as branches too; the walk must keep the one and leave out the others, silently wrong otherwise."""
+    def test_trees_built_under_the_old_turn_ids_survive_the_switch_to_mv2s(self):
+        """Cached trees and failures were keyed by a prompt turn's promptId ('turn-0' before the first prompt);
+        mv2's turn IDs are the prompt row's uuid ('preamble'). A missed move rebuilds every tree at the model's
+        cost; one moved over a newer tree, or while an older builder still writes it, attaches the wrong tree."""
+        r = Rows()
+        for text in ('queued before any prompt', 'and another'):
+            r.add('attachment', attachment={'type': 'queued_command', 'prompt': text, 'commandMode': 'prompt'})
+        prompts = []
+        for n in range(3):
+            prompts.append(r.user(f'task {n}', f'p{n}')['uuid'])
+            r.assistant(f'm{n}a', {'type': 'text', 'text': 'one'}, 5)
+            r.assistant(f'm{n}b', {'type': 'text', 'text': 'two'}, 5)
+        self.write_transcript(r.rows)
+        store = Store(self.agent_dir)
+        source = self.source()
+        for turn in source.turns():  # trees as the old GOAT wrote them, under its IDs
+            if len(turn.leaves) > 1:
+                former = 'turn-0' if turn.id == 'preamble' else (source.rows_by_uuid[turn.prompt.refs[0]]['promptId'])
+                record = json.loads(json.dumps(compaction('engine.model').tree_record(turn, Node(0, turn.leaves, 'S', 1))))
+                write(store.tree_path(former), record)
+        write(store.tree_path(prompts[1]), {'marker': 'built under the new ID'})  # p1's own tree already exists
+        store.set_failure('p2', 'the model refused this merge')
+        held = store.turn_lock('p2', 'an older builder')  # still building p2 under its old ID
+        turns = {turn.id: turn for turn in self.source().turns()}
+        self.assertFalse(store.tree_path('p0').exists() or store.tree_path('turn-0').exists())
+        self.assertTrue(store.load_tree(turns[prompts[0]]))  # moved, and it still fits its turn
+        self.assertTrue(store.load_tree(turns['preamble']))
+        self.assertEqual(read(store.tree_path(prompts[1])), {'marker': 'built under the new ID'})
+        self.assertFalse(store.tree_path('p1').exists())  # the older copy goes
+        self.assertTrue(store.tree_path('p2').exists())  # left for the next read while the old builder holds it
+        self.assertFalse(store.tree_path(prompts[2]).exists())
+        self.assertIn(prompts[2], store.status()['failures'])
+        self.assertNotIn('p2', store.status()['failures'])
+        held.release()
+        self.source().turns()
+        self.assertTrue(store.load_tree(turns[prompts[2]]))
+        self.assertFalse(store.tree_path('p2').exists())
+
+    def test_parallel_tool_calls_each_pair_with_their_result(self):
+        """Claude links parallel tool results as branches (v1's reader lost them, baa41ec); each call must still
+        pair with its own result into one leaf, or a summary loses its outputs."""
         r = Rows()
         r.user('Run three', 'p1')
         calls = [r.assistant('m1', {'type': 'tool_use', 'id': f'tu{n}', 'name': 'Bash', 'input': {'command': f'c{n}'}}, 9)
@@ -472,18 +395,9 @@ class TranscriptTest(Fixture):
             r.parent = calls[n]['uuid']
             r.result(f'tu{n}', f'out{n}', 'p1')
         r.assistant('m2', {'type': 'text', 'text': 'done'}, 3)
-        turns = transcript.turns(r.rows, set())
+        turns = self.read(r.rows)
         self.assertEqual([leaf.preview for leaf in turns[0].leaves],
                          ['Bash(c0) -> out0', 'Bash(c1) -> out1', 'Bash(c2) -> out2', 'done'])
-        r = Rows()
-        r.user('keep', 'p1')
-        fork = r.parent
-        r.assistant('m1', {'type': 'text', 'text': 'abandoned'}, 5)
-        r.parent = fork
-        r.assistant('m2', {'type': 'text', 'text': 'kept'}, 5)
-        r.add('user', 'p9', isSidechain=True, message={'role': 'user', 'content': 'side'})
-        turns = transcript.turns(r.rows, set())
-        self.assertEqual([[leaf.content['text'] for leaf in t.leaves] for t in turns], [['kept']])
 
 
 def describe(message):
@@ -1028,7 +942,7 @@ class DashboardDataTest(Fixture):
         path.parent.mkdir(parents=True)
         path.write_text(''.join(json.dumps(row) + '\n' for row in r.rows))
         agent = compaction('support').open_agent(self.root, self.agent_dir.name)
-        self.assertEqual(agent.source.transcript_path(), path)
+        self.assertEqual([turn.prompt.content['text'] for turn in agent.source.turns()], ['only in the agent home'])
 
 
     def test_merges_run_under_the_claude_config_the_agents_launches_use(self):

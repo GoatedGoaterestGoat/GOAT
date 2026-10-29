@@ -3,7 +3,7 @@
   "name": "compaction",
   "version": "1.0.0",
   "description": "Tree compaction: per-turn summary trees in place of a harness's own summary",
-  "api": "1.13",
+  "api": "1.14",
   "module": "plugin",
   "default": "off",
   "extends": [
@@ -26,7 +26,8 @@
     "harness.claude",
     "agents.read",
     "process.spawn",
-    "models.claude"
+    "models.claude",
+    "transcripts.read"
   ],
   "commands": {
     "compaction": "Show or set an agent's compaction: scheduler, summary trees, recent errors"

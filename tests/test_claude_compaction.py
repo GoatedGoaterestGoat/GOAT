@@ -561,6 +561,53 @@ class MergeTest(Fixture):
                       config.Builder(model='sonnet'))
         self.assertEqual(caught.exception.kind, 'refused')
 
+    def test_a_compaction_stored_between_the_two_reads_is_never_read_half(self):
+        """The PR B reviewer's recheck: GOAT read its turn list and its rows in two reads, and took the summary from
+        the first; Claude storing its compaction in between left a turn list without the summary and rows with it,
+        so the only record of the history before was dropped (COMPACTION-8 again), and verify() saw nothing amiss.
+        Both reads are now of one history, the one the first page fixed; and an agent appending while GOAT reads
+        (without a requested tip the newest row moves) must not make every read start over and fail."""
+        before = Rows()
+        before.add('custom-title', customTitle='starting')
+        path = self.write_transcript(before.rows)
+        source = self.source()
+        newer = Rows()
+        newer.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=str(uuid4()),
+                  compactMetadata={'trigger': 'manual', 'preservedMessages': {'uuids': []}})
+        newer.add('user', isCompactSummary=True, message={'role': 'user', 'content': 'ONLY HISTORICAL CONTEXT'})
+        newer.user('New task', 'p1')
+        newer.assistant('m1', {'type': 'text', 'text': 'new answer'}, 5)
+        real, stored = source.agent.transcript_turns, []
+
+        def turns(*args, **options):  # Claude stores its compaction right after the turn list is read
+            page = real(*args, **options)
+            if not stored:
+                with path.open('a') as out:
+                    out.write(''.join(json.dumps(row) + '\n' for row in newer.rows))
+                stored.append(True)
+            return page
+        offered = [{'handle': row['uuid'], 'role': row['type']} for row in newer.rows if row['type'] in ('user', 'assistant')]
+        with patch.object(source.agent, 'transcript_turns', side_effect=turns):
+            found = source.turns(offered)
+        self.assertNotIn('ONLY HISTORICAL CONTEXT', json.dumps([t.prompt.content for t in found if t.prompt]))
+        with self.assertRaises(pipeline.HandOver):  # one history, before the compaction: the live messages it lacks
+            source.verify(offered)                  # hand this compaction over, never render it without the summary
+        found = source.turns(offered)  # read again, it is the history after the compaction, summary first
+        source.verify(offered)
+        payload = source.render(found, {turn.id: list(turn.leaves) for turn in found}, offered, set())
+        self.assertIn('ONLY HISTORICAL CONTEXT', json.dumps(payload))
+        # An agent at work: a row stored during every read, without a requested tip (the background builder).
+        appended = Rows()
+        appended.parent = newer.parent
+
+        def working(*args, **options):
+            page = real(*args, **options)
+            with path.open('a') as out:
+                out.write(json.dumps(appended.assistant(f'w{len(appended.rows)}', {'type': 'text', 'text': 'more'}, 5)) + '\n')
+            return page
+        with patch.object(source.agent, 'transcript_turns', side_effect=working):
+            self.assertTrue(source.turns())  # never "kept changing": both reads are of the history the first page fixed
+
     def test_a_response_of_parallel_tool_calls_merges_as_claude_replays_it(self):
         """COMPACTION-9: Claude stores one response of parallel calls as one row per call, their results interleaved as
         they streamed in and the links forked; passed in that order the run refused the turn, so it could never be

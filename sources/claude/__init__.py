@@ -44,6 +44,8 @@ class TranscriptError(CompactionError, ValueError):
 
 # Page sizes for mv2's transcript reads: its largest.
 TURNS_PER_PAGE, ROWS_PER_PAGE, PAGE_BYTES = 500, 2000, 16 << 20
+# Times one transcript read starts over when the history itself changed under it, before it fails.
+READS = 3
 
 # Claude's builder settings where the settings file gives none. Sonnet 5.5 builds;
 # Sonnet 4.6 (which refused nothing in testing but builds nearly flat trees)
@@ -154,27 +156,44 @@ class ClaudeCompaction:
         return self.session.native_id
 
     def _read(self, tip):
-        """mv2's turns and history rows (api.Turn, api.Row with bodies) from `tip`, and the first turn page."""
+        """mv2's turns and history rows (api.Turn, api.Row with bodies) from `tip`, and the history page that gave the
+        rows (its tip, gap and summary). Turns and rows are two reads, each in pages, and Claude may store rows
+        meanwhile, its own compaction included, and without a requested tip the newest row moves with every append.
+        So the first page fixes the history every later page reads, its generation and tip, and both reads describe
+        that one history however much is appended. Every page must still show the same generation, tip, gap and
+        summary, or the read starts over; mv2 says when the history itself changed (a rewrite, a /clear)."""
         if self.agent is None:
             raise TranscriptError('This agent has no transcript reader')
-        for attempt in (1, 2):
+        state = lambda page: (page.generation, page.tip, page.gap, getattr(page, 'summary', None))
+        for attempt in range(1, READS + 1):
             try:
-                first, found, after = None, [], None
+                found, pages, after, pinned = [], [], None, {'tip': tip}
                 while True:
-                    page = self.agent.transcript_turns(after=after, limit=TURNS_PER_PAGE, tip=tip)
-                    first = first or page
+                    page = self.agent.transcript_turns(after=after, limit=TURNS_PER_PAGE, **pinned)
+                    if not pages:  # this history, whatever is appended while it is read
+                        pinned = {'generation': page.generation, 'tip': page.tip}
+                    pages.append(page)
                     found += page.turns
                     if page.at_end or not page.turns:
                         break
                     after = page.next
-                rows = list(self.agent.iter_transcript_rows(history=True, tip=tip, limit=ROWS_PER_PAGE,
-                                                            max_bytes=PAGE_BYTES))
-                return first, found, rows
+                rows, first, after = [], None, None
+                while True:
+                    page = self.agent.transcript_rows(history=True, after=after, limit=ROWS_PER_PAGE,
+                                                      max_bytes=PAGE_BYTES, **pinned)
+                    pages.append(page)
+                    first = first or page
+                    rows += page.rows
+                    if page.at_end or not page.rows:
+                        break
+                    after = page.next
+                if len({state(page) for page in pages}) == 1:
+                    return first, found, rows
             except api.TranscriptChanged:
-                if attempt == 2:
-                    raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
+                pass
             except api.TranscriptUnavailable as error:
                 raise TranscriptError(f"Claude's transcript can't be read: {error}") from None
+        raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
 
     def turns(self, live=None):
         """The conversation's turns from mv2's history read: from the live session's newest message (the last

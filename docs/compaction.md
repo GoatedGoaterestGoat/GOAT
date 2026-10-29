@@ -345,7 +345,12 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   rewound away is not read back, and labels every row. Rows labelled
   compaction (the boundary, Claude's summary, every row an install wrote) are
   left out; each install's record (`installed.jsonl`) is still matched from
-  the rows after its boundary, for the dashboard's estimate.
+  the rows after its boundary, for the dashboard's estimate. GOAT reads the
+  turn list and the rows separately, in pages, and all of them are of one
+  history, the one the first page read (its generation and tip), however much
+  Claude stores meanwhile, its own compaction included. Only a change to the
+  history itself (a rewrite, a `/clear`) makes the read start over, up to
+  three times.
 - **Turns.** Turns are mv2's: a prompt or a command row starts one, a command
   takes its own output, and every other row joins the running prompt turn (or
   the preamble before the first). So a reply after a mid-turn command, or a

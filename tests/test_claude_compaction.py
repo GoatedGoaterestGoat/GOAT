@@ -38,7 +38,7 @@ path = os.path.join(store, 'projects', slug, session + '.jsonl')
 rows = [json.loads(line) for line in open(path)]
 thinking = any(isinstance(block, dict) and block.get('type') == 'thinking'
                for row in rows for block in (row.get('message', {{}}).get('content') or []) if isinstance(row.get('message', {{}}).get('content'), list))
-instruction = argv[argv.index('-p') + 1]
+instruction = argv[argv.index('--') + 1] if '--' in argv else argv[argv.index('-p') + 1]  # mv2 puts the prompt last, after --
 with open(os.environ['FAKE_LOG'], 'a') as log:
     messages = [row['message'] for row in rows if 'message' in row]
     log.write(json.dumps({{'argv': argv, 'rows': len(rows), 'thinking': thinking, 'instruction': instruction,
@@ -1097,30 +1097,36 @@ class InstallTest(Fixture):
                     self.assertEqual(len(self.calls()), calls)  # nothing merged
 
     def test_after_claudes_own_compaction_a_gap_behind_it_no_longer_matters(self):
-        """Claude's compaction is how a broken transcript recovers; misreading it would hand over every time."""
+        """Claude's compaction is how a broken transcript recovers, and its summary is then the only record of what
+        came before (COMPACTION-8, COMPACTION-10): dropping it loses that, and misreading it hands over every time.
+        Claude stores it after a typed /compact too, which the history keeps, so the summary joins that command."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        r = self.tasks(3)
-        kept = r.rows[-4:]  # Claude keeps the last turn verbatim
-        stored = [row for index, row in enumerate(r.rows) if index != 2]  # the gap, in task 0
-        summary_id = str(uuid4())
-        boundary = r.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=r.parent,
-                         compactMetadata={'trigger': 'manual', 'preservedMessages': {
-                             'anchorUuid': summary_id, 'uuids': [row['uuid'] for row in kept]}})
-        summary = r.add('user', 'px', uuid=summary_id, isCompactSummary=True,
-                        message={'role': 'user', 'content': 'This session is being continued: tasks 0 to 2.'})
-        r.user('Task 3', 'p3')
-        r.assistant('m3', {'type': 'text', 'text': 'step 0 of task 3'}, 5)
-        stored += r.rows[len(stored) + 1:]
-        self.write_transcript(stored)
-        live = [summary, *kept, *r.rows[-2:]]
-        source = self.source()
-        turns = source.turns()
-        self.assertEqual([turn.prompt.content['text'] for turn in turns],
-                         ['This session is being continued: tasks 0 to 2.', 'Task 2', 'Task 3'])
-        code, events = self.install([{'handle': row['uuid'], 'role': row['type']} for row in live])
-        self.assertEqual(code, 0, events)
-        self.assertEqual(events[-1]['event'], 'result', events)
-        self.assertNotIn(boundary['uuid'], [event.get('message', {}).get('keep') for event in events])
+        for typed in (False, True):
+            with self.subTest(typed_compact=typed):
+                r = self.tasks(3)
+                kept = r.rows[-4:]  # Claude keeps the last turn verbatim
+                stored = [row for index, row in enumerate(r.rows) if index != 2]  # the gap, in task 0
+                before = r.parent  # a boundary's logical parent is the row before the /compact that asked for it
+                if typed:
+                    r.user('/compact', 'pc')
+                summary_id = str(uuid4())
+                boundary = r.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=before,
+                                 compactMetadata={'trigger': 'manual', 'preservedMessages': {
+                                     'anchorUuid': summary_id, 'uuids': [row['uuid'] for row in kept]}})
+                summary = r.add('user', 'px', uuid=summary_id, isCompactSummary=True,
+                                message={'role': 'user', 'content': 'This session is being continued: tasks 0 to 2.'})
+                r.user('Task 3', 'p3')
+                r.assistant('m3', {'type': 'text', 'text': 'step 0 of task 3'}, 5)
+                stored += r.rows[len(stored) + 1:]
+                self.write_transcript(stored)
+                live = [summary, *kept, *r.rows[-2:]]
+                turns = [turn for turn in self.source().turns() if not turn.dropped]
+                self.assertEqual([turn.prompt.content['text'] for turn in turns],
+                                 ['This session is being continued: tasks 0 to 2.', 'Task 2', 'Task 3'])
+                code, events = self.install([{'handle': row['uuid'], 'role': row['type']} for row in live])
+                self.assertEqual(code, 0, events)
+                self.assertEqual(events[-1]['event'], 'result', events)
+                self.assertNotIn(boundary['uuid'], [event.get('message', {}).get('keep') for event in events])
 
     def test_a_documented_failure_is_reported_without_unexpected_error(self):
         """The skip message is what the person reads; "unexpected error" sends them to look for a bug."""

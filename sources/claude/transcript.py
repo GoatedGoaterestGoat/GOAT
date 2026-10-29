@@ -368,24 +368,32 @@ def _command_turn(turn_id, members) -> Turn:
 def turns(rows, summary=None, kinds=None) -> list[Turn]:
     """The conversation's turns, oldest first, from mv2's history read (api.Row in history order), without the rows
     any compaction added. `summary` is RowPage.summary: Claude's own summary the history starts from because what
-    came before it was never stored; it is then a turn of its own, its text the prompt, kept verbatim. `kinds` maps
-    mv2's turn IDs to their kind (prompt, command, preamble)."""
-    result = []
+    came before it was never stored. It is then the only record of what came before, so it is a turn of its own,
+    first, its text the prompt and kept verbatim, wherever mv2's grouping put the row: in the preamble, or in the
+    /compact command turn whose run Claude's compaction answered (the history keeps that typed /compact, and a
+    command takes the compaction rows written while it is the latest turn). The rows of no prompt after it are its
+    leaves. `kinds` maps mv2's turn IDs to their kind (prompt, command, preamble)."""
+    head = next((row for row in rows if summary is not None and row.ref == summary), None)
+    place = {id(row): position for position, row in enumerate(rows)}
+    result, lead = [], []
     for turn_id, kind, members in groups(rows, kinds or {}):
+        if head is not None:
+            members = [row for row in members if row is not head]
         if kind == 'command':
             result.append(_command_turn(turn_id, members))
-            continue
-        if kind == 'preamble':
-            at = next((n for n, row in enumerate(members) if summary is not None and row.ref == summary), None)
-            if at is not None:
-                if members[:at]:
-                    result.append(_turn('preamble', None, members[:at]))
-                result.append(_turn(summary, members[at], members[at + 1:]))
-            else:
+        elif kind == 'preamble':
+            if head is None:
                 result.append(_turn('preamble', None, members))
-            continue
-        result.append(_turn(turn_id, members[0], members[1:]))
-    return [turn for turn in result if turn.prompt is not None or turn.leaves or turn.omitted or turn.dropped]
+            else:
+                before = [row for row in members if place[id(row)] < place[id(head)]]
+                if before:
+                    lead.append(_turn('preamble', None, before))
+                lead.append(_turn(summary, head, [row for row in members if place[id(row)] > place[id(head)]]))
+        else:
+            result.append(_turn(turn_id, members[0], members[1:]))
+    if head is not None and not lead:  # no rows of no prompt: the summary alone
+        lead.append(_turn(summary, head, []))
+    return [turn for turn in lead + result if turn.prompt is not None or turn.leaves or turn.omitted or turn.dropped]
 
 
 def unrecorded_boundaries(path: list[dict], recorded: set[str]) -> list[dict]:

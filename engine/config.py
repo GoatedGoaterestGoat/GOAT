@@ -19,9 +19,9 @@ replace it. Tree building belongs to one harness, so `builder` exists only
 under `harnesses.<name>`: its model, fallback model and effort name that
 harness's own, `transport_retries` is how often its run retries a failed
 request itself before ours (Claude's settings store it as `claude_max_retries`,
-which a GOAT before 469dd94 also reads; either name is read, the new one winning
-when both are set), and any field not listed above is an option of that
-harness. The harness supplies their defaults and checks them
+which a GOAT before 469dd94 also reads; a harness that stores it under its own
+name refuses the neutral one, see support.state), and any field not listed
+above is an option of that harness. The harness supplies their defaults and checks them
 (CompactionSource.builder_defaults and check_builder); the other fields mean
 the same for every harness. Every field is optional, and a
 missing file means the defaults.

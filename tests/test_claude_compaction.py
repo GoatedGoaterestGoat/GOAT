@@ -758,6 +758,9 @@ class AdapterTest(Fixture):
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
                   'does not take effort extreme'),  # checked against the models Claude takes (harness.check)
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'colour': 'red'}}}}, 'colour'),
+                 # written by hand (mv2 plugins settings --set): a GOAT before 469dd94 refuses the neutral name
+                 ({'harnesses': {'claude': {'enabled': True, 'builder': {'transport_retries': 4}}}},
+                  'transport_retries: this harness stores it as claude_max_retries'),
                  (None, 'compaction.json has not been converted: run mv2 plugins migrate')]
         for value, detail in cases:
             with self.subTest(detail=detail):

@@ -50,9 +50,17 @@ def state(root, harness, family, loaded=None):
         return None, None
     defaults, check = support
     try:
-        settings = (loaded or config.load(root)).for_harness(harness, defaults)
+        loaded = loaded or config.load(root)
+        settings = loaded.for_harness(harness, defaults)
     except ValueError as error:
         return None, str(error)
+    # A field this harness stores under its own name (Claude's claude_max_retries) is refused under the neutral one:
+    # a GOAT before 469dd94 refuses that name, so a file holding it would turn compaction off after a downgrade.
+    written = (loaded.harnesses.get(harness) or {}).get('builder') or {}
+    for name, field in config.RENAMED.items():
+        if name in defaults and field in written:
+            return None, (f'{config.path(root)}: harnesses.{harness}.builder: {field}: this harness stores it as {name} '
+                          '(an older GOAT reads only that name)')
     try:
         check(settings.builder, _harness(root, harness))
     except ValueError as error:

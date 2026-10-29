@@ -561,6 +561,41 @@ class MergeTest(Fixture):
                       config.Builder(model='sonnet'))
         self.assertEqual(caught.exception.kind, 'refused')
 
+    def test_a_response_of_parallel_tool_calls_merges_as_claude_replays_it(self):
+        """COMPACTION-9: Claude stores one response of parallel calls as one row per call, their results interleaved as
+        they streamed in and the links forked; passed in that order the run refused the turn, so it could never be
+        built, and every later /compact failed. GOAT passes every row of the response; mv2 lays it out."""
+        r = Rows()
+        r.user('Read four chunks', 'p1')
+        prompt = r.parent
+        calls = {}
+
+        def call(n, parent):
+            r.parent = parent
+            calls[n] = r.assistant('m1', {'type': 'tool_use', 'id': f'tu{n}', 'name': 'Read', 'input': {'offset': n}}, 9)['uuid']
+
+        def result(n, parent):
+            r.parent = parent
+            return r.result(f'tu{n}', f'chunk {n}', 'p1')['uuid']
+        call(1, prompt)
+        call(2, calls[1])
+        first = result(1, calls[1])
+        call(3, first)
+        result(2, calls[2])
+        call(4, calls[3])
+        result(3, calls[3])
+        last = result(4, calls[4])
+        r.parent = last
+        r.assistant('m2', {'type': 'text', 'text': 'the last line'}, 5)
+        self.write_transcript(r.rows)
+        source = self.source()
+        turn = source.turns()[0]
+        self.assertEqual([leaf.kind for leaf in turn.leaves], ['tool_exchange'] * 4 + ['asst_text'])  # all four read
+        result = source.merge(turn, list(turn.leaves), config.Builder(model='sonnet', effort='low'))
+        self.assertEqual(result, merge.Merge(0, 2, 'I handled two steps.'))
+        # As Claude replays a response: its four calls together, then their results, then the next response.
+        self.assertEqual(self.calls()[-1]['kinds'][:10], ['user', *['assistant'] * 4, *['user'] * 4, 'assistant'])
+
     def test_a_merge_runs_claude_over_a_synthetic_session_it_then_deletes(self):
         """A merge runs once through mv2 with v1's context and instruction, the harness's env but never the agent's
         MV2_* identity, and leaves nothing behind (baa41ec, 632aebf); fragile because the context GOAT builds is what

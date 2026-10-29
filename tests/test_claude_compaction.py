@@ -643,6 +643,26 @@ class MergeTest(Fixture):
         # As Claude replays a response: its four calls together, then their results, then the next response.
         self.assertEqual(self.calls()[-1]['kinds'][:10], ['user', *['assistant'] * 4, *['user'] * 4, 'assistant'])
 
+    def test_a_turn_holding_a_message_that_arrived_mid_turn_merges_with_it(self):
+        """A message that reaches a busy agent (another agent's, or one the user typed) is stored as a queued_command
+        attachment inside the running turn; GOAT keeps it as conversation, and a run that refused the row could build
+        no such turn, so every later /compact failed with it."""
+        r = Rows()
+        r.user('Check the build', 'p1')
+        r.assistant('m1', {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'make'}}, 9)
+        r.result('tu1', 'built', 'p1')
+        r.add('attachment', attachment={'type': 'queued_command', 'prompt': 'Message from tui: run the tests too',
+                                        'commandMode': 'prompt'})
+        r.assistant('m2', {'type': 'text', 'text': 'Built, and the tests pass.'}, 5)
+        self.write_transcript(r.rows)
+        source = self.source()
+        turn = source.turns()[0]
+        self.assertEqual([leaf.kind for leaf in turn.leaves], ['tool_exchange', 'user_text', 'asst_text'])
+        self.assertIsInstance(source.merge(turn, list(turn.leaves), config.Builder(model='sonnet', effort='low')),
+                              merge.Merge)
+        # The message goes to Claude where it arrived, as Claude replays it.
+        self.assertEqual(self.calls()[-1]['kinds'][:5], ['user', 'assistant', 'user', 'attachment', 'assistant'])
+
     def test_a_merge_runs_claude_over_a_synthetic_session_it_then_deletes(self):
         """A merge runs once through mv2 with v1's context and instruction, the harness's env but never the agent's
         MV2_* identity, and leaves nothing behind (baa41ec, 632aebf); fragile because the context GOAT builds is what

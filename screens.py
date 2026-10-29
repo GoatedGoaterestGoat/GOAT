@@ -97,7 +97,7 @@ def builder_fields(entry, data):
                      lookup(defaults, path) if lookup(defaults, path) is not MISSING else '', options, group=group)
 
     fields = [make('model', 'model', 'text'), make('fallback_model', 'fallback (null: none)', 'nullable'),
-              make('effort', 'effort', 'text')]
+              make('effort', 'effort', 'text'), make('transport_retries', 'transport retries', 'int')]
     for option in entry.get('options', ()):
         value = defaults.get(option)
         kind = 'choice' if isinstance(value, bool) else 'int' if isinstance(value, int) else 'float' if isinstance(value, float) else 'text'

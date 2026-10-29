@@ -8,7 +8,7 @@ universe or subverse, and `plugin-settings/compaction.json` configures it:
      "harnesses": {
        "claude": {
          "builder": {"model": "sonnet", "fallback_model": "claude-sonnet-4-6", "effort": "medium",
-                     "claude_max_retries": 3,
+                     "transport_retries": 3,
                      "background": true, "concurrency": 1, "turn_retries": 3,
                      "rate_limit": {"retries": 10, "wait_seconds": {"first": 20, "multiplier": 2, "max": 300}}}}}}
 
@@ -17,10 +17,12 @@ While the plugin is on it applies to every harness that supports it;
 scheduler is shared by every harness, and `harnesses.<name>.default` may
 replace it. Tree building belongs to one harness, so `builder` exists only
 under `harnesses.<name>`: its model, fallback model and effort name that
-harness's own, and any field not listed above is an option of that harness
-(Claude's `claude_max_retries`). The harness supplies their defaults and
-checks them (CompactionSource.builder_defaults and check_builder); the other
-fields mean the same for every harness. Every field is optional, and a
+harness's own, `transport_retries` is how often its run retries a failed
+request itself before ours (earlier settings called it Claude's
+`claude_max_retries`, still read), and any field not listed above is an option
+of that harness. The harness supplies their defaults and checks them
+(CompactionSource.builder_defaults and check_builder); the other fields mean
+the same for every harness. Every field is optional, and a
 missing file means the defaults.
 
 A universe's pre-plugin `compaction.json` (schema 1) is never read here: mv2
@@ -49,7 +51,10 @@ IMAGE_MODES = ('budget_fit', 'keep_all', 'drop_all')
 SHARED = ('enabled', 'default')
 SECTION = ('enabled', 'default', 'builder')
 # Builder fields every harness understands; any other field is the harness's own option.
-BUILDER = ('model', 'fallback_model', 'effort', 'background', 'concurrency', 'turn_retries', 'rate_limit')
+BUILDER = ('model', 'fallback_model', 'effort', 'transport_retries', 'background', 'concurrency', 'turn_retries',
+           'rate_limit')
+# Builder fields an earlier GOAT named otherwise, still read: {old name: name}.
+RENAMED = {'claude_max_retries': 'transport_retries'}
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,7 @@ class Builder:
     model: str | None = None
     fallback_model: str | None = None
     effort: str | None = None
+    transport_retries: int | None = None
     options: dict = field(default_factory=dict)
     background: bool = True
     concurrency: int = 1
@@ -131,8 +137,20 @@ class Config:
         """One harness's settings; `defaults` are its builder defaults (CompactionSource.builder_defaults)."""
         override = self.harnesses.get(name, {})
         merged = {**self.shared, **{key: override[key] for key in SHARED if key in override}}
-        merged['builder'] = _merge(defaults or {}, override.get('builder', {}))
+        merged['builder'] = _merge(defaults or {}, _renamed(override.get('builder', {})))
         return _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
+
+
+def _renamed(builder):
+    """A builder section with fields an earlier GOAT named otherwise under their names now (RENAMED); a field
+    written under both keeps the new name's value."""
+    if not isinstance(builder, dict):
+        return builder
+    result = {key: value for key, value in builder.items() if key not in RENAMED}
+    for old, new in RENAMED.items():
+        if old in builder:
+            result.setdefault(new, builder[old])
+    return result
 
 
 def _merge(base, override):
@@ -298,6 +316,8 @@ def _settings(value, where) -> Settings:
         model=_name(builder.get('model'), f'{where}: builder.model'),
         fallback_model=_name(builder.get('fallback_model'), f'{where}: builder.fallback_model'),
         effort=_name(builder.get('effort'), f'{where}: builder.effort'),
+        transport_retries=(None if builder.get('transport_retries') is None else
+                           _integer(builder['transport_retries'], f'{where}: builder.transport_retries')),
         options={key: item for key, item in builder.items() if key not in BUILDER},
         background=background,
         concurrency=_integer(builder.get('concurrency', 1), f'{where}: builder.concurrency', 1),
@@ -392,7 +412,7 @@ def describe(settings: Settings) -> dict:
     """Settings in effect, in the file's own shape."""
     builder, limits = settings.builder, settings.builder.rate_limit
     shown = {'model': builder.model, 'fallback_model': builder.fallback_model, 'effort': builder.effort,
-             **builder.options, 'background': builder.background, 'concurrency': builder.concurrency,
+             'transport_retries': builder.transport_retries, **builder.options, 'background': builder.background, 'concurrency': builder.concurrency,
              'turn_retries': builder.turn_retries,
              'rate_limit': {'retries': limits.retries,
                             'wait_seconds': {'first': limits.first, 'multiplier': limits.multiplier, 'max': limits.maximum}}}

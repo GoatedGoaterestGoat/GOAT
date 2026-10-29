@@ -31,9 +31,12 @@ class MergeError(Exception):
     usage_limit  the account's usage limit is reached: a retry soon cannot help
     refused      the model refused the merge
     invalid      the reply was not a usable merge
-    failed       anything else: the harness could not run, timed out or crashed
+    cannot_run   the harness cannot run this merge as it is (the context is too long, a request it refuses before
+                 sending, the harness unavailable): a retry cannot help
+    cancelled    the build was cancelled while the merge ran: the build stops, no failure
+    failed       anything else: the harness timed out or crashed
     """
-    KINDS = ('rate_limit', 'usage_limit', 'refused', 'invalid', 'failed')
+    KINDS = ('rate_limit', 'usage_limit', 'refused', 'invalid', 'cannot_run', 'cancelled', 'failed')
 
     def __init__(self, kind: str, message: str, retry_after: float | None = None):
         if kind not in self.KINDS:

@@ -112,6 +112,8 @@ class Build:
                 return self.source.merge(turn, frontier, builder)
             except MergeError as error:
                 self._check()
+                if error.kind == 'cancelled':
+                    raise Cancelled() from error
                 if error.kind != 'rate_limit':
                     raise
                 attempt += 1
@@ -143,7 +145,7 @@ class Build:
             except MergeError as error:
                 self._check()
                 failures += 1
-                retrying = error.kind != 'usage_limit' and failures <= self.settings.turn_retries
+                retrying = error.kind not in ('usage_limit', 'cannot_run') and failures <= self.settings.turn_retries
                 self.reporter.error(turn, str(error), kind=error.kind, retrying=retrying, attempt=failures,
                                     attempts=self.settings.turn_retries)
                 fallback = builder.fallback_model

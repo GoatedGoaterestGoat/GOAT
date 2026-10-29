@@ -23,7 +23,6 @@ Leaf, Node = compaction('engine.model').Leaf, compaction('engine.model').Node
 MergeError = compaction('engine.protocol').MergeError
 Store = compaction('engine.store').Store
 ClaudeCompaction, TranscriptError = compaction('sources.claude').ClaudeCompaction, compaction('sources.claude').TranscriptError
-project_key = compaction('sources.claude').project_key
 merge, render, transcript = (compaction(f'sources.claude.{name}') for name in ('merge', 'render', 'transcript'))
 
 START = datetime(2026, 9, 1, tzinfo=timezone.utc)
@@ -484,31 +483,49 @@ class RenderTest(unittest.TestCase):
 
 
 class MergeTest(Fixture):
-    def test_claude_results_are_read_as_merges_or_failures_of_the_right_kind(self):
-        """The failure kind decides the retry policy: a usage limit read as a rate limit spins, an overload or a dropped
-        connection read as a failure gives up."""
-        ok = json.dumps({'is_error': False, 'result': 'Sure.\n```json\n{"start": 1, "end": 3, "summary": "x"}\n```'})
-        self.assertEqual(merge.interpret(0, ok, ''), merge.Merge(1, 3, 'x'))
-        cases = [(1, {'is_error': True, 'api_error_status': 429, 'result': 'rate_limit_error'}, 'rate_limit'),
-                 (1, {'is_error': True, 'api_error_status': 529, 'result': 'Overloaded'}, 'rate_limit'),
-                 (1, {'is_error': True, 'api_error_status': 500, 'result': 'Internal'}, 'rate_limit'),
-                 (1, {'is_error': True, 'api_error_status': 429, 'result': "You've hit your limit · resets 3am"}, 'usage_limit'),
-                 (1, {'is_error': True, 'stop_reason': 'refusal', 'result': '[reasoning_extraction]'}, 'refused'),
-                 (0, {'is_error': False, 'result': 'no json here'}, 'invalid'),
-                 (0, {'is_error': False, 'result': '{"start": 0}'}, 'invalid'),
-                 (1, {'is_error': True, 'api_error_status': 400, 'result': 'bad request'}, 'failed')]
-        for code, envelope, kind in cases:
-            with self.subTest(envelope=envelope):
-                with self.assertRaises(MergeError) as caught:
-                    merge.interpret(code, json.dumps(envelope), '')
-                self.assertEqual(caught.exception.kind, kind)
+    def test_a_reply_is_read_as_a_merge_and_a_failed_run_as_the_merge_error_of_its_kind(self):
+        """The failure kind decides the retry policy: a usage limit read as a rate limit spins, a rate limit read as a
+        failure gives up, and an unusable reply must say so; mv2 tells the kinds apart, GOAT maps them."""
+        self.assertEqual(merge.parse('Sure.\n```json\n{"start": 1, "end": 3, "summary": "x"}\n```'),
+                         merge.Merge(1, 3, 'x'))
+        for reply in ('no json here', '{"start": 0}'):
+            with self.subTest(reply=reply), self.assertRaises(MergeError) as caught:
+                merge.parse(reply)
+            self.assertEqual(caught.exception.kind, 'invalid')
+
+        class Source:  # a source whose run fails as mv2 says, or answers
+            rows, order, rows_by_uuid = {}, [], {}
+
+            def __init__(self, outcome):
+                self.outcome = outcome
+
+            def run_images(self):
+                return False
+
+            def run_once(self, messages, **request):
+                if isinstance(self.outcome, Exception):
+                    raise self.outcome
+                return self.outcome
+        from multiverse.plugins import api
+        turn = compaction('engine.model').Turn('t', None, [Leaf('asst_text', ('a',), 1, content={'text': 'a'}),
+                                                            Leaf('asst_text', ('b',), 1, content={'text': 'b'})])
+        for kind, expected in (('rate_limit', 'rate_limit'), ('usage_limit', 'usage_limit'), ('refused', 'refused'),
+                               ('too_long', 'cannot_run'), ('invalid_request', 'cannot_run'),
+                               ('unavailable', 'cannot_run'), ('cancelled', 'cancelled'), ('timeout', 'failed'),
+                               ('a later kind', 'failed')):
+            with self.subTest(kind=kind), self.assertRaises(MergeError) as caught:
+                merge.run(Source(api.RunError('it says why', kind=kind, retry_after=7)), turn, list(turn.leaves),
+                          config.Builder(model='sonnet'))
+            self.assertEqual((caught.exception.kind, caught.exception.retry_after), (expected, 7))
         with self.assertRaises(MergeError) as caught:
-            merge.interpret(1, '', 'Error: connect ECONNRESET')
-        self.assertEqual(caught.exception.kind, 'rate_limit')
+            merge.run(Source(api.Reply(text='[reasoning_extraction]', stop='refusal')), turn, list(turn.leaves),
+                      config.Builder(model='sonnet'))
+        self.assertEqual(caught.exception.kind, 'refused')
 
     def test_a_merge_runs_claude_over_a_synthetic_session_it_then_deletes(self):
-        """A merge's claude -p gets v1's session and instruction, the harness's env but never the agent's MV2_*
-        identity or a scrubbed name, and leaves no session behind (baa41ec, 632aebf)."""
+        """A merge runs once through mv2 with v1's context and instruction, the harness's env but never the agent's
+        MV2_* identity, and leaves nothing behind (baa41ec, 632aebf); fragile because the context GOAT builds is what
+        the merge model reads, and a wrong one summarizes the wrong thing without failing."""
         harness = self.root / 'harnesses/claude/harness.json'
         value = json.loads(harness.read_text())
         value['settings']['env'] = {'ANTHROPIC_BASE_URL': 'https://gateway.example', 'CLAUDE_EFFORT': 'max',
@@ -519,13 +536,14 @@ class MergeTest(Fixture):
         self.write_transcript(rows)
         source = self.source()  # reads the harness through the plugin API (harness_info().settings)
         turn = source.turns()[0]
-        builder = config.Builder(model='sonnet', effort='low', options={'claude_max_retries': 2})
+        builder = config.Builder(model='sonnet', effort='low', transport_retries=2)
         with patch.dict(os.environ, {'MV2_AGENT_ID': 'leak', 'CLAUDECODE': '1'}):
             result = source.merge(turn, list(turn.leaves), builder)
         self.assertEqual(result, merge.Merge(0, 2, 'I handled two steps.'))
         call = self.calls()[-1]
         argv = call['argv']
-        self.assertEqual(argv[argv.index('--model') + 1], 'sonnet')
+        sonnet = source.agent.universe.harness('claude').check('sonnet').model  # mv2 resolves the alias
+        self.assertEqual(argv[argv.index('--model') + 1], sonnet)
         self.assertEqual(argv[argv.index('--effort') + 1], 'low')
         self.assertEqual(argv[argv.index('--tools') + 1], '')
         self.assertEqual(argv[argv.index('--system-prompt') + 1], merge.SYSTEM_PROMPT)
@@ -536,59 +554,25 @@ class MergeTest(Fixture):
         self.assertEqual(call['endpoint'], 'https://gateway.example')
         self.assertIsNone(call['effort'])
         self.assertEqual(call['retries'], '2')
-        # The first step: v1's title row, the turn's own rows verbatim but its thinking, then the context switch.
+        # The first step: the turn's own rows verbatim but its thinking, then the context switch.
         self.assertEqual(call['first'], 'First task')
-        self.assertEqual(call['kinds'], ['custom-title', 'user', 'assistant', 'assistant', 'user', 'assistant',
-                                         'user', 'assistant'])
+        self.assertEqual(call['kinds'], ['user', 'assistant', 'assistant', 'user', 'assistant', 'user', 'assistant'])
         self.assertFalse(call['thinking'])
         self.assertIn('Current frontier (3 entries):\n\n  [0] asst_text | "I will look"\n'
                       '  [1] tool_exchange | "Bash(ls) -> a.txt b.txt"\n  [2] asst_text | "done"', call['instruction'])
         self.assertNotIn('thinking', call['instruction'])
-        # Nothing of the call stays to outlive the agent: not its folder, nor Claude's project folder for it.
+        # Nothing of the call stays to outlive the agent: no file of its run, nor Claude's project folder for it.
         runs = Path(os.environ['HOME']) / '.multiverse' / 'runs' / 'compaction'
-        self.assertEqual(list(runs.iterdir()), [])
+        self.assertEqual([path for path in runs.rglob('*') if not path.is_dir()], [])
         self.assertEqual([d.name for d in (self.config / 'projects').iterdir() if 'runs-compaction' in d.name], [])
         later = [Node(0, turn.leaves[:2], 'I looked.', 3), *turn.leaves[2:]]
         source.merge(turn, later, builder)
         call = self.calls()[-1]
         # Later steps: the prompt, one assistant row per frontier entry (thinking verbatim), the context switch.
-        self.assertEqual(call['kinds'], ['custom-title', 'user', 'assistant', 'assistant', 'user', 'assistant'])
+        self.assertEqual(call['kinds'], ['user', 'assistant', 'assistant', 'user', 'assistant'])
         self.assertEqual(call['assistant'][:2], ['**Compacted summary (2 entries):**\n\nI looked.', 'done'])
         self.assertFalse(call['thinking'])
         self.assertIn('[0] summary node (covers 2 leaves) | "I looked."\n  [1] asst_text | "done"', call['instruction'])
-
-    def test_merges_work_where_claude_keeps_the_project_name_whole_however_deep_the_agent(self):
-        """Claude cuts a project-folder name over 200 characters to its first 200 plus a hash, so a merge working in
-        a deep agent's own folder finds no session and every tree build fails (a 203-character path did)."""
-        from multiverse.plugins import api
-        deep = self.work / ('a-project-folder-nested-deep/' * 6) / '.multiverse'
-        agent = deep / 'state' / 'agents' / self.agent_dir.name
-        write(agent / 'properties.json', read(self.agent_dir / 'properties.json'))
-        self.assertGreater(len(project_key(str(agent / 'compaction' / 'work'))), 200)  # where merges used to run
-        session = api.SessionInfo(deep, self.agent_dir.name, 'claude', 'claude', self.session_id, workspace=str(self.work))
-        work = ClaudeCompaction(self.source().harness_info, session).work_directory()
-        self.assertEqual(work, (Path(os.environ['HOME']) / '.multiverse/runs/compaction' / self.agent_dir.name).resolve())
-        self.assertLessEqual(len(project_key(str(work))), 200)
-
-    def test_the_first_steps_session_carries_no_recorded_usage(self):
-        """cfe3fe4: Claude Code sizes a resumed session from the last usage it finds, so a turn of a session near its
-        context limit was refused as "Prompt is too long" before any request, however small the turn."""
-        r, _ = conversation()
-        rows = [row for row in r.rows[:12]]
-        for row in rows:
-            if row['type'] == 'assistant':
-                row['message']['usage'] = {'input_tokens': 900, 'cache_read_input_tokens': 970000, 'output_tokens': 5}
-        self.write_transcript(rows)
-        source = self.source()
-        turn = source.turns()[0]
-        session = merge.session_from_rows(turn, source.rows_by_uuid, source.order, 's' * 36, '/tmp')
-        responses = [row for row in session if row.get('type') == 'assistant']
-        self.assertTrue(responses)
-        self.assertEqual([row['message']['usage'] for row in responses], [{}] * len(responses))
-        # The transcript's own rows are untouched.
-        self.assertTrue(all(row['message']['usage']['cache_read_input_tokens'] == 970000
-                            for row in source.rows_by_uuid.values() if row.get('type') == 'assistant'))
-
 
 class AdapterTest(Fixture):
     def values(self):
@@ -651,7 +635,7 @@ class AdapterTest(Fixture):
         from multiverse.tools import doctor
         cases = [({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
-                  'harnesses.claude.builder: effort'),
+                  'does not take effort extreme'),  # checked against the models Claude takes (harness.check)
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'colour': 'red'}}}}, 'colour'),
                  (None, 'compaction.json has not been converted: run mv2 plugins migrate')]
         for value, detail in cases:
@@ -879,7 +863,8 @@ class DashboardDataTest(Fixture):
         view = command.overview(self.root)
         claude = next(row for row in view['harnesses'] if row['name'] == 'claude')
         self.assertEqual((claude['enabled'], claude['options'], claude['builder']['model'], claude['problem']),
-                         (True, ['claude_max_retries'], 'sonnet', None))
+                         (True, [], 'sonnet', None))
+        self.assertEqual(claude['builder']['transport_retries'], 3)  # a builder field now, for every harness
         self.assertEqual(view['file'], {'schema': 2, 'harnesses': {'claude': {'enabled': True}}})
         row = next(row for row in view['agents'] if row['id'] == agent)
         # "trees N/M" as the status line says it; the agents table shows the last count learned, none yet.
@@ -943,72 +928,6 @@ class DashboardDataTest(Fixture):
         path.write_text(''.join(json.dumps(row) + '\n' for row in r.rows))
         agent = compaction('support').open_agent(self.root, self.agent_dir.name)
         self.assertEqual([turn.prompt.content['text'] for turn in agent.source.turns()], ['only in the agent home'])
-
-
-    def test_merges_run_under_the_claude_config_the_agents_launches_use(self):
-        """A merge must find its session and run under the agent's own login whoever starts the build: the caller's
-        CLAUDE_CONFIG_DIR, or an explicit value dropped because it looks like the default, picks another config."""
-        r = Rows()
-        r.user('Task', 'p0')
-        for step in range(3):
-            r.assistant(f'm{step}', {'type': 'text', 'text': f'step {step}'}, 5)
-        self.write_transcript(r.rows)
-        agent = compaction('support').open_agent(self.root, self.agent_dir.name)
-        turn = agent.source.turns()[-1]
-        shell = self.work / 'shell-claude'
-        shell.mkdir()
-        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):  # a shell with another config
-            merge = agent.source.merge(turn, list(turn.leaves), agent.settings.builder)
-        self.assertEqual((merge.start, merge.end), (0, 2))
-        merging = compaction('sources.claude.merge')
-        default = str(Path(os.path.expanduser('~')) / '.claude')
-        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(shell)}):
-            for storage, expected in (({'CLAUDE_CONFIG_DIR': default}, default),  # explicit, though default-looking
-                                      ({'CLAUDE_CONFIG_DIR': None}, None),  # the launch had it unset
-                                      (None, str(shell))):  # inside the agent: its own environment
-                with self.subTest(storage=storage):
-                    self.assertEqual(merging.environment(3, storage=storage).get('CLAUDE_CONFIG_DIR'), expected)
-        properties = read(self.agent_dir / 'properties.json')
-        del properties['native_storage_environment']  # launched before mv2 recorded it
-        write(self.agent_dir / 'properties.json', properties)
-        source = compaction('support').open_agent(self.root, self.agent_dir.name).source
-        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
-            self.assertIsNone(source.merge_storage())  # its own session: what it inherited is its launch's
-        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir), 'CLAUDE_CONFIG_DIR': 'relative-config'}):
-            # set relative to the launch directory, not the merge's own: resolved against the agent's workspace
-            self.assertEqual(source.merge_storage(),
-                             {'CLAUDE_CONFIG_DIR': os.path.normpath(os.path.join(str(self.work), 'relative-config'))})
-        with self.assertRaises(compaction('engine.protocol').MergeError) as caught:
-            source.merge_storage()  # a shell or the dashboard: no way to tell
-        self.assertIn('no record of the Claude config', str(caught.exception))
-        before = set(self.config.rglob('*.jsonl'))
-        legacy = source.turns()[-1]
-        with self.assertRaises(compaction('engine.protocol').MergeError):  # and the refusal writes nothing first
-            source.merge(legacy, list(legacy.leaves), agent.settings.builder)
-        self.assertEqual(set(self.config.rglob('*.jsonl')) - before, set())
-
-
-    def test_a_merge_finds_the_agents_store_whatever_home_and_directory_the_builder_runs_in(self):
-        """Unset or empty CLAUDE_CONFIG_DIR means the launch HOME's .claude, and a relative one the launch directory's:
-        replayed without that context, a builder elsewhere silently picks another store and login."""
-        from multiverse.harnesses.claude import claude_home
-        merging = compaction('sources.claude.merge')
-        workspace, original, builder = self.work / 'launch-workspace', self.work / 'agent-user', self.work / 'builder-user'
-        workspace.mkdir()
-        for config in (None, '', 'relative-config'):
-            with self.subTest(config=config):
-                expected = (workspace / config) if config else (original / '.claude')
-                properties = read(self.agent_dir / 'properties.json')
-                write(self.agent_dir / 'properties.json', {  # as a launch records it, its HOME included
-                    **properties, 'workspace': str(workspace), 'native_session_home': str(expected),
-                    'native_storage_environment': {'CLAUDE_CONFIG_DIR': config, 'HOME': str(original)}})
-                source = compaction('support').open_agent(self.root, self.agent_dir.name).source
-                with patch.dict(os.environ, {'HOME': str(builder), 'CLAUDE_CONFIG_DIR': str(self.work / 'caller')}):
-                    env = merging.environment(3, storage=source.merge_storage())
-                    store = claude_home(env)
-                    store = store if store.is_absolute() else source.work_directory() / store  # the merge's own cwd
-                self.assertEqual(os.path.normpath(store), os.path.normpath(expected))
-                self.assertEqual(source.claude_home(), expected)  # where the merge writes its session
 
 
 class InstallTest(Fixture):
@@ -1181,6 +1100,7 @@ class InstallTest(Fixture):
         self.assertIn('config.json', events[-1]['message'])
         self.assertNotIn('unexpected error', events[-1]['message'])
         (self.agent_dir / 'compaction' / 'config.json').unlink()
+        from multiverse.harnesses.claude.transcripts import project_key
         mine = self.config / 'projects' / project_key(str(self.work))  # the folder Claude writes this session in
         mine.mkdir()
         mine.chmod(0o000)

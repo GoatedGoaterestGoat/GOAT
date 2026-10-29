@@ -1,36 +1,27 @@
-"""One merge step through Claude Code itself, over a synthetic session.
+"""One merge step through mv2's one-shot run (plugin API 1.14, harness.run_once).
 
 Ported from Multiverse v1's privileged CLI constructor
-(constructor.construct_turn_priv_cli and priv_session). The first step writes a
-session holding the turn's own rows, verbatim; every later step rebuilds it
-from the current frontier: the prompt, then one assistant message with one text
-block per frontier entry. Unlike v1, the session holds no thinking: thinking is
-no part of compaction (see transcript.py). A "context switch" exchange closes
-the session so the model summarizes the trace instead of continuing it. Then `claude -p <instruction> --resume <that session>` runs
-with no tools under the person's own Claude login; the instruction lists the
-frontier and the reply is one JSON object: {"start", "end", "summary"}. The
-system prompt, instruction and context switch are v1's newest wording, which
-names no entry kind as special.
-
-The session files live in a Claude project of the agent's own compaction work
-directory, never the agent's workspace, and are deleted after each call.
+(constructor.construct_turn_priv_cli and priv_session). The first step sends the
+turn's own rows, verbatim; every later step builds the context from the current
+frontier: the prompt, then one assistant message with one text block per
+frontier entry. Unlike v1, the context holds no thinking: thinking is no part of
+compaction (see transcript.py). A "context switch" exchange closes it so the
+model summarizes the trace instead of continuing it. mv2 runs the model once
+over it, with no tools and nothing saved, under the agent's own Claude login
+and storage; the instruction lists the frontier and the reply is one JSON
+object: {"start", "end", "summary"}. The system prompt, instruction and context
+switch are v1's newest wording, which names no entry kind as special.
 """
+import base64
 import json
-import os
-from pathlib import Path
 import re
-import uuid as uuidlib
+
+from multiverse.plugins import api
 
 from ...engine.model import Leaf, Node, leaves_under
 from ...engine.protocol import Merge, MergeError
 
 TIMEOUT = 600
-TIMESTAMP = '2026-04-30T00:00:00.000Z'
-# Identity a merge call must not inherit from the agent session that started it.
-SCRUB = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_MESSAGING_SOCKET',
-         'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_PID', 'CLAUDE_CODE_SESSION_ATTENDED',
-         'CLAUDE_EFFORT', 'CLAUDE_CODE_ENABLE_FUNCTION_HOOKS', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID')
-
 SYSTEM_PROMPT = """\
 You are a JSON-only merge agent. Your sole job is to look at a \
 conversation transcript above and output exactly ONE JSON object \
@@ -103,11 +94,6 @@ BRIDGE_USER = ('[CONTEXT SWITCH] The conversation above is FROZEN — a transcri
                'that frozen trace.')
 BRIDGE_ASSISTANT = ('Understood. The trace above is frozen. I am now in JSON-output mode and will not continue that '
                     'conversation. Awaiting the merge task.')
-
-
-def project_slug(path) -> str:
-    """Claude's project directory name for a working directory."""
-    return re.sub(r'[^a-zA-Z0-9]', '-', str(path))
 
 
 def _clip(text: str, limit: int) -> str:
@@ -183,83 +169,40 @@ def _images(rows) -> list[dict]:
     return found
 
 
-def _row(kind, parent, session_id, cwd, message, **extra) -> dict:
-    return {'parentUuid': parent, 'uuid': str(uuidlib.uuid4()), 'sessionId': session_id, 'type': kind,
-            'timestamp': TIMESTAMP, 'cwd': cwd, 'userType': 'external', 'message': message, **extra}
+def _image_block(block) -> api.ImageBlock | None:
+    """A stored image as the run takes one, or None for one it can't (not inline, an unknown type, over 5 MB)."""
+    source = block.get('source') or {}
+    if source.get('type') != 'base64' or source.get('media_type') not in api.IMAGE_TYPES:
+        return None
+    try:
+        data = base64.b64decode(source.get('data') or '', validate=True)
+    except ValueError:
+        return None
+    return api.ImageBlock(source['media_type'], data) if len(data) <= api.IMAGE_BYTES else None
 
 
-def _assistant(parent, session_id, cwd, model, block, message_id, final) -> dict:
-    return _row('assistant', parent, session_id, cwd, {
-        'id': message_id, 'type': 'message', 'role': 'assistant', 'model': model, 'content': [block],
-        'stop_reason': 'end_turn' if final else None, 'stop_sequence': None, 'usage': {}})
+BRIDGE = (api.Message('user', (api.TextBlock(BRIDGE_USER),)), api.Message('assistant', (api.TextBlock(BRIDGE_ASSISTANT),)))
 
 
-def _metadata(session_id) -> dict:
-    return {'type': 'custom-title', 'customTitle': 'priv_compaction', 'sessionId': session_id}
-
-
-def _close(rows, session_id, cwd, model) -> list[dict]:
-    parent = rows[-1]['uuid'] if rows and rows[-1].get('uuid') else None
-    user = _row('user', parent, session_id, cwd, {'role': 'user', 'content': BRIDGE_USER})
-    reply = _assistant(user['uuid'], session_id, cwd, model, {'type': 'text', 'text': BRIDGE_ASSISTANT},
-                       f'msg_priv{uuidlib.uuid4().hex[:24]}', True)
-    return [*rows, user, reply]
-
-
-def model_of(turn, rows_by_uuid) -> str:
-    """The model that wrote the turn, as its rows name it."""
-    for leaf in turn.leaves:
-        for ref in leaf.refs:
-            message = (rows_by_uuid.get(ref) or {}).get('message') or {}
-            if message.get('role') == 'assistant' and message.get('model'):
-                return message['model']
-    return 'claude-opus-4-7'
-
-
-def session_from_rows(turn, rows_by_uuid, order, session_id, cwd) -> list[dict]:
-    """The first step's session: the turn's own rows, verbatim, rechained as a fresh session.
-
-    What the model reads is unchanged, but each response's recorded token usage
-    is cleared: Claude Code sizes a resumed session from the last usage it finds,
-    and a turn from a session near its context limit would otherwise be refused
-    as "Prompt is too long" before any request, however small the turn.
-    """
+def from_rows(turn, rows, order) -> list:
+    """The first step's context: the turn's own rows (api.Row), verbatim, in history order (mv2 rechains them and
+    clears their recorded usage), then the context switch."""
     wanted = {ref for leaf in ([turn.prompt] if turn.prompt else []) + turn.leaves for ref in leaf.refs}
-    rows, parent = [_metadata(session_id)], None
-    for uuid in order:
-        if uuid not in wanted:
-            continue
-        row = {**rows_by_uuid[uuid], 'sessionId': session_id, 'cwd': cwd, 'parentUuid': parent}
-        for key in ('isSidechain', 'logicalParentUuid'):
-            row.pop(key, None)
-        if isinstance(row.get('message'), dict) and 'usage' in row['message']:
-            row['message'] = {**row['message'], 'usage': {}}
-        rows.append(row)
-        parent = row['uuid']
-    return _close(rows, session_id, cwd, model_of(turn, rows_by_uuid))
+    return [rows[ref] for ref in order if ref in wanted and ref in rows] + list(BRIDGE)
 
 
-def session_from_frontier(turn, frontier, rows_by_uuid, session_id, cwd) -> list[dict]:
-    """A later step's session: the prompt, then one assistant row per frontier entry.
-
-    Images can only ride a user message, so the prompt's own and those of the
-    leaves still on the frontier go with the prompt.
-    """
-    model = model_of(turn, rows_by_uuid)
+def from_frontier(turn, frontier, rows_by_uuid, images=True) -> list:
+    """A later step's context: the prompt, then one assistant message with a text block per frontier entry, then
+    the context switch. Images can only ride a user message, so the prompt's own and those of the leaves still on
+    the frontier go with the prompt."""
     text = (turn.prompt.content.get('text', '') if turn.prompt else '') or '<original user prompt was empty>'
     sources = [rows_by_uuid[ref] for ref in (turn.prompt.refs if turn.prompt else ()) if ref in rows_by_uuid]
     sources += [rows_by_uuid[ref] for entry in frontier if isinstance(entry, Leaf) for ref in entry.refs
                 if ref in rows_by_uuid]
-    pictures = _images(sources)
-    user = _row('user', None, session_id, cwd, {'role': 'user', 'content':
-                [{'type': 'text', 'text': text}, *pictures] if pictures else text})
-    rows, parent, message_id = [_metadata(session_id), user], user['uuid'], f'msg_priv{uuidlib.uuid4().hex[:24]}'
-    for position, entry in enumerate(frontier):
-        row = _assistant(parent, session_id, cwd, model, _block(entry), message_id,
-                         position == len(frontier) - 1)
-        rows.append(row)
-        parent = row['uuid']
-    return _close(rows, session_id, cwd, model)
+    pictures = [found for found in map(_image_block, _images(sources)) if found is not None] if images else []
+    user = api.Message('user', (api.TextBlock(text), *pictures))
+    assistant = api.Message('assistant', tuple(api.TextBlock(_block(entry)['text']) for entry in frontier))
+    return [user, assistant, *BRIDGE]
 
 
 def first_object(text: str):
@@ -298,97 +241,34 @@ def first_object(text: str):
     return None
 
 
-USAGE_LIMIT = re.compile(r'usage limit|limit reached|hit your limit|out of extra usage|spend limit', re.IGNORECASE)
-TRANSIENT = re.compile(r'rate.?limit|overloaded|529|too many requests|timed? ?out|ECONNRESET|socket hang up', re.IGNORECASE)
+# mv2's run errors as merge errors: whether waiting or retrying can help (engine.protocol.MergeError). A timeout, and
+# a kind a later mv2 adds, is a failure for the turn's retries.
+KINDS = {'rate_limit': 'rate_limit', 'usage_limit': 'usage_limit', 'refused': 'refused', 'too_long': 'cannot_run',
+         'invalid_request': 'cannot_run', 'unavailable': 'cannot_run', 'cancelled': 'cancelled'}
 
 
-def interpret(returncode: int, stdout: str, stderr: str) -> Merge:
-    """The merge in Claude's JSON result, or the MergeError that explains why there is none."""
-    try:
-        envelope = json.loads(stdout)
-    except ValueError:
-        envelope = None
-    if not isinstance(envelope, dict):
-        detail = (stderr or stdout or '').strip()[:300] or f'exit {returncode} with no output'
-        kind = 'usage_limit' if USAGE_LIMIT.search(detail) else 'rate_limit' if TRANSIENT.search(detail) else 'failed'
-        raise MergeError(kind, f'claude exited {returncode}: {detail}')
-    result = str(envelope.get('result') or '')
-    status = envelope.get('api_error_status')
-    said = ' '.join(f'{result} {stderr}'.split())[:300]
-    if envelope.get('stop_reason') == 'refusal':
-        raise MergeError('refused', f'the model refused this merge: {said}')
-    if envelope.get('is_error') or returncode != 0:
-        if USAGE_LIMIT.search(said):
-            raise MergeError('usage_limit', said or f'HTTP {status}')
-        if (isinstance(status, int) and (status in (408, 429, 529) or status >= 500)) or TRANSIENT.search(said):
-            raise MergeError('rate_limit', f'HTTP {status}: {said}' if status else said)
-        raise MergeError('failed', f'claude reported an error{f" (HTTP {status})" if status else ""}: {said}')
-    value = first_object(result)
+def parse(text: str) -> Merge:
+    """The merge in the model's reply, or the MergeError that explains why there is none."""
+    value = first_object(text)
     if value is None:
-        raise MergeError('invalid', f'no JSON object in the reply: {result[:200]!r}')
+        raise MergeError('invalid', f'no JSON object in the reply: {text[:200]!r}')
     try:
         return Merge(int(value['start']), int(value['end']), str(value['summary']))
     except (KeyError, TypeError, ValueError) as error:
         raise MergeError('invalid', f'the reply lacked a usable start, end and summary: {error}') from error
 
 
-def environment(retries: int, unset=(), harness=None, storage=None) -> dict[str, str]:
-    """The builder's Claude sees the harness's `env` too (its endpoint or account, say), never a scrubbed name.
-
-    `storage` is the Claude storage the agent's launches use, as mv2 recorded it (ClaudeCompaction.merge_storage):
-    each variable set to its recorded value, or removed where the launch had it unset, so the merge finds its
-    session and runs under the agent's own login whoever started the build. A value and an absence stay apart
-    even where they name one directory: an explicit CLAUDE_CONFIG_DIR moves Claude's login and global config.
-    None: the inherited environment is the agent's own, kept as it is."""
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith('MV2_') and key not in SCRUB and key not in unset}
-    env.update((key, value) for key, value in (harness or {}).items() if key not in SCRUB)
-    for key, value in (storage or {}).items():
-        if value is None:
-            env.pop(key, None)
-        else:
-            env[key] = value
-    env['CLAUDE_CODE_MAX_RETRIES'] = str(retries)
-    return env
-
-
-def command(executable, instruction, session_id, builder) -> list[str]:
-    """v1's command line, with the configured effort and no MCP servers loaded."""
-    strip = lambda text: text.replace('\x00', '')
-    return [executable, '-p', strip(instruction), '--resume', session_id, '--no-session-persistence',
-            '--disable-slash-commands', '--setting-sources', 'user', '--strict-mcp-config', '--tools', '',
-            '--max-turns', '1', '--output-format', 'json', '--model', builder.model, '--effort', builder.effort,
-            '--system-prompt', SYSTEM_PROMPT]
-
-
 def run(source, turn, frontier, builder) -> Merge:
-    """Write the synthetic session, run Claude over it, delete it, and read the merge."""
-    # Which Claude config the merge runs under is settled first: a merge that must be refused writes nothing.
-    env = environment(builder.options.get('claude_max_retries', 3), source.unset_env(), source.harness_env(),
-                      storage=source.merge_storage())
-    session_id = str(uuidlib.uuid4())
-    work = source.work_directory(session_id)  # this call's own folder, so Claude's folder for it is its own too
-    projects = source.claude_home() / 'projects' / project_slug(work)
-    path = projects / f'{session_id}.jsonl'
+    """One merge step: the context for this frontier, run once by mv2 under the agent's own Claude storage."""
+    first = len(frontier) == len(turn.leaves) and all(isinstance(entry, Leaf) for entry in frontier)
+    messages = (from_rows(turn, source.rows, source.order) if first
+                else from_frontier(turn, frontier, source.rows_by_uuid, source.run_images()))
+    instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
     try:
-        first = len(frontier) == len(turn.leaves) and all(isinstance(entry, Leaf) for entry in frontier)
-        rows = (session_from_rows(turn, source.rows_by_uuid, source.order, session_id, str(work)) if first
-                else session_from_frontier(turn, frontier, source.rows_by_uuid, session_id, str(work)))
-        projects.mkdir(parents=True, exist_ok=True)
-        path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
-        instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
-        returncode, stdout, stderr = source.call(command(source.executable(), instruction, session_id, builder),
-                                                 cwd=work, env=env, timeout=TIMEOUT)
-    finally:
-        path.unlink(missing_ok=True)
-        _remove_empty(projects, work, work.parent)
-    return interpret(returncode, stdout, stderr)
-
-
-def _remove_empty(*folders):
-    """Remove each folder that is empty: one another merge of the agent still uses is never empty, so it stays."""
-    for folder in folders:
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
+        reply = source.run_once(messages, prompt=instruction, system=SYSTEM_PROMPT, model=builder.model,
+                                effort=builder.effort, transport_retries=builder.transport_retries, timeout=TIMEOUT)
+    except api.RunError as error:
+        raise MergeError(KINDS.get(error.kind, 'failed'), f'{error.kind}: {error}', retry_after=error.retry_after) from None
+    if reply.stop == 'refusal':
+        raise MergeError('refused', 'the model refused this merge')
+    return parse(reply.text)

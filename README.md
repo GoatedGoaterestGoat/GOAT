@@ -41,7 +41,7 @@ It needs mv2 with plugin API 1.14 or later; mv2 refuses it with a reason otherwi
 | --- | --- |
 | `plugin.json`, `plugin.py` | The manifest and `register()`, which wires everything to mv2 |
 | `engine/` | The harness-independent algorithm: settings, schedulers, trees, building, compacting, the helper actions |
-| `sources/claude/` | Claude Code's source: reading its transcript, merges with `claude -p`, rendering the compacted conversation |
+| `sources/claude/` | Claude Code's source: its turns from mv2's transcript read, the context of each merge mv2 runs, rendering the compacted conversation |
 | `claude/` | The Claude plugin directory mv2 loads into each Claude session: the `session.compact` hook, progress and the status-line triggers |
 | `command.py`, `screens.py` | `mv2 compaction` and the settings screens under the dashboard's `P` |
 | `defaults/settings.json` | The settings defaults (`plugin-settings/compaction.json` in a universe) |

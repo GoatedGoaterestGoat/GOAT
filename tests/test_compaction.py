@@ -167,24 +167,29 @@ class SettingsTest(AgentTest):
         write(self.root / 'plugin-settings' / 'compaction.json', {
             'schema': 2, 'default': {'scheduler': 'proportional', 'budget': 900},
             'harnesses': {'claude': {'builder': {
-                              'effort': 'high', 'claude_max_retries': 5,
+                              'effort': 'high', 'claude_max_retries': 5, 'gateway': 'eu',
                               'rate_limit': {'retries': 4, 'wait_seconds': {'first': 5, 'max': 60}}}},
                           'codex': {'enabled': False, 'default': {'scheduler': 'uniform', 'budget': 10},
                                     'builder': {'model': 'gpt-x'}}}})
         loaded = config.load(self.root)
-        claude = loaded.for_harness('claude', {'model': 'sonnet', 'effort': 'medium', 'claude_max_retries': 3})
+        claude = loaded.for_harness('claude', {'model': 'sonnet', 'effort': 'medium', 'transport_retries': 3})
         codex = loaded.for_harness('codex', {'model': 'codex-default', 'effort': 'medium'})
         pi = loaded.for_harness('pi')
         self.assertEqual([claude.enabled, codex.enabled, pi.enabled], [True, False, True])  # codex opted out
-        self.assertEqual((claude.builder.model, claude.builder.effort, claude.builder.options),
-                         ('sonnet', 'high', {'claude_max_retries': 5}))
+        # claude_max_retries is an earlier GOAT's name for transport_retries, still read; any other field is the
+        # harness's own option.
+        self.assertEqual((claude.builder.model, claude.builder.effort, claude.builder.transport_retries,
+                          claude.builder.options), ('sonnet', 'high', 5, {'gateway': 'eu'}))
         self.assertEqual((claude.builder.rate_limit.retries, claude.builder.rate_limit.first,
                           claude.builder.rate_limit.maximum), (4, 5.0, 60.0))
         self.assertEqual(claude.default.scheduler, 'proportional')
         self.assertEqual((codex.builder.model, codex.builder.effort, codex.builder.options), ('gpt-x', 'medium', {}))
         self.assertEqual(codex.builder.rate_limit, config.RateLimit())
         self.assertEqual(codex.default, config.Schedule('uniform', 10))
-        self.assertEqual(config.describe(claude)['builder']['claude_max_retries'], 5)
+        self.assertEqual(config.describe(claude)['builder']['transport_retries'], 5)
+        both = config.parse({'schema': 2, 'harnesses': {'claude': {'builder': {'claude_max_retries': 5,
+                                                                            'transport_retries': 2}}}})
+        self.assertEqual(both.for_harness('claude', {'transport_retries': 3}).builder.transport_retries, 2)  # the new name wins
 
     def test_mistakes_are_refused_with_their_place(self):
         """A settings mistake (an unknown key, a misplaced section, a top-level enabled, a bad value) is refused with
@@ -374,11 +379,16 @@ class BuildTest(AgentTest):
         threading.Timer(0.2, cancel.set).start()
         with self.assertRaises(Cancelled):
             Build(source, self.store, slow, self.reporter, cancel).turns(source.turns())
+        # A run that comes back cancelled (its harness stopped it) stops the build too, and records no failure.
+        source = FakeSource([turn('x', 3)], [MergeError('cancelled', 'cancelled: stopped')])
+        with self.assertRaises(Cancelled):
+            Build(source, self.store, FAST, self.reporter).turns(source.turns())
+        self.assertNotIn('x', self.store.status().get('failures', {}))
 
     def test_each_kind_of_failed_merge_is_retried_as_its_cause_allows(self):
-        """A usage limit is never retried, a rate limit only until its retries run out (no turn retries on top), and a
-        span that merges nothing fails the turn after its retries instead of looping; each wrong policy spins or
-        spends tokens unseen."""
+        """A usage limit, or a merge the harness cannot run as it is ("Prompt is too long"), is never retried, a rate
+        limit only until its retries run out (no turn retries on top), and a span that merges nothing fails the turn
+        after its retries instead of looping; each wrong policy spins or spends tokens unseen."""
         class Degenerate(FakeSource):
             def merge(self, turn, frontier, builder):
                 self.calls += 1
@@ -386,6 +396,8 @@ class BuildTest(AgentTest):
 
         cases = [('usage limit', FakeSource([turn('u', 3)], [MergeError('usage_limit', 'limit reached')]), 1,
                   'usage_limit'),
+                 ('cannot run', FakeSource([turn('c', 3)], [MergeError('cannot_run', 'too_long: Prompt is too long')]),
+                  1, 'cannot_run'),
                  ('rate limit', FakeSource([turn('r', 3)], [MergeError('rate_limit', 'HTTP 429')] * 10), 4,
                   'still rate limited after 3 retries'),
                  ('a span that merges nothing', Degenerate([turn('i', 3)]), 4, 'invalid')]

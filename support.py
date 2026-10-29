@@ -6,6 +6,7 @@ reaches a harness through here. The sources are imported here, at module level:
 a process that reloads the plugin (mv2's loader.reset) then never mixes one
 copy's engine with another copy's source.
 """
+from multiverse.plugins import api
 from .engine import config, pipeline
 from .sources import claude
 
@@ -28,6 +29,14 @@ def builder_support(family):
     return dict(module.BUILDER_DEFAULTS), module.check_builder
 
 
+def _harness(root, name):
+    """The universe's api.Harness that checks a builder's models, or None where it can't be had."""
+    try:
+        return MV.universe(root).harness(name) if MV is not None else None
+    except api.Error:
+        return None
+
+
 def state(root, harness, family, loaded=None):
     """(settings, None) for a harness in the universe at `root`, or (None, why its settings cannot be used).
 
@@ -45,7 +54,7 @@ def state(root, harness, family, loaded=None):
     except ValueError as error:
         return None, str(error)
     try:
-        check(settings.builder)
+        check(settings.builder, _harness(root, harness))
     except ValueError as error:
         return None, f'{config.path(root)}: harnesses.{harness}.builder: {error}'
     return settings, None

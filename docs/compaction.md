@@ -86,7 +86,7 @@ model, effort and own options, and checks them.
         "model": "sonnet",
         "fallback_model": "claude-sonnet-4-6",
         "effort": "medium",
-        "claude_max_retries": 3,
+        "transport_retries": 3,
         "background": true,
         "concurrency": 1,
         "turn_retries": 3,
@@ -103,10 +103,10 @@ model, effort and own options, and checks them.
 | `default` | The scheduler of every agent that has none of its own, its budget and `image_mode`. |
 | `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). |
 | `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead. Claude: default `claude-sonnet-4-6`. Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
-| `builder.claude_max_retries` | Claude only: Claude Code's own quick retries inside each call (`CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). |
+| `builder.transport_retries` | How often the harness's run retries a failed request itself before GOAT's own retries (Claude: Claude Code's `CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). Earlier settings called it `claude_max_retries`, which is still read. |
 | `builder.background` | Build each turn's tree as soon as the turn ends. |
 | `builder.concurrency` | How many turns are built at once (each turn's merges run one after another). |
-| `builder.turn_retries` | Immediate retries of a turn whose build failed (a refusal, an unusable reply, a crash), resuming from the merges that succeeded. |
+| `builder.turn_retries` | Immediate retries of a turn whose build failed (a refusal, an unusable reply, a crash), resuming from the merges that succeeded. Never after a usage limit or a merge the harness can't run as it is (its context too long, a request refused before anything is sent, the harness unavailable), where a retry can't help; a run cancelled under it stops the build without recording a failure. |
 | `builder.rate_limit.retries`, `wait_seconds` | Retries of one merge call that was rate limited, overloaded or failed in the API, waiting `first` seconds, multiplied by `multiplier` each time up to `max`. |
 
 A missing settings file means the defaults above. A top-level `enabled` is
@@ -314,40 +314,25 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   turn ends (again once its rows are stored), every 15 s while a builder runs,
   after each `/compact` and by `mv2 compaction AGENT` (the plugin's `status`
   helper action). A running `/compact` shows its progress in the same slot.
-- **Merges** are v1's privileged CLI merges, unchanged: `claude -p --resume
-  <synthetic session>` with no tools, using your Claude login, v1's newest
-  system prompt and instruction. They run under the Claude config the agent's
-  launches use, whoever starts the build (a shell with another
-  `CLAUDE_CONFIG_DIR`, say): mv2's record of `CLAUDE_CONFIG_DIR` is replayed
-  exactly, a value (a relative one resolved against the agent's workspace, as
-  its launch did) or its absence or empty value together with the launch's
-  `HOME`.
-- **Agents launched before mv2 recorded their Claude config.** Until its next
-  resume, such an agent compacts and builds from its own session (its turn
-  ends, `/compact`, Claude's automatic compaction): that session inherited
-  what its launch used, so its transcript and merges use the inherited
-  `CLAUDE_CONFIG_DIR` (a relative value against the agent's workspace), or
-  `HOME/.claude` when it is unset or empty. A build started elsewhere (a
-  shell, the dashboard) can't tell which config is the agent's, so it fails
-  with the reason before anything is written.
-- **Merge sessions.** The first step's session holds the turn's own
-  rows, without thinking; later steps rebuild it from the current frontier (the
+- **Merges** are v1's privileged CLI merges, run through mv2's one-shot run
+  (plugin API 1.14, `harness.run_once`): one model reply, with no tools and
+  nothing saved, using v1's newest system prompt and instruction. GOAT builds
+  the context; mv2 writes it as a session Claude resumes, runs `claude -p`,
+  and removes what it wrote. The first step's context is the turn's own rows,
+  without thinking; later steps build it from the current frontier (the
   prompt, then one assistant message with each summary, text and tool exchange
-  as text).
-  Each call works in a folder of its own,
-  `~/.multiverse/runs/compaction/<agent id>/<call id>`, a Claude project whose
-  session file Claude reads under `~/.claude/projects/`. After the call GOAT
-  deletes the session and removes both folders (and the agent's, once empty),
-  so nothing outlives the agent; a merge killed mid-call can leave its two
-  empty folders. The path is short on purpose: Claude cuts a project name
-  longer than 200 characters to its first 200 plus a hash, so a merge working
-  inside a deep agent folder would find no session. It is outside every
-  project too, so no project's CLAUDE.md lies above it. Earlier versions left
-  one empty folder per agent under `~/.claude/projects/` (named after the
-  agent's `compaction/work` or `~/.multiverse/runs/compaction/<agent id>`) and
-  in `~/.multiverse/runs/compaction/`; they hold no files and can be deleted.
-  A refused merge is retried like any other failure (`turn_retries`),
-  unchanged.
+  as text); both end with v1's context switch. A run uses the Claude login and
+  config the agent's launches use, as mv2 recorded them, whoever starts the
+  build (a shell or the dashboard); an agent launched before mv2 recorded
+  them, until its next resume, builds only from its own session (its turn
+  ends, `/compact`), which inherited what its launch used, and a build started
+  elsewhere fails with mv2's reason. The models and efforts are checked
+  against those Claude takes (`harness.check`) before any run. A refused merge
+  is retried like any other failure (`turn_retries`), unchanged. mv2 keeps one
+  empty folder per agent under `~/.multiverse/runs/compaction/`, where its runs
+  for that agent go; nothing of a run stays in it. Earlier versions ran
+  `claude -p` themselves and could leave an empty folder per agent under
+  `~/.claude/projects/`; those hold no files and can be deleted.
 - **History across compactions.** Claude keeps every row in the transcript and
   links each boundary to the conversation before it, so later compactions read
   the whole conversation as it was. GOAT reads it through mv2 (plugin API

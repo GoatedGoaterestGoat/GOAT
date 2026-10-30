@@ -101,7 +101,7 @@ model, effort and own options, and checks them.
 | --- | --- |
 | `harnesses.<name>.enabled` | `false` keeps this harness's sessions on their own compaction while the plugin is on. Turning it (or the plugin) off takes effect at once, in running agents too: their next `/compact` is the harness's own. Turning it on reaches an agent at its next launch; one launched with compaction on and turned off meanwhile gets it back at once. |
 | `default` | The scheduler of every agent that has none of its own, its budget and `image_mode`. |
-| `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). |
+| `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). A model that takes no effort builds without one: on Bedrock, Vertex and Foundry `sonnet` is `claude-sonnet-4-5`. |
 | `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead. Claude: default `claude-sonnet-4-6`. Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
 | `builder.claude_max_retries` | Claude: how often its run retries a failed request itself before GOAT's own retries (Claude Code's `CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). It is the builder's `transport_retries`, which a later harness may store under that name; for Claude it keeps this name, which a GOAT before 469dd94 also reads, so going back to an older GOAT keeps compaction on. `transport_retries` is refused for Claude (by `mv2 plugins settings --set`, launches and `mv2 doctor`), naming the key to use; the neutral name becomes Claude's once those GOATs are gone. |
 | `builder.background` | Build each turn's tree as soon as the turn ends. |
@@ -331,7 +331,10 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   them, until its next resume, builds only from its own session (its turn
   ends, `/compact`), which inherited what its launch used, and a build started
   elsewhere fails with mv2's reason. The models and efforts are checked
-  against those Claude takes (`harness.check`) before any run. A refused merge
+  against those Claude takes (`harness.check`) before any run, the model and
+  the fallback model each on its own: one mv2's catalog lists with no efforts
+  builds without one (`build.log` says so once per build), while a model Claude can't use there, or an effort a model
+  offers others of, turns compaction off with mv2's reason. A refused merge
   is retried like any other failure (`turn_retries`), unchanged. Nothing of a
   run stays: mv2 removes its folders under `~/.multiverse/runs/` afterwards.
   Earlier versions ran

@@ -60,6 +60,36 @@ BUILDER_DEFAULTS = {'model': 'sonnet', 'fallback_model': 'claude-sonnet-4-6', 'e
 TRANSPORT_RETRIES = (0, 15)
 
 
+class NotTaken(ValueError):
+    """A model Claude can't use for this provider, or an effort it doesn't offer: mv2's reason."""
+
+
+LONG_CONTEXT = '[1m]'  # Claude's suffix for a model's long context window: the same model in mv2's catalog
+
+
+def _takes_none(harness, model):
+    """Whether mv2's catalog lists `model` (an ID harness.check resolved) with no efforts at all. A model that takes
+    efforts but has no default also checks with effort None, so the catalog decides, not that."""
+    ident = model[:-len(LONG_CONTEXT)] if isinstance(model, str) and model.endswith(LONG_CONTEXT) else model
+    listed = next((entry for entry in harness.models().models if entry.id == ident), None)
+    return listed is not None and not listed.efforts
+
+
+def effort_for(harness, model, effort):
+    """The effort a run of `model` uses: `effort`, or None for a model that takes no effort at all (on Bedrock, Vertex
+    and Foundry `sonnet` is claude-sonnet-4-5), which then builds without one, as it did when Claude ignored the
+    flag. Raises NotTaken with mv2's reason for a model that can't be used, or an effort a model that takes efforts
+    doesn't offer. harness.check's own errors (access denied, models unreadable) pass through."""
+    found = harness.check(model, effort=effort)
+    if found.ok:
+        return effort
+    if effort is not None:
+        plain = harness.check(model)
+        if plain.ok and plain.verified and _takes_none(harness, plain.model):
+            return None
+    raise NotTaken(found.reason)
+
+
 def check_builder(builder, harness=None):
     """Raise ValueError naming the field when Claude cannot build trees with these settings. With `harness` (the
     universe's api.Harness) the model, fallback model and effort are checked against the models Claude takes; without
@@ -73,9 +103,10 @@ def check_builder(builder, harness=None):
         try:
             for field, model in (('model', builder.model), ('fallback_model', builder.fallback_model)):
                 if model:
-                    found = harness.check(model, effort=builder.effort)
-                    if not found.ok:
-                        raise ValueError(f'{field} {model!r}: {found.reason}')
+                    try:
+                        effort_for(harness, model, builder.effort)
+                    except NotTaken as error:
+                        raise ValueError(f'{field} {model!r}: {error}') from None
         except (api.AccessDenied, api.ModelsUnavailable):
             pass  # compaction is off here, or the models can't be read now: what can be told was
     low, high = TRANSPORT_RETRIES
@@ -106,6 +137,7 @@ class ClaudeCompaction:
         self._lock = threading.Lock()
         self._cancelled = False
         self._images = None
+        self._efforts: dict = {}  # (model, effort): the effort its runs use
 
     # Runs ------------------------------------------------------------------
 
@@ -115,6 +147,22 @@ class ClaudeCompaction:
 
     def check_builder(self, builder):
         check_builder(builder, self._harness())
+
+    def run_effort(self, model, effort):
+        """The effort a run of `model` uses (effort_for), asked once per model; `effort` itself when the models can't
+        be read now or don't take it, so the run judges it and says why."""
+        harness = self._harness()
+        if harness is None:
+            return effort
+        if (model, effort) not in self._efforts:
+            try:
+                used = effort_for(harness, model, effort)
+            except (NotTaken, api.AccessDenied, api.ModelsUnavailable):
+                return effort
+            if used is None and effort is not None:  # once per build: why the configured effort isn't used
+                self.store.log(f'{model} takes no effort, so its merges run without one (effort {effort} is not used)')
+            self._efforts[model, effort] = used
+        return self._efforts[model, effort]
 
     def run_images(self) -> bool:
         """Whether the run carries images (asked once)."""

@@ -266,7 +266,7 @@ def run(source, turn, frontier, builder) -> Merge:
     instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
     try:
         reply = source.run_once(messages, prompt=instruction, system=SYSTEM_PROMPT, model=builder.model,
-                                effort=builder.effort, transport_retries=builder.transport_retries, timeout=TIMEOUT)
+                                effort=source.run_effort(builder.model, builder.effort), transport_retries=builder.transport_retries, timeout=TIMEOUT)
     except api.RunError as error:
         kind = KINDS.get(error.kind, 'failed')
         said = str(error) if kind == error.kind else f'{error.kind}: {error}'  # the run's own kind, where it says more

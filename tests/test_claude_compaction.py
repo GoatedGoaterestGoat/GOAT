@@ -541,6 +541,9 @@ class MergeTest(Fixture):
             def run_images(self):
                 return False
 
+            def run_effort(self, model, effort):
+                return effort
+
             def run_once(self, messages, **request):
                 if isinstance(self.outcome, Exception):
                     raise self.outcome
@@ -805,6 +808,67 @@ class AdapterTest(Fixture):
         capability = compaction_capability(self.session())
         self.assertEqual(capability.state, 'error')
         self.assertIn(detail, capability.reason)
+
+    def test_the_default_builder_builds_on_every_claude_provider_without_an_effort_where_the_model_takes_none(self):
+        """On Bedrock, Vertex and Foundry `sonnet` is claude-sonnet-4-5, which takes no effort: checked at the default
+        effort, GOAT turned itself off there (Claude compacted alone) and the run refused the pair. Such a model builds
+        without an effort, the fallback keeps its own, and what Claude can't take there still turns GOAT off."""
+        from dataclasses import replace
+        support, providers = compaction('support'), ('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
+                                                     'CLAUDE_CODE_USE_FOUNDRY')
+        r, _ = conversation()
+        self.write_transcript(r.rows[:12])
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        on = [(None, 'sonnet', 'medium')]  # the Anthropic API: unchanged
+        on += [(variable, 'sonnet', None) for variable in providers]
+        on += [('CLAUDE_CODE_USE_BEDROCK', 'claude-sonnet-4-6', 'medium')]  # the fallback model takes efforts
+        for variable, model, effort in on:
+            with self.subTest(provider=variable, model=model), patch.dict(os.environ, {variable: '1'} if variable else {}):
+                for other in set(providers) - {variable}:
+                    os.environ.pop(other, None)
+                settings, problem = support.state(self.root, 'claude', 'claude')
+                self.assertIsNone(problem)
+                self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
+                source = self.source()
+                turn = source.turns()[0]
+                source.merge(turn, list(turn.leaves), replace(settings.builder, model=model))
+                argv = self.calls()[-1]['argv']
+                log = source.store.directory / 'build.log'
+                noted = log.exists() and 'takes no effort, so its merges run without one' in log.read_text()
+                if effort is None:
+                    self.assertNotIn('--effort', argv)
+                    self.assertTrue(noted)  # whoever set an effort sees why it isn't used
+                else:
+                    self.assertEqual(argv[argv.index('--effort') + 1], effort)
+                if log.exists():
+                    log.unlink()
+        # "Takes none" is the catalog's word: a model that takes efforts but has no default also checks with effort
+        # None, and must keep refusing an effort it doesn't offer instead of dropping it silently.
+        from multiverse.plugins import api
+        effort_for, NotTaken = compaction('sources.claude').effort_for, compaction('sources.claude').NotTaken
+
+        class Harness:
+            def __init__(self, efforts):
+                self.efforts = efforts
+
+            def check(self, model, effort=None):
+                taken = effort is None or effort in self.efforts
+                return api.ModelCheck(ok=taken, model='m', effort=None, verified=True,
+                                      reason=None if taken else f'm does not take effort {effort}')
+
+            def models(self):
+                return api.ModelCatalog(models=(api.Model(id='m', name='m', efforts=self.efforts),), free_form=False,
+                                        source='table')
+        self.assertIsNone(effort_for(Harness(()), 'm', 'medium'))
+        with self.assertRaises(NotTaken):
+            effort_for(Harness(('low', 'high')), 'm', 'medium')
+        off = [({'effort': 'extreme'}, "fallback_model 'claude-sonnet-4-6': claude-sonnet-4-6 does not take effort extreme"),
+               ({'model': 'claude-mythos-5'}, "model 'claude-mythos-5': claude-mythos-5 isn't offered on")]
+        with patch.dict(os.environ, {'CLAUDE_CODE_USE_BEDROCK': '1'}):
+            for builder, reason in off:
+                with self.subTest(reason=reason):
+                    configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': builder}}})
+                    self.assertIn(reason, support.state(self.root, 'claude', 'claude')[1] or '')
 
     def test_the_compaction_capability_says_whether_this_session_compacts(self):
         """Judged by the launch's own plugins entry (6bf44a3, b5d2d89) and by the bridge it needs; "supported" for a

@@ -265,7 +265,8 @@ class CompactionScreen(SchedulerScreen):
         problem = overview.get('problem')
         self.query_one("#compaction-problem").display = bool(problem)
         self.query_one("#compaction-problem", Static).update(f"The compaction settings cannot be used: {problem}" if problem else "")
-        widgets = []
+        # Keys GOAT ignores, named so a typo stays visible (they never turn compaction off).
+        widgets = [Static(line, classes="cwarn", markup=False) for line in overview.get('unknown', ())]
         for title, items in sections(overview):
             widgets.append(Static(title, classes="csection", markup=False))
             widgets += self.field_rows(items)

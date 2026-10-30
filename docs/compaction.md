@@ -112,6 +112,16 @@ model, effort and own options, and checks them.
 A missing settings file means the defaults above. A top-level `enabled` is
 refused: `plugins.json` is the switch.
 
+**Settings GOAT doesn't know.** A key GOAT doesn't know is ignored, never
+refused, so a file a newer GOAT wrote keeps an older one working. That
+includes a builder option the harness's defaults don't name; Claude has none
+besides `claude_max_retries`. But it is named, so a typo stays visible:
+`mv2 doctor` and the settings screen say
+`…/compaction.json: unknown setting harnesses.claude.builder.efort: ignored`.
+`mv2 plugins settings --set` refuses a key GOAT doesn't know that the file
+doesn't already hold, and writes nothing. A known key with a bad value still
+turns compaction off, as above.
+
 **Before the plugin: `compaction.json`.** Universes made before compaction
 became a plugin have `compaction.json` at their root (`"schema": 1`), with a
 top-level `enabled` (off by default) and `harnesses.<name>.enabled` deciding

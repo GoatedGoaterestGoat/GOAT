@@ -57,6 +57,8 @@ BUILDER = ('model', 'fallback_model', 'effort', 'transport_retries', 'background
 # Builder fields stored under another name, read as theirs: {stored name: field}. Claude's settings keep
 # claude_max_retries, which a GOAT before 469dd94 also reads, so a downgrade keeps compaction on.
 RENAMED = {'claude_max_retries': 'transport_retries'}
+SCHEDULE = ('scheduler', 'budget', 'k', 'recency_ratio', 'recency_half_life', 'image_mode')
+RATE_LIMIT, WAIT_SECONDS = ('retries', 'wait_seconds'), ('first', 'multiplier', 'max')
 
 
 @dataclass(frozen=True)
@@ -134,13 +136,26 @@ class Config:
     shared: dict = field(default_factory=dict)
     harnesses: dict = field(default_factory=dict)
     schema: int = 1
+    # Dotted paths of the keys GOAT doesn't know, set aside: a file a newer GOAT wrote keeps an older one working, and
+    # mv2 doctor and the settings screen name them, so a typo stays visible (the user's rule, 2026-10-30).
+    unknown: tuple = ()
 
     def for_harness(self, name: str, defaults: dict | None = None) -> Settings:
-        """One harness's settings; `defaults` are its builder defaults (CompactionSource.builder_defaults)."""
+        """One harness's settings; `defaults` are its builder defaults (CompactionSource.builder_defaults), whose
+        own options are the only ones it takes: any other builder option is set aside (unknown_options)."""
         override = self.harnesses.get(name, {})
         merged = {**self.shared, **{key: override[key] for key in SHARED if key in override}}
         merged['builder'] = _merge(_renamed(defaults or {}), _renamed(override.get('builder', {})))
+        if defaults is not None and isinstance(merged['builder'], dict):
+            unknown = set(self.unknown_options(name, defaults))
+            merged['builder'] = {key: value for key, value in merged['builder'].items() if key not in unknown}
         return _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
+
+    def unknown_options(self, name: str, defaults: dict) -> list[str]:
+        """The builder options harness `name` has written that its source doesn't have (none of its defaults)."""
+        builder = _renamed((self.harnesses.get(name) or {}).get('builder') or {})
+        own = {key for key in _renamed(defaults) if key not in BUILDER}
+        return sorted(key for key in builder if key not in BUILDER and key not in own) if isinstance(builder, dict) else []
 
 
 def _renamed(builder):
@@ -160,6 +175,49 @@ def _merge(base, override):
     for key, value in override.items():
         result[key] = _merge(base[key], value) if isinstance(value, dict) and isinstance(base.get(key), dict) else value
     return result
+
+
+def _set_aside(value):
+    """The settings without the keys GOAT doesn't know, and those keys' dotted paths (Config.unknown). Known keys
+    with bad values are still refused by parse; builder options are each harness's own (Config.for_harness)."""
+    unknown = []
+
+    def keep(item, allowed, where):
+        if not isinstance(item, dict):
+            return item  # refused by parse, as before
+        unknown.extend(where + str(key) for key in item if key not in allowed)
+        return {key: entry for key, entry in item.items() if key in allowed}
+
+    top = keep(value, ('schema', *SHARED, 'harnesses'), '')
+    if 'default' in top:
+        top['default'] = keep(top['default'], SCHEDULE, 'default.')
+    if isinstance(top.get('harnesses'), dict):
+        harnesses = {}
+        for name, override in top['harnesses'].items():
+            where = f'harnesses.{name}.'
+            override = keep(override, SECTION, where)
+            if isinstance(override, dict) and 'default' in override:
+                override['default'] = keep(override['default'], SCHEDULE, where + 'default.')
+            builder = override.get('builder') if isinstance(override, dict) else None
+            if isinstance(builder, dict) and isinstance(builder.get('rate_limit'), dict):
+                limits = keep(builder['rate_limit'], RATE_LIMIT, where + 'builder.rate_limit.')
+                if 'wait_seconds' in limits:
+                    limits['wait_seconds'] = keep(limits['wait_seconds'], WAIT_SECONDS,
+                                                  where + 'builder.rate_limit.wait_seconds.')
+                override['builder'] = {**builder, 'rate_limit': limits}
+            harnesses[name] = override
+        top['harnesses'] = harnesses
+    return top, unknown
+
+
+def written(value) -> Config:
+    """Which keys the settings hold, their values unchecked: what unknown keys they have, also in a file whose other
+    values parse would refuse."""
+    if not isinstance(value, dict):
+        return Config()
+    kept, unknown = _set_aside(value)
+    harnesses = kept.get('harnesses') if isinstance(kept.get('harnesses'), dict) else {}
+    return Config({}, {name: item for name, item in harnesses.items() if isinstance(item, dict)}, 1, tuple(unknown))
 
 
 def _fields(value, allowed, where):
@@ -185,7 +243,7 @@ def _number(value, where, low=0.0, strict=False):
 
 
 def parse_schedule(value, where='scheduler settings') -> Schedule:
-    value = _fields(value, ('scheduler', 'budget', 'k', 'recency_ratio', 'recency_half_life', 'image_mode'), where)
+    value = _fields(value, SCHEDULE, where)
     name = value.get('scheduler', 'last_k_raw')
     if name not in SCHEDULERS:
         raise ValueError(f'Unknown scheduler {name!r}; choose one of {", ".join(SCHEDULERS)}')
@@ -305,8 +363,8 @@ def _settings(value, where) -> Settings:
     background = builder.get('background', True)
     if not isinstance(background, bool):
         raise ValueError(f'{where}: builder.background must be true or false')
-    limits = _fields(builder.get('rate_limit', {}), ('retries', 'wait_seconds'), f'{where}: builder.rate_limit')
-    waits = _fields(limits.get('wait_seconds', {}), ('first', 'multiplier', 'max'), f'{where}: builder.rate_limit.wait_seconds')
+    limits = _fields(builder.get('rate_limit', {}), RATE_LIMIT, f'{where}: builder.rate_limit')
+    waits = _fields(limits.get('wait_seconds', {}), WAIT_SECONDS, f'{where}: builder.rate_limit.wait_seconds')
     rate_limit = RateLimit(
         _integer(limits.get('retries', 10), f'{where}: rate_limit.retries'),
         _number(waits.get('first', 20), f'{where}: wait_seconds.first', strict=True),
@@ -330,6 +388,7 @@ def parse(value) -> Config:
     """Settings as written: schema 2 (plugin-settings/compaction.json) or schema 1 (compaction.json, the default)."""
     if isinstance(value, dict) and 'builder' in value:
         raise ValueError('builder settings belong to one harness: move them to harnesses.<name>.builder')
+    value, unknown = _set_aside(value) if isinstance(value, dict) else (value, [])
     value = _fields(value, ('schema', *SHARED, 'harnesses'), 'compaction settings')
     schema = value.get('schema', 1)
     if schema not in (1, 2):
@@ -345,7 +404,7 @@ def parse(value) -> Config:
     shared = {key: value[key] for key in SHARED if key in value}
     if schema == 2:
         shared['enabled'] = True  # the plugin is on wherever these settings are read
-    config = Config(shared, dict(harnesses), schema)
+    config = Config(shared, dict(harnesses), schema, tuple(unknown))
     # Report a mistake in any section now, not when that harness first compacts.
     _settings(config.shared, 'compaction settings')
     for name in harnesses:

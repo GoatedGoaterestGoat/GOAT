@@ -226,8 +226,9 @@ def overview(root=None):
                         'scheduler': schedule.settings(), 'scheduler_from': origin, **_stored_counts(store),
                         'activity': _activity(store), 'failed_turns': len(status.get('failures', {})),
                         'last_error': errors[-1].get('message') if errors else None})
+    unknown = support.unknown_lines(root, support.unknown(loaded, families)) if not problem else []
     return {'universe': str(root), 'path': str(path), 'exists': path.exists(), 'schema': loaded.schema,
-            'problem': problem, 'file': written,
+            'problem': problem, 'unknown': unknown, 'file': written,
             'enabled': shared.enabled, 'default': shared.default.settings(), 'harnesses': rows, 'agents': members,
             'agents_note': note,
             'schedulers': {name: list(fields) for name, fields in SCHEDULERS.items()}, 'image_modes': list(IMAGE_MODES)}

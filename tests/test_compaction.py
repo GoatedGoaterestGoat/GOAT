@@ -179,7 +179,9 @@ class SettingsTest(AgentTest):
         # claude_max_retries is an earlier GOAT's name for transport_retries, still read; any other field is the
         # harness's own option.
         self.assertEqual((claude.builder.model, claude.builder.effort, claude.builder.transport_retries,
-                          claude.builder.options), ('sonnet', 'high', 5, {'gateway': 'eu'}))
+                          claude.builder.options), ('sonnet', 'high', 5, {}))
+        # A harness's options are those its builder defaults name; another is set aside and named, never refused.
+        self.assertEqual(loaded.unknown_options('claude', {'model': 'sonnet', 'claude_max_retries': 3}), ['gateway'])
         self.assertEqual((claude.builder.rate_limit.retries, claude.builder.rate_limit.first,
                           claude.builder.rate_limit.maximum), (4, 5.0, 60.0))
         self.assertEqual(claude.default.scheduler, 'proportional')
@@ -195,23 +197,35 @@ class SettingsTest(AgentTest):
         self.assertEqual((plain.builder.transport_retries, plain.builder.options), (3, {}))
 
     def test_mistakes_are_refused_with_their_place(self):
-        """A settings mistake (an unknown key, a misplaced section, a top-level enabled, a bad value) is refused with
-        where it is, never silently ignored."""
+        """A settings mistake (a misplaced section, a top-level enabled, a bad value) is refused with where it is,
+        never silently ignored; a key GOAT doesn't know is set aside and named instead (the next test)."""
         cases = [({'enabled': 'yes'}, 'enabled'), ({'default': {'scheduler': 'nope'}}, 'Unknown scheduler'),
                  ({'default': {'scheduler': 'uniform', 'k': 2}}, 'does not take'),
                  ({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
                  ({'harnesses': {'claude': {'builder': {'concurrency': 0}}}}, 'concurrency'),
-                 ({'harnesses': {'claude': {'builder': {'rate_limit': {'claude_max_retries': 3}}}}}, 'rate_limit'),
                  ({'harnesses': {'claude': {'builder': {'rate_limit': {'wait_seconds': {'first': 10, 'max': 5}}}}}}, 'max'),
                  ({'harnesses': {'claude': {'builder': {'model': ''}}}}, 'harnesses.claude'),
                  ({'harnesses': {'claude': {'builder': {'fallback_model': 5}}}}, 'fallback_model'),
-                 ({'colour': 'red'}, 'Unknown'),
                  ({'schema': 2, 'enabled': True}, 'plugins.json turns compaction on or off'),
                  ({'schema': 3}, 'Unsupported')]
         for value, expected in cases:
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, expected):
                     config.parse(value)  # what every settings file and every conversion goes through
+
+
+    def test_a_key_goat_does_not_know_is_set_aside_and_named_wherever_it_is(self):
+        """The user's rule: a settings file a newer GOAT wrote keeps an older one working, so an unknown key is ignored,
+        not refused; but it is named (mv2 doctor, the settings screen), or a typo would pass unseen."""
+        value = {'schema': 2, 'colour': 1, 'default': {'scheduler': 'uniform', 'colour': 2},
+                 'harnesses': {'claude': {'colour': 3, 'default': {'colour': 4},
+                                          'builder': {'rate_limit': {'colour': 5, 'wait_seconds': {'colour': 6}}}}}}
+        loaded = config.parse(value)
+        self.assertEqual(sorted(loaded.unknown), ['colour', 'default.colour', 'harnesses.claude.builder.rate_limit.colour',
+                                                  'harnesses.claude.builder.rate_limit.wait_seconds.colour',
+                                                  'harnesses.claude.colour', 'harnesses.claude.default.colour'])
+        self.assertEqual(loaded.for_harness('codex').default.scheduler, 'uniform')  # what it knows still applies
+        self.assertEqual(config.parse({'schema': 2}).unknown, ())
 
 
 class ArgumentsTest(unittest.TestCase):

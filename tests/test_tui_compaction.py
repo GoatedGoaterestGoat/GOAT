@@ -56,7 +56,7 @@ class FakeBackend(DemoBackend):
     def __init__(self):
         super().__init__()
         self.file = copy.deepcopy(FILE)
-        self.problem = None
+        self.problem, self.unknown = None, []
         self.saved, self.previews, self.schedulers = [], [], []
         self.error = None
         self.agent = {"id": "a1", "name": "reviewer", "harness": "claude", "live": "alive",
@@ -64,7 +64,7 @@ class FakeBackend(DemoBackend):
                       "trees": 3, "turns": 4, "activity": "building", "failed_turns": 1, "last_error": "refused"}
 
     def compaction_overview(self, root):
-        return overview(self.file, self.problem, [self.agent])
+        return {**overview(self.file, self.problem, [self.agent]), "unknown": list(self.unknown)}
 
     def save_compaction(self, root, file):
         if self.error:
@@ -257,8 +257,11 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
     async def test_save_sends_only_the_edits_and_a_rejected_save_stays_open(self):
         """The widgets' values reach the backend as only the edits and the screen closes; a rejected save stays open
         with its error and escape discards, since closing on a rejected save would read as saved."""
+        self.backend.unknown = ["/demo/compaction.json: unknown setting colour: ignored (a typo?)"]
         async with self.app.run_test(size=(100, 40)) as pilot:
             screen = await self.open(pilot)
+            warnings = " ".join(str(line.render()) for line in screen.query(".cwarn"))
+            self.assertIn("unknown setting colour", warnings)  # named, never a refusal
             self.widget(screen, "shared.k").value = "9"
             self.backend.error = "effort must be one of low, medium"
             await pilot.press("ctrl+enter")

@@ -37,6 +37,23 @@ def _harness(root, name):
         return None
 
 
+def unknown(loaded, families) -> list[str]:
+    """The dotted path of every setting GOAT doesn't know and ignores: the file's own (Config.unknown) and, for each
+    harness with a compaction source ({name: family}), the builder options that source doesn't have."""
+    paths = list(loaded.unknown)
+    for name in sorted(families):
+        support = builder_support(families[name])
+        if support is not None:
+            paths += [f'harnesses.{name}.builder.{key}' for key in loaded.unknown_options(name, support[0])]
+    return paths
+
+
+def unknown_lines(root, paths) -> list[str]:
+    """How mv2 doctor and the settings screen name them: the file, the key, and that it is ignored."""
+    return [f"{config.path(root)}: unknown setting {path}: ignored (a typo, or a newer GOAT's setting?)"
+            for path in paths]
+
+
 def state(root, harness, family, loaded=None):
     """(settings, None) for a harness in the universe at `root`, or (None, why its settings cannot be used).
 

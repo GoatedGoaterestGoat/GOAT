@@ -780,7 +780,6 @@ class AdapterTest(Fixture):
         cases = [({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
                   'does not take effort extreme'),  # checked against the models Claude takes (harness.check)
-                 ({'harnesses': {'claude': {'enabled': True, 'builder': {'colour': 'red'}}}}, 'colour'),
                  # written by hand (mv2 plugins settings --set): a GOAT before 469dd94 refuses the neutral name
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'transport_retries': 4}}}},
                   'transport_retries: this harness stores it as claude_max_retries'),
@@ -808,6 +807,36 @@ class AdapterTest(Fixture):
         capability = compaction_capability(self.session())
         self.assertEqual(capability.state, 'error')
         self.assertIn(detail, capability.reason)
+
+    def test_an_unknown_setting_keeps_compaction_on_and_is_named_but_set_adds_none(self):
+        """The user's rule: a key GOAT doesn't know (a newer GOAT's, or a typo) never turns compaction off, so a downgrade
+        keeps working, but mv2 doctor and the settings screen name it; `mv2 plugins settings --set` of a key not there
+        yet is a typo at the moment of typing, refused with nothing written."""
+        from multiverse import plugins
+        from multiverse.tools import doctor
+        command = compaction('command')
+        configure(self.root, {'colour': 'red', 'harnesses': {'claude': {'enabled': True, 'builder': {'colur': 'x'}}}})
+        file = self.root / 'plugin-settings' / 'compaction.json'
+        self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
+        named = [f'{file}: unknown setting {key}: ignored' for key in ('colour', 'harnesses.claude.builder.colur')]
+        problems = doctor.run(self.root)['problems']
+        for line in named:
+            self.assertTrue(any(problem.startswith('Plugin compaction: ') and line in problem for problem in problems), line)
+        self.assertEqual([line.split(': ignored')[0] for line in command.overview(self.root)['unknown']],
+                         [line.split(': ignored')[0] for line in named])  # the settings screen's warnings
+        self.assertIsNone(plugins.settings_of(self.root, 'compaction')[1])  # mv2 reads the file as usable
+        before = file.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'compaction has no setting harnesses.claude.builder.efort'):
+            plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.efort': 'low'})
+        self.assertEqual(file.read_bytes(), before)
+        plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.effort': 'low'})  # a known key: fine
+        self.assertEqual(json.loads(file.read_text())['harnesses']['claude']['builder'], {'colur': 'x', 'effort': 'low'})
+        # A known key with a bad value still turns it off (the table above has more), and --set can still fix it while
+        # the file holds an unknown key: that key is judged by the file's keys as written, not refused as new.
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'colur': 'x', 'concurrency': 0}}}})
+        self.assertNotIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
+        plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.concurrency': 1})
+        self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
 
     def test_the_default_builder_builds_on_every_claude_provider_without_an_effort_where_the_model_takes_none(self):
         """On Bedrock, Vertex and Foundry `sonnet` is claude-sonnet-4-5, which takes no effort: checked at the default

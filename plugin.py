@@ -191,38 +191,62 @@ def estimate_line(row):
             "and tools, until the next response")
 
 
-def doctor(mv, universe):
-    """Why this universe's compaction settings cannot be used, by the file or by a harness that compacts."""
-    root = universe.path
-    try:
-        config.load(root)
-    except ValueError as error:
-        return [str(error)]
-    found = []
-    for manifest in sorted((root / 'harnesses').glob('*/harness.json')):
-        try:
-            info = mv.harness_info(root, manifest.parent.name)
-        except api.Error:
-            continue
-        problem = state(root, info.name, info.family)[1]
-        if problem:
-            found.append(problem)
-    return found
-
-
-def check_settings(mv, settings, root):
-    """plugin-settings/compaction.json: schema 2, every section valid, and each harness's builder settings its own checks accept."""
-    loaded = config.parse(settings)
-    if loaded.schema != 2:
-        raise ValueError('plugin-settings/compaction.json is "schema": 2')
+def _families(mv, root):
+    """{harness name: family} for the harnesses of the universe at `root`."""
+    found = {}
     for manifest in sorted((Path(root) / 'harnesses').glob('*/harness.json')):
         try:
             info = mv.harness_info(root, manifest.parent.name)
         except api.Error:
             continue
-        problem = state(root, info.name, info.family, loaded)[1]
+        found[info.name] = info.family
+    return found
+
+
+def doctor(mv, universe):
+    """Why this universe's compaction settings cannot be used, by the file or by a harness that compacts, and each
+    setting GOAT ignores because it doesn't know it."""
+    root = universe.path
+    try:
+        loaded = config.load(root)
+    except ValueError as error:
+        return [str(error)]
+    families = _families(mv, root)
+    found = []
+    for name, family in families.items():
+        problem = state(root, name, family)[1]
+        if problem:
+            found.append(problem)
+    return found + support.unknown_lines(root, support.unknown(loaded, families))
+
+
+def check_settings(mv, settings, root):
+    """plugin-settings/compaction.json: schema 2, every section valid, and each harness's builder settings its own
+    checks accept. A key GOAT doesn't know is ignored, but one these settings add (`mv2 plugins settings --set`, which
+    checks before writing) is refused, being a typo at the moment of typing. Returns the notes: each ignored key."""
+    loaded = config.parse(settings)
+    if loaded.schema != 2:
+        raise ValueError('plugin-settings/compaction.json is "schema": 2')
+    families = _families(mv, root)
+    for name, family in families.items():
+        problem = state(root, name, family, loaded)[1]
         if problem:
             raise ValueError(problem)
+    unknown = support.unknown(loaded, families)
+    added = sorted(set(unknown) - set(support.unknown(config.written(_on_disk(root)), families)))
+    if added:
+        raise ValueError(f'compaction has no setting {", ".join(added)} (check its name)')
+    return support.unknown_lines(root, unknown)
+
+
+def _on_disk(root):
+    """The settings the universe has now, which new settings are judged against: its file as written, or the
+    defaults without one (an unreadable file holds no key to keep)."""
+    file = config.path(root)
+    try:
+        return json.loads((file if file.exists() else Path(__file__).parent / 'defaults' / 'settings.json').read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 def migrate(data, source):

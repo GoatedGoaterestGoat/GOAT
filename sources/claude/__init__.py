@@ -137,7 +137,7 @@ class ClaudeCompaction:
         self._lock = threading.Lock()
         self._cancelled = False
         self._images = None
-        self._efforts: dict = {}  # (model, effort): the effort its runs use
+        self._noted: set = set()  # (model, effort) pairs build.log has said run without the effort
 
     # Runs ------------------------------------------------------------------
 
@@ -149,20 +149,21 @@ class ClaudeCompaction:
         check_builder(builder, self._harness())
 
     def run_effort(self, model, effort):
-        """The effort a run of `model` uses (effort_for), asked once per model; `effort` itself when the models can't
-        be read now or don't take it, so the run judges it and says why."""
+        """The effort a run of `model` uses (effort_for), decided for every run from the routing and models that run
+        sees: each run reads the harness's settings again, so an answer kept from an earlier one could apply a
+        provider's "no effort" after the routing changed. `effort` itself when the models can't be read now or don't
+        take it, so the run judges it and says why."""
         harness = self._harness()
         if harness is None:
             return effort
-        if (model, effort) not in self._efforts:
-            try:
-                used = effort_for(harness, model, effort)
-            except (NotTaken, api.AccessDenied, api.ModelsUnavailable):
-                return effort
-            if used is None and effort is not None:  # once per build: why the configured effort isn't used
-                self.store.log(f'{model} takes no effort, so its merges run without one (effort {effort} is not used)')
-            self._efforts[model, effort] = used
-        return self._efforts[model, effort]
+        try:
+            used = effort_for(harness, model, effort)
+        except (NotTaken, api.AccessDenied, api.ModelsUnavailable):
+            return effort
+        if used is None and effort is not None and (model, effort) not in self._noted:  # once per build: why the
+            self._noted.add((model, effort))                                              # configured effort isn't used
+            self.store.log(f'{model} takes no effort, so its merges run without one (effort {effort} is not used)')
+        return used
 
     def run_images(self) -> bool:
         """Whether the run carries images (asked once)."""

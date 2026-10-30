@@ -842,6 +842,20 @@ class AdapterTest(Fixture):
                     self.assertEqual(argv[argv.index('--effort') + 1], effort)
                 if log.exists():
                     log.unlink()
+        # Decided for every run: each run reads the harness's routing again, so a "no effort" kept from Bedrock would
+        # replace the configured effort with the model's default once the routing is gone.
+        harness_json = self.root / 'harnesses/claude/harness.json'
+        value = read(harness_json)
+        source = self.source()
+        turn = source.turns()[0]
+        builder = config.Builder(model='sonnet', effort='low')
+        for routing, expected in (({'CLAUDE_CODE_USE_BEDROCK': '1'}, None), ({}, 'low')):
+            with self.subTest(routing=routing):
+                value['settings']['env'] = routing
+                write(harness_json, value)
+                source.merge(turn, list(turn.leaves), builder)
+                argv = self.calls()[-1]['argv']
+                self.assertEqual(argv[argv.index('--effort') + 1] if '--effort' in argv else None, expected)
         # "Takes none" is the catalog's word: a model that takes efforts but has no default also checks with effort
         # None, and must keep refusing an effort it doesn't offer instead of dropping it silently.
         from multiverse.plugins import api

@@ -7,25 +7,28 @@ import type { On, SessionMessage } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { oneOff, parseStatus, refused } from '../hooks/compaction'
 
-type Spawned = { argv: readonly string[]; input?: string }
+type Spawned = { argv: readonly string[]; input?: string; env?: Record<string, string> }
 
-type Options = { enabled?: boolean; exit?: number | null; statuses?: object[]; stderr?: string; off?: boolean }
+type Options = { enabled?: boolean; exit?: number | null; statuses?: object[]; stderr?: string; off?: boolean;
+                 env?: Record<string, string> }
 
 // `statuses` answer the status and background runs in turn, the last one repeating.
 function world(on: On, events: object[], options: Options = {}) {
-  mock.env(on, { MV2_PYTHON: '/python', MV2_AGENT_DIR: '/agent', ...(options.enabled === false ? {} : { MV2_COMPACTION: '1' }) })
+  mock.env(on, { MV2_PYTHON: '/python', MV2_AGENT_DIR: '/agent', ...(options.enabled === false ? {} : { MV2_COMPACTION: '1' }),
+                 ...options.env })
   const clock = mock.clock(on)
   const spawned: Spawned[] = []
   on('process.spawn', async function* ($, e) {
-    spawned.push({ argv: e.argv, input: e.input })
+    spawned.push({ argv: e.argv, input: e.input, env: e.env })
     for (const event of events) yield { stream: 'stdout' as const, text: JSON.stringify(event) + '\n' }
     if (options.stderr) yield { stream: 'stderr' as const, text: options.stderr }
     return { value: { code: options.exit === undefined ? 0 : options.exit, signal: null } }
   })
-  const runs: (readonly string[])[] = []
+  const runs: (readonly string[])[] = [], runEnvs: (Record<string, string> | undefined)[] = []
   const reports = [...(options.statuses ?? [{ enabled: true, trees: 0, missing: 0, building: false, failed: 0 }])]
   on('process.run', async ($, e) => {
     runs.push(e.argv)
+    runEnvs.push(e.init?.env)
     if (options.off) {  // mv2 refuses the plugin's helper: the plugin is off here now
       const stderr = `mv2 plugin compaction ${e.argv[5]}: compaction is off here\n`
       return { value: { exitCode: 1, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
@@ -53,7 +56,7 @@ function world(on: On, events: object[], options: Options = {}) {
   on('ui.status', async ($, e) => { statuses.push(e.text); return { value: undefined } })
   on('ui.log', async ($, e) => { logs.push(e.text); return { value: undefined } })
   on('ui.toast', async ($, e) => { toasts.push(e.text); return { value: undefined } })
-  return { clock, spawned, runs, core, statuses, logs, toasts, writes }
+  return { clock, spawned, runs, runEnvs, core, statuses, logs, toasts, writes }
 }
 
 const offered: SessionMessage[] = [
@@ -293,5 +296,30 @@ describe('status line', () => {
     expect(statusRuns(w.runs).length).toBe(1)
     expect(w.statuses[0]).toBe('compacting…')
     expect(w.statuses.at(-1)).toBeUndefined()
+  })
+})
+
+describe('the helpers run the mv2 that launched the agent', () => {
+  // A run copy, worktree or non-editable install leaves the interpreter with another mv2: imported from there, the
+  // helper is another version, or none at all. /compact runs install and then a status refresh; a turn end runs the
+  // background builder.
+  test('MV2_SOURCE goes first on PYTHONPATH for each helper call', async ($, on) => {
+    const w = world(on, success, { env: { MV2_SOURCE: '/mv2/src', PYTHONPATH: '/user/lib' } })
+    await $.session.compact({ trigger: 'manual', messages: offered })
+    await $.classic.Stop({ stop_hook_active: false })
+    await w.clock.settle()
+    expect(w.spawned[0]?.env?.PYTHONPATH).toBe('/mv2/src:/user/lib')
+    expect(w.runs.map((argv) => argv[5])).toEqual(expect.arrayContaining(['status', 'background']))
+    for (const env of w.runEnvs) expect(env?.PYTHONPATH).toBe('/mv2/src:/user/lib')
+  })
+
+  test('without MV2_SOURCE the helpers keep the environment as it is', async ($, on) => {
+    const w = world(on, success, { env: { PYTHONPATH: '/user/lib' } })
+    await $.session.compact({ trigger: 'manual', messages: offered })
+    await $.classic.Stop({ stop_hook_active: false })
+    await w.clock.settle()
+    expect(w.spawned[0]?.env).toBeUndefined()
+    expect(w.runEnvs.length).toBeGreaterThan(0)
+    for (const env of w.runEnvs) expect(env).toBeUndefined()
   })
 })

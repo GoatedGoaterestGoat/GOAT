@@ -179,6 +179,12 @@ the background builder working on that turn), expands the trees and streams the
 result back. Turns kept whole never wait for a tree. Progress, retries and
 errors are reported as they happen.
 
+Every helper call the harness makes (the guard, `install`, `status`,
+`background`) puts `MV2_SOURCE`, the import root of the mv2 that launched the
+agent, first on that call's own `PYTHONPATH`. So it runs that mv2, not whatever
+mv2 the interpreter has installed, as in a run copy, a worktree or a
+non-editable install. The agent's own environment is left alone.
+
 If anything fails (a turn whose tree cannot be built, a crash, a settings file
 it cannot read, its own files it cannot write, as on a full disk), the
 compaction is abandoned with the reason and the conversation stays as it was. It never falls back to the harness's own
@@ -271,7 +277,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   usual.
 - **Idle compaction.** Claude Code 2.1.299 and later can compact a conversation
   of 200K tokens or more that has sat idle for about 54 minutes, before its
-  prompt cache expires (Anthropic switches this on per account). It reaches the
+  prompt cache expires (on by default from 2.1.314; before, Anthropic switched it
+  on per account). It reaches the
   hook as an automatic compaction, so a session with tree compaction on gets a
   tree compaction then, building any trees still missing. `"idleCompaction":
   false` in Claude's settings, or its row in `/config`, turns it off; the plugin

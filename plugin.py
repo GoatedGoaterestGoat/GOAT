@@ -25,8 +25,11 @@ from .support import builder_support, state
 # Claude's own compaction is refused only when the guard means it: exit 2, for a session
 # whose tree compaction should answer. Any other outcome lets Claude compact, the plugin
 # being missing, off or broken included (the helper runner exits 1 for those), so a
-# subagent's own compaction is never blocked by a plugin that cannot load.
-GUARD = '"${MV2_PYTHON:-python3}" -m multiverse.plugins run compaction guard; [ $? = 2 ] && exit 2; exit 0'
+# subagent's own compaction is never blocked by a plugin that cannot load. MV2_SOURCE (the
+# running mv2's import root) goes first on PYTHONPATH for this one child, so the guard runs
+# the mv2 that launched the agent, not whatever mv2 the interpreter has installed.
+GUARD = ('PYTHONPATH="${MV2_SOURCE:+$MV2_SOURCE${PYTHONPATH:+:}}$PYTHONPATH" "${MV2_PYTHON:-python3}" -m multiverse.plugins '
+         'run compaction guard; [ $? = 2 ] && exit 2; exit 0')
 # The helper actions harness integrations run (`python -m multiverse.plugins run compaction ACTION`).
 ACTIONS = actions.ACTIONS
 

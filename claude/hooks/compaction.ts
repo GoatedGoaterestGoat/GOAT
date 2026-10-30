@@ -99,18 +99,22 @@ function showProgress($: EngineInterface, line: string | undefined) {
 type Message = { keep: string } | { role: 'user' | 'assistant'; text: string; toolUses: unknown[]; toolResults?: unknown[] }
 
 async function config($: EngineInterface) {
-  const [enabled, python, directory] = await Promise.all(
-    [$.env.get("MV2_COMPACTION"), $.env.get("MV2_PYTHON"), $.env.get("MV2_AGENT_DIR")])
-  return { enabled: enabled === "1", python: python ?? "", directory: directory ?? "" }
+  const [enabled, python, directory, source, path] = await Promise.all(
+    [$.env.get("MV2_COMPACTION"), $.env.get("MV2_PYTHON"), $.env.get("MV2_AGENT_DIR"), $.env.get("MV2_SOURCE"),
+     $.env.get("PYTHONPATH")])
+  // MV2_SOURCE, the running mv2's import root, goes first on PYTHONPATH for the helper's own child only: the helper
+  // then runs the mv2 that launched this agent, not whatever mv2 the interpreter has installed.
+  const env = source ? { env: { PYTHONPATH: path ? `${source}:${path}` : source } } : {}
+  return { enabled: enabled === "1", python: python ?? "", directory: directory ?? "", env }
 }
 
 // `compacted`: Claude's own compaction just succeeded (after a hand-over), so no /compact has failed since.
 async function refresh($: EngineInterface, compacted = false) {
-  const { enabled, python, directory } = await config($)
+  const { enabled, python, directory, env } = await config($)
   if (!enabled || !python || !directory) return
   const result = await $.process.run(
     [python, ...HELPER, "status", "--agent-dir", directory, ...(compacted ? ["--compacted"] : [])],
-    { timeoutMs: 15000 })
+    { timeoutMs: 15000, ...env })
   if (result.exitCode === 0) readStatus(result.stdout)
   else if (refused(result.exitCode, result.stdout)) await clearItem($, directory)
 }
@@ -184,7 +188,7 @@ function failed($: EngineInterface, reason: string): SessionCompactResult {
 
 async function install($: EngineInterface, trigger: string, instructions: string | undefined,
                        messages: readonly SessionMessage[]): Promise<SessionCompactResult | typeof NATIVE> {
-  const { python, directory } = await config($)
+  const { python, directory, env } = await config($)
   if (!python || !directory) return failed($, "MV2_PYTHON or MV2_AGENT_DIR is missing from this session")
   const offered = new Map<string, SessionMessage>()
   for (const message of messages) if (message.handle !== undefined) offered.set(message.handle, message)
@@ -202,7 +206,7 @@ async function install($: EngineInterface, trigger: string, instructions: string
   })
   showProgress($, "compacting…")
   const child = $.process.spawn({
-    argv: [python, ...HELPER, "install", "--agent-dir", directory], input: request })
+    argv: [python, ...HELPER, "install", "--agent-dir", directory], input: request, ...env })
   const returned: Message[] = []
   let buffer = "", stderr = "", result: Event | undefined, failure: string | undefined, unavailable: string | undefined
   let events = 0
@@ -290,12 +294,12 @@ async function install($: EngineInterface, trigger: string, instructions: string
 }
 
 async function background($: EngineInterface) {
-  const { enabled, python, directory } = await config($)
+  const { enabled, python, directory, env } = await config($)
   if (!enabled || !python || !directory) return
   const ended = await $.clock.now()
   const result = await $.process.run(
     [python, ...HELPER, "background", "--agent-dir", directory, "--turn-ended", String(ended)],
-    { timeoutMs: 15000 })
+    { timeoutMs: 15000, ...env })
   if (refused(result.exitCode, result.stdout)) {
     // Tree compaction is off for this session now: nothing to build, and nothing to say at every turn end.
     await clearItem($, directory)

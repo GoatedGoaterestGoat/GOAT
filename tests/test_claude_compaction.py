@@ -945,6 +945,22 @@ class AdapterTest(Fixture):
                                      'MV2_UNIVERSE': str(self.root)})
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('blocked', result.stderr)  # the guard's refusal, not a usage error's exit 2
+        # MV2_SOURCE, not the interpreter's own mv2: a run copy, worktree or non-editable install can hold another
+        # multiverse; imported from there the guard exits 1 and Claude's own compaction slips through.
+        stub = self.work / 'other-mv2' / 'multiverse' / 'plugins'
+        stub.mkdir(parents=True)
+        (stub.parent / '__init__.py').write_text('')
+        (stub / '__init__.py').write_text('')
+        (stub / '__main__.py').write_text('raise SystemExit(1)\n')
+        other = self.work / 'other-python'
+        other.write_text(f'#!/bin/sh\nPYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}{stub.parent.parent}" exec "{sys.executable}" "$@"\n')
+        other.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
+        result = subprocess.run(['sh', '-c', guard], input='{}', text=True, capture_output=True,
+                                env={**environment, **plugin_path(), 'MV2_SOURCE': source, 'MV2_PYTHON': str(other),
+                                     'MV2_UNIVERSE': str(self.root)})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('blocked', result.stderr)
 
     def test_the_claude_directorys_hidden_manifest_is_packaged(self):
         """A pip-installed copy without its hidden .claude-plugin/plugin.json has no Claude directory, so nothing

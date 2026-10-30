@@ -48,10 +48,14 @@ def unknown(loaded, families) -> list[str]:
     return paths
 
 
+def unknown_note(path) -> str:
+    """How one is named where the file is known (the settings' notes in mv2 plugins info and settings)."""
+    return f"unknown setting {path}: ignored (a typo, or a newer GOAT's setting?)"
+
+
 def unknown_lines(root, paths) -> list[str]:
-    """How mv2 doctor and the settings screen name them: the file, the key, and that it is ignored."""
-    return [f"{config.path(root)}: unknown setting {path}: ignored (a typo, or a newer GOAT's setting?)"
-            for path in paths]
+    """How mv2 doctor and the settings screen name them: the file, then the note."""
+    return [f'{config.path(root)}: {unknown_note(path)}' for path in paths]
 
 
 def state(root, harness, family, loaded=None):

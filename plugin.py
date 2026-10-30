@@ -223,7 +223,8 @@ def doctor(mv, universe):
 def check_settings(mv, settings, root):
     """plugin-settings/compaction.json: schema 2, every section valid, and each harness's builder settings its own
     checks accept. A key GOAT doesn't know is ignored, but one these settings add (`mv2 plugins settings --set`, which
-    checks before writing) is refused, being a typo at the moment of typing. Returns the notes: each ignored key."""
+    checks before writing) is refused, being a typo at the moment of typing. Returns the notes, one per ignored key,
+    which mv2 plugins info and settings show (API 1.15; an older core ignores them)."""
     loaded = config.parse(settings)
     if loaded.schema != 2:
         raise ValueError('plugin-settings/compaction.json is "schema": 2')
@@ -236,7 +237,7 @@ def check_settings(mv, settings, root):
     added = sorted(set(unknown) - set(support.unknown(config.written(_on_disk(root)), families)))
     if added:
         raise ValueError(f'compaction has no setting {", ".join(added)} (check its name)')
-    return support.unknown_lines(root, unknown)
+    return [support.unknown_note(path) for path in unknown]  # the settings' notes (plugin API 1.15)
 
 
 def _on_disk(root):

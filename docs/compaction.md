@@ -117,7 +117,9 @@ refused, so a file a newer GOAT wrote keeps an older one working. That
 includes a builder option the harness's defaults don't name; Claude has none
 besides `claude_max_retries`. But it is named, so a typo stays visible:
 `mv2 doctor` and the settings screen say
-`…/compaction.json: unknown setting harnesses.claude.builder.efort: ignored`.
+`…/compaction.json: unknown setting harnesses.claude.builder.efort: ignored`,
+and `mv2 plugins info` and `mv2 plugins settings` list it among the settings'
+notes (mv2's plugin API 1.15).
 `mv2 plugins settings --set` refuses a key GOAT doesn't know that the file
 doesn't already hold, and writes nothing. A known key with a bad value still
 turns compaction off, as above.

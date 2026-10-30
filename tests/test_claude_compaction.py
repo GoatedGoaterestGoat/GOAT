@@ -824,7 +824,10 @@ class AdapterTest(Fixture):
             self.assertTrue(any(problem.startswith('Plugin compaction: ') and line in problem for problem in problems), line)
         self.assertEqual([line.split(': ignored')[0] for line in command.overview(self.root)['unknown']],
                          [line.split(': ignored')[0] for line in named])  # the settings screen's warnings
-        self.assertIsNone(plugins.settings_of(self.root, 'compaction')[1])  # mv2 reads the file as usable
+        values, problem, _, notes = plugins.settings_of(self.root, 'compaction')  # mv2 plugins info and settings
+        self.assertIsNone(problem)
+        self.assertEqual([note.split(': ignored')[0] for note in notes],
+                         ['unknown setting colour', 'unknown setting harnesses.claude.builder.colur'])
         before = file.read_bytes()
         with self.assertRaisesRegex(ValueError, 'compaction has no setting harnesses.claude.builder.efort'):
             plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.efort': 'low'})

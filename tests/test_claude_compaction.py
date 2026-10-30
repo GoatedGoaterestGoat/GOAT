@@ -820,8 +820,9 @@ class AdapterTest(Fixture):
         self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
         named = [f'{file}: unknown setting {key}: ignored' for key in ('colour', 'harnesses.claude.builder.colur')]
         problems = doctor.run(self.root)['problems']
-        for line in named:
-            self.assertTrue(any(problem.startswith('Plugin compaction: ') and line in problem for problem in problems), line)
+        for line in named:  # once each: mv2 lists the settings check's notes, so GOAT's doctor check doesn't repeat them
+            self.assertEqual(sum(problem.startswith('Plugin compaction: ') and line in problem for problem in problems),
+                             1, line)
         self.assertEqual([line.split(': ignored')[0] for line in command.overview(self.root)['unknown']],
                          [line.split(': ignored')[0] for line in named])  # the settings screen's warnings
         values, problem, _, notes = plugins.settings_of(self.root, 'compaction')  # mv2 plugins info and settings

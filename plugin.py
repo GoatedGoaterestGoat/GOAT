@@ -204,20 +204,19 @@ def _families(mv, root):
 
 
 def doctor(mv, universe):
-    """Why this universe's compaction settings cannot be used, by the file or by a harness that compacts, and each
-    setting GOAT ignores because it doesn't know it."""
+    """Why this universe's compaction settings cannot be used, by the file or by a harness that compacts. A setting
+    GOAT ignores is not repeated here: mv2 doctor lists the settings check's notes itself (API 1.15)."""
     root = universe.path
     try:
-        loaded = config.load(root)
+        config.load(root)
     except ValueError as error:
         return [str(error)]
-    families = _families(mv, root)
     found = []
-    for name, family in families.items():
+    for name, family in _families(mv, root).items():
         problem = state(root, name, family)[1]
         if problem:
             found.append(problem)
-    return found + support.unknown_lines(root, support.unknown(loaded, families))
+    return found
 
 
 def check_settings(mv, settings, root):

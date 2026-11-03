@@ -18,8 +18,7 @@ from .engine import config as settings_file
 from .engine import levels
 from .engine.build import Build, Cancelled, Reporter
 from .engine.config import IMAGE_MODES, SCHEDULERS
-from .engine.pipeline import conversation, plan as planned
-from .engine.schedule import allocate, frontier_for, frontier_tokens, needs_tree
+from .engine.pipeline import conversation, plan as planned, preview as estimated, summary_plan
 from .engine.store import Store
 
 SAVED = object()  # agent_view previews the agent's saved scheduler
@@ -87,23 +86,31 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
         return result
     every = target.source.turns()
     turns = conversation(every)
-    rows = planned(turns, schedule, store)
+    ended = len(conversation(target.source.ended(every, store.turn_end())))
+    rows = planned(turns, schedule, store, ended)
     if build:
-        missing = [turn for turn, row in zip(turns, rows) if needs_tree(turn, row['share']) and turn.root is None]
+        missing = [turn for turn, row in zip(turns, rows) if row['needs_tree'] and turn.root is None]
         cancel = threading.Event()
         with _interrupt_cancels(cancel, target.source):
+            builder = Build(target.source, store, target.settings.builder, Reporter(store, _stderr), cancel)
             try:
-                failures = Build(target.source, store, target.settings.builder, Reporter(store, _stderr),
-                                 cancel).turns(missing)
+                failures = builder.turns(missing)
+                built = len(missing) - len(failures)
+                if not failures:  # then the span summaries a compaction now would use, so it need not wait for them
+                    try:
+                        levels.Summaries(builder).ensure(turns, levels.layout(ended))
+                    except levels.SummaryFailed as error:
+                        failures = {error.span.id: error.reason}
             except Cancelled:
-                failures = {'*': 'cancelled'}
-        result['built'] = len(missing) - len(failures)
+                failures, built = {'*': 'cancelled'}, 0
+        result['built'] = built
         result['build_failures'] = failures
-        result['ok'] = not failures  # mv2 exits 1 for a build with a failed turn, or one cancelled
+        result['ok'] = not failures  # mv2 exits 1 for a build with a failed turn or summary, or one cancelled
         result.update(_counts(target))  # and the status line learns the new count
-        rows = planned(turns, schedule, store)
+        rows = planned(turns, schedule, store, ended)
     if plan:
         result['plan'] = rows
+        result['summaries'] = summary_plan(turns, ended, store)
         result['turns'] = len(rows)
         result['dropped_turns'] = [{'turn': turn.id, 'reason': turn.dropped} for turn in every if turn.dropped]
         result['trees_missing'] = sum(1 for row in rows if row['needs_tree'] and not row['has_tree'])
@@ -293,27 +300,20 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
     every = target.source.turns()
     turns = conversation(every)
     result['failures'] = _failures(failed, turns)
-    rows = planned(turns, schedule, store)
+    estimate = estimated(turns, schedule, store, len(conversation(target.source.ended(every, store.turn_end()))))
+    rows = estimate['rows']
     if target.settings.enabled:  # the same "trees N/M" as the status line, from the turns read here
         ended = {turn.id for turn in target.source.completed(turns, store.turn_end())}
         completed = [row for row in rows if row['turn'] in ended]
         result.update(trees=sum(1 for row in completed if row['has_tree'] or not row['leaves']), turns=len(completed))
-    shares, images = allocate(turns, schedule)
-    before = after = 0
-    partial = False
-    for turn in turns:
-        prompt = turn.prompt.tokens if turn.prompt else 0
-        before += prompt + turn.tokens + turn.omitted
-        after += prompt - (turn.prompt.images if turn.prompt and turn.id not in images else 0)
-        if turn.root is not None or not needs_tree(turn, shares[turn.id]):
-            after += frontier_tokens(frontier_for(turn, shares[turn.id]))
-        else:
-            partial = True
     result['plan'] = rows
+    result['summaries'] = estimate['summaries']
     result['summary'] = {'turns': len(turns), 'summarized': sum(1 for row in rows if not row['raw']),
                          'trees_missing': sum(1 for row in rows if row['needs_tree'] and not row['has_tree']),
-                         'dropped_turns': len(every) - len(turns), 'tokens_before': before, 'tokens_after': after,
-                         'after_partial': partial}
+                         'span_summaries': len(estimate['summaries']),
+                         'summaries_missing': sum(1 for row in estimate['summaries'] if not row['built']),
+                         'dropped_turns': len(every) - len(turns), 'tokens_before': estimate['tokens_before'],
+                         'tokens_after': estimate['tokens_after'], 'after_partial': estimate['after_partial']}
     return result
 
 

@@ -196,10 +196,15 @@ mv2 compaction worker --scheduler last_k_raw --k 4 --budget 20000
 mv2 compaction worker --image-mode drop_all             # never keep prompt images
 mv2 compaction worker --use-default                     # back to the universe default
 mv2 compaction worker --plan                            # each turn's share, raw or summarized
-mv2 compaction worker --build                           # build the trees a compaction needs now
+mv2 compaction worker --build                           # build the trees and summaries a compaction needs now
 ```
 
-`--build` exits 1 when a turn's tree could not be built, or when it was
+`--plan` plans what a compaction now would do: the span summaries it would use
+(`summaries`, each with whether it is built), and per turn its share, or, for a
+turn a summary stands for, that summary (`summary`, such as `1–100`). Such a
+turn needs its tree only while no built summary covers it. The dashboard's
+preview shows the same. `--build` builds the missing trees, then the missing
+summaries, and exits 1 when a tree or summary could not be built, or when it was
 cancelled. Ctrl-C cancels it: each turn stops at its next step and the merge
 in flight is stopped; a second Ctrl-C interrupts at once.
 

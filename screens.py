@@ -512,7 +512,7 @@ class AgentScreen(SchedulerScreen):
         table = self.query_one("#plan", DataTable)
         table.clear()
         for position, turn in enumerate(detail.get('plan') or (), 1):
-            kept = 'raw' if turn.get('raw') else 'summarized'
+            kept = f"in {turn['summary']}" if turn.get('summary') else 'raw' if turn.get('raw') else 'summarized'
             tree = ('built' if turn.get('has_tree') else 'missing') if turn.get('needs_tree') else '—'
             table.add_row(str(position), clean(turn.get('prompt', ''))[:30], str(turn.get('leaves', '')),
                           tokens(turn['tokens']) if isinstance(turn.get('tokens'), (int, float)) else '—',
@@ -521,7 +521,10 @@ class AgentScreen(SchedulerScreen):
         after = tokens(summary.get('tokens_after', 0)) + ('+' if summary.get('after_partial') else '')
         text = (f"{summary.get('turns', 0)} turns · {summary.get('summarized', 0)} summarized · "
                 f"{summary.get('trees_missing', 0)} trees missing · {tokens(summary.get('tokens_before', 0))} → {after}"
-                + (' (partial: trees missing)' if summary.get('after_partial') else ''))
+                + (' (partial: trees or summaries missing)' if summary.get('after_partial') else ''))
+        if summary.get('span_summaries'):
+            missing = summary.get('summaries_missing')
+            text += f" · {summary['span_summaries']} span summaries" + (f' ({missing} not built)' if missing else '')
         if summary.get('dropped_turns'):
             text += f" · {summary['dropped_turns']} turns dropped"
         self.query_one("#plan-summary", Static).update(text)

@@ -336,7 +336,7 @@ def counts(agent, marker=None) -> dict:
     store = agent.store
     schedule, _ = agent.schedule()
     turns = conversation(agent.source.turns())
-    rows = plan(turns, schedule, store)
+    rows = plan(turns, schedule, store, len(agent.source.ended(turns, marker or store.turn_end())))
     ended = {turn.id for turn in agent.source.completed(turns, marker or store.turn_end())}
     completed = [row for row in rows if row['turn'] in ended]
     return {'trees': sum(1 for row in completed if row['has_tree'] or not row['leaves']), 'turns': len(completed),

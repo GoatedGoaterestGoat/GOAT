@@ -617,6 +617,29 @@ class LevelsTest(AgentTest):
         self.assertEqual([part.turn.id for part in parts[1:]], [f't{i}' for i in range(1000, 1100)])
         self.assertEqual(len(source.summaries), 2)
 
+    def test_the_plan_and_preview_show_what_a_compaction_would_do_with_span_summaries(self):
+        """--plan, the dashboard preview and the status count must plan what /compact does; planned turn by turn,
+        the oldest turns would show as raw or as needing trees, and the estimate after would be wrong, unseen."""
+        source = FakeSource([turn(f't{i}', 3) for i in range(250)])
+        store = Store(self.root / 'state/agents/a')
+        schedule_ = config.Schedule('last_k_raw', 0, 2)
+        turns = pipeline.conversation(source.turns())
+        rows = pipeline.plan(turns, schedule_, store, 250)
+        self.assertEqual({row['summary'] for row in rows[:100]}, {'1–100'})
+        self.assertTrue(all(row['needs_tree'] and not row['raw'] for row in rows[:100]))  # to build the summary
+        self.assertNotIn('summary', rows[100])
+        before = pipeline.preview(turns, schedule_, store, 250)
+        self.assertEqual([(row['summary'], row['built']) for row in before['summaries']], [('1-1-100', False)])
+        self.assertTrue(before['after_partial'])
+        payload, stats = self.compact(source)
+        turns = pipeline.conversation(source.turns())
+        rows = pipeline.plan(turns, schedule_, store, 250)
+        self.assertFalse(any(row['needs_tree'] for row in rows[:100]))  # the summary stands for them now
+        after = pipeline.preview(turns, schedule_, store, 250)
+        self.assertEqual([row['built'] for row in after['summaries']], [True])
+        self.assertFalse(after['after_partial'])
+        self.assertEqual(after['tokens_after'], stats['tokens_after'])
+
     def test_a_compaction_counts_the_turns_that_have_ended_not_only_those_stored_in_full(self):
         """Found live: /compact reads the history only up to the live session's last message, which leaves out the
         newest turn's end row; counting the turns stored in full there used one summary fewer, unseen."""

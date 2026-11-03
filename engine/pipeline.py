@@ -77,18 +77,79 @@ def conversation(turns: list[Turn]) -> list[Turn]:
     return [turn for turn in turns if not turn.dropped]
 
 
-def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None) -> list[dict]:
-    """Per turn: its size, its share, whether it stays raw and whether its tree exists."""
-    shares, images = allocate(turns, schedule)
+def summary_plan(turns: list[Turn], ended: int | None, store: Store | None = None) -> list[dict]:
+    """The span summaries a compaction now would use (levels.layout over the `ended` turns): each one's turns, its
+    level, whether it is built and, when it is, its size."""
     rows = []
-    for turn in turns:
-        share = shares[turn.id]
-        has_tree = store.load_tree(turn) if store is not None else turn.root is not None
-        rows.append({'turn': turn.id, 'prompt': turn.prompt.preview if turn.prompt else '', 'leaves': len(turn.leaves),
-                     'tokens': turn.tokens, 'omitted': turn.omitted, 'share': share, 'raw': kept_raw(turn, share),
-                     'needs_tree': needs_tree(turn, share), 'has_tree': has_tree,
-                     'prompt_images': 'kept' if turn.id in images else 'dropped' if turn.prompt and turn.prompt.images else None})
+    for span in levels.layout(ended or 0):
+        record = _summary(turns, span, store)
+        rows.append({'summary': span.key, 'level': span.level, 'first': span.first, 'last': span.last,
+                     'built': record is not None, 'tokens': record['tokens'] if record else None})
     return rows
+
+
+def _summary(turns: list[Turn], span, store: Store | None) -> dict | None:
+    if store is None or span.end > len(turns):
+        return None
+    return store.load_summary(span.key, levels.digest(turns[span.start:span.end]))
+
+
+def _summarized(turns: list[Turn], span, store: Store | None) -> set[int]:
+    """The positions in `span` a built summary covers: the span's own, else its children's, down to 100 turns.
+    A turn there needs no tree: nothing built from it is still to be built."""
+    if _summary(turns, span, store) is not None:
+        return set(range(span.start, span.end))
+    return set().union(*(_summarized(turns, child, store) for child in span.children()))
+
+
+def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None, ended: int | None = None) -> list[dict]:
+    """Per turn: its size, its share, whether it stays raw and whether its tree exists. With `ended`, the number of
+    turns that have ended, the oldest turns are planned as the span summaries that would stand for them: such a
+    turn's row names its summary (`summary`, as 'first–last'), and it needs its tree only while no built summary
+    covers it."""
+    spans = levels.layout(ended or 0)
+    start = spans[-1].end if spans else 0
+    done = set().union(*(_summarized(turns, span, store) for span in spans))
+    built = sum(row['tokens'] or 0 for row in summary_plan(turns, ended, store))
+    shares, images = allocate(turns[start:], replace(schedule, budget=max(0, schedule.budget - built)))
+    rows = []
+    for position, turn in enumerate(turns):
+        has_tree = store.load_tree(turn) if store is not None else turn.root is not None
+        row = {'turn': turn.id, 'prompt': turn.prompt.preview if turn.prompt else '', 'leaves': len(turn.leaves),
+               'tokens': turn.tokens, 'omitted': turn.omitted, 'has_tree': has_tree}
+        if position < start:
+            span = next(span for span in spans if span.start <= position < span.end)
+            row.update(share=0, raw=False, summary=f'{span.first}–{span.last}', prompt_images=None,
+                       needs_tree=position not in done and len(turn.leaves) > 1)
+        else:
+            share = shares[turn.id]
+            row.update(share=share, raw=kept_raw(turn, share), needs_tree=needs_tree(turn, share),
+                       prompt_images='kept' if turn.id in images else 'dropped' if turn.prompt and turn.prompt.images
+                       else None)
+        rows.append(row)
+    return rows
+
+
+def preview(turns: list[Turn], schedule: Schedule, store: Store, ended: int | None) -> dict:
+    """A compaction now, estimated without building anything: its plan rows and summaries, and its tokens before and
+    after. `after_partial`: a summary or tree it needs is not built yet, so its size is left out of `tokens_after`."""
+    rows = plan(turns, schedule, store, ended)
+    summaries = summary_plan(turns, ended, store)
+    rest = turns[summaries[-1]['last']:] if summaries else turns
+    budget = max(0, schedule.budget - sum(row['tokens'] or 0 for row in summaries))
+    shares, images = allocate(rest, replace(schedule, budget=budget))
+    before = sum((turn.prompt.tokens if turn.prompt else 0) + turn.tokens + turn.omitted for turn in turns)
+    after = sum(row['tokens'] or 0 for row in summaries)
+    partial = any(not row['built'] for row in summaries)
+    for turn in rest:
+        prompt = turn.prompt.tokens if turn.prompt else 0
+        after += prompt - (turn.prompt.images if turn.prompt and turn.id not in images else 0)
+        if turn.root is not None or not needs_tree(turn, shares[turn.id]):
+            after += frontier_tokens(frontier_for(turn, shares[turn.id]))
+        else:
+            partial = True
+    return {'rows': rows, 'summaries': summaries, 'tokens_before': before, 'tokens_after': after,
+            'after_partial': partial}
 
 
 def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event | None = None,

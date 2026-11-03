@@ -57,7 +57,10 @@ if mode == 'refuse':
     print(json.dumps({{'type': 'result', 'is_error': True, 'stop_reason': 'refusal', 'api_error_status': None,
                       'result': "API Error: the model's safeguards flagged this message"}}))
     sys.exit(1)
-if mode == 'merge':
+if mode == 'merge' and '<summary></summary>' in instruction:  # a span summary's run (levels.py)
+    print(json.dumps({{'type': 'result', 'is_error': False, 'stop_reason': 'end_turn', 'api_error_status': None,
+                      'result': '<summary>The user asked for tasks; the agent did them.</summary>'}}))
+elif mode == 'merge':
     print(json.dumps({{'type': 'result', 'is_error': False, 'stop_reason': 'end_turn', 'api_error_status': None,
                       'result': json.dumps({{'start': 0, 'end': 2, 'summary': 'I handled two steps.'}})}}))
 elif mode == 'ratelimit':
@@ -1309,6 +1312,21 @@ class InstallTest(Fixture):
         self.assertLess(time.monotonic() - started, 15)  # not the 30 s each slow merge takes
         self.assertEqual((result['ok'], result['build_failures']), (False, {'*': 'cancelled'}))
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)  # Ctrl-C means itself again
+
+    def test_build_also_builds_the_span_summaries_a_compaction_would_use(self):
+        """mv2 compaction AGENT --build readies what /compact needs: without the span summaries, /compact would still
+        stop to build them; --plan then shows them built and the turns they stand for."""
+        import time
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        self.write_transcript(self.tasks(3).rows)
+        Store(self.agent_dir).mark_turn_end(str(int(time.time() * 1000)))  # all three turns have ended
+        command, levels = compaction('command'), compaction('engine.levels')
+        with patch.object(levels, 'BLOCK', 1):  # one turn a summary: turns 1 and 2 have one each, turn 3 follows
+            result = command.run(self.root, agent=self.agent_dir.name, scheduler='last_k_raw', k=0, budget=0,
+                                 build=True, plan=True)
+        self.assertIs(result['ok'], True, result.get('build_failures'))
+        self.assertEqual([(row['summary'], row['built']) for row in result['summaries']], [('1-1-1', True), ('1-2-2', True)])
+        self.assertEqual([row.get('summary') for row in result['plan']], ['1–1', '2–2', None])
 
     def install(self, offered):
         events = []

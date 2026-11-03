@@ -77,29 +77,25 @@ def conversation(turns: list[Turn]) -> list[Turn]:
     return [turn for turn in turns if not turn.dropped]
 
 
-def summary_plan(turns: list[Turn], ended: int | None, store: Store | None = None) -> list[dict]:
+def summary_plan(turns: list[Turn], ended: int | None, store: Store | None = None,
+                 cache: 'levels.Cache | None' = None) -> list[dict]:
     """The span summaries a compaction now would use (levels.layout over the `ended` turns): each one's turns, its
-    level, whether it is built and, when it is, its size."""
+    level, whether it is built (and still holds, levels.Cache) and, when it is, its size."""
+    cache = cache or (levels.Cache(store) if store is not None else None)
     rows = []
     for span in levels.layout(ended or 0):
-        record = _summary(turns, span, store)
+        record = cache.record(turns, span) if cache is not None else None
         rows.append({'summary': span.key, 'level': span.level, 'first': span.first, 'last': span.last,
                      'built': record is not None, 'tokens': record['tokens'] if record else None})
     return rows
 
 
-def _summary(turns: list[Turn], span, store: Store | None) -> dict | None:
-    if store is None or span.end > len(turns):
-        return None
-    return store.load_summary(span.key, levels.digest(turns[span.start:span.end]))
-
-
-def _summarized(turns: list[Turn], span, store: Store | None) -> set[int]:
+def _summarized(turns: list[Turn], span, cache: 'levels.Cache | None') -> set[int]:
     """The positions in `span` a built summary covers: the span's own, else its children's, down to 100 turns.
     A turn there needs no tree: nothing built from it is still to be built."""
-    if _summary(turns, span, store) is not None:
+    if cache is not None and cache.record(turns, span) is not None:
         return set(range(span.start, span.end))
-    return set().union(*(_summarized(turns, child, store) for child in span.children()))
+    return set().union(*(_summarized(turns, child, cache) for child in span.children()))
 
 
 def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None, ended: int | None = None) -> list[dict]:
@@ -109,8 +105,9 @@ def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None, ende
     covers it."""
     spans = levels.layout(ended or 0)
     start = spans[-1].end if spans else 0
-    done = set().union(*(_summarized(turns, span, store) for span in spans))
-    built = sum(row['tokens'] or 0 for row in summary_plan(turns, ended, store))
+    cache = levels.Cache(store) if store is not None else None
+    done = set().union(*(_summarized(turns, span, cache) for span in spans))
+    built = sum(row['tokens'] or 0 for row in summary_plan(turns, ended, store, cache))
     shares, images = allocate(turns[start:], replace(schedule, budget=max(0, schedule.budget - built)))
     rows = []
     for position, turn in enumerate(turns):

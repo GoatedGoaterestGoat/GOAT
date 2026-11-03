@@ -12,7 +12,9 @@ the limits.
 GOAT stands for **Gated cOntext Adaptive Tree**:
 
 - **Gated**: compaction is gated by turn boundaries. Each turn gets a summary
-  tree of its own, and nothing is merged across turns (yet).
+  tree of its own, and a tree never merges parts of two turns. Across turns,
+  only whole turns are summarized: in a long conversation the oldest turns, 100
+  at a time, then ten of those summaries at a time, and so on (span summaries).
 - **Adaptive**: how far each turn is compacted adapts to the token budget it is
   given. Its tree is opened from the top summary down until its share of the
   budget is used.

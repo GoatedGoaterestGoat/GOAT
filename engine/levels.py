@@ -23,6 +23,7 @@ a user message headed with the turns it covers, in building and in what is
 installed alike.
 """
 import hashlib
+import json
 import re
 from dataclasses import dataclass, replace
 
@@ -156,9 +157,80 @@ def message(span: Span, text: str) -> str:
     return f'{heading(span)}\n\n{text.strip()}'
 
 
-def digest(turns: list[Turn]) -> str:
-    """What a summary was built over: the IDs of its turns, so a span whose turns changed is built again."""
-    return hashlib.sha256('\n'.join(turn.id for turn in turns).encode()).hexdigest()
+def revision(turn: Turn) -> list:
+    """A turn as a summary is built from it: its ID, its prompt and its leaves (each one's kind, rows and size). An
+    ID names the prompt's row only, so a response rewritten under the same prompt is a new revision."""
+    prompt = [list(turn.prompt.refs), turn.prompt.tokens] if turn.prompt else None
+    return [turn.id, prompt, [[leaf.kind, list(leaf.refs), leaf.tokens] for leaf in turn.leaves]]
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+class Cache:
+    """An agent's built span summaries, each trusted only if it was built from what it would be built from now.
+
+    A summary's `inputs` digest its level, what it summarizes (a 100-turn summary its turns' revisions, a higher one
+    its children's inputs) and the earlier summaries it was shown as context (their inputs). So a change to a turn
+    reaches every summary built from it or after it, while turns added later reach none. Building, the plan and the
+    preview all ask this one rule. A stored summary's size is taken from its text, never from the record.
+    """
+
+    def __init__(self, store):
+        self.store = store
+        self._records: dict[str, dict | None] = {}
+
+    def record(self, turns: list[Turn], span: Span) -> dict | None:
+        """The span's summary if it is built and still holds, with its `tokens` as it is delivered; else None."""
+        if span.key not in self._records:
+            found = None
+            expected = self.inputs(turns, span) if span.end <= len(turns) else None
+            if expected is not None:
+                found = self.store.load_summary(span.key, expected)
+            self._records[span.key] = self._sized(span, found)
+        return self._records[span.key]
+
+    @staticmethod
+    def _sized(span: Span, record: dict | None) -> dict | None:
+        return {**record, 'tokens': estimate_tokens(message(span, record['text']))} if record else None
+
+    def inputs(self, turns: list[Turn], span: Span) -> str | None:
+        """What the span's summary would be built from now, as a digest; None while the earlier context, or a child
+        of a higher summary, is not built (nothing can be built, or checked, before it is)."""
+        context = self.context(turns, span.start)
+        if context is None:
+            return None
+        if span.level == 1:
+            body = [revision(turn) for turn in turns[span.start:span.end]]
+        else:
+            children = [self.record(turns, child) for child in span.children()]
+            if any(child is None for child in children):
+                return None
+            body = [child['inputs'] for child in children]
+        return digest({'level': span.level, 'body': body, 'context': [[where.key, record['inputs']]
+                                                                       for where, record in context]})
+
+    def context(self, turns: list[Turn], end: int) -> list[tuple[Span, dict]] | None:
+        """Everything before position `end`, as compact as built summaries allow: from the first turn on, the
+        largest built summary at each position that ends by `end`. None when some part has none."""
+        parts, position = [], 0
+        while position < end:
+            level = 1
+            while position % Span(level + 1, 0).size == 0 and position + Span(level + 1, 0).size <= end:
+                level += 1
+            found = next(((span, record) for span in (Span(candidate, position) for candidate in range(level, 0, -1))
+                          for record in [self.record(turns, span)] if record is not None), None)
+            if found is None:
+                return None
+            parts.append(found)
+            position = found[0].end
+        return parts
+
+    def saved(self, span: Span, record: dict):
+        """A summary just built: later summaries are checked against it from now on."""
+        self._records.clear()
+        self._records[span.key] = self._sized(span, record)
 
 
 def parse(text: str) -> str:
@@ -176,34 +248,12 @@ class Summaries:
     def __init__(self, build: Build):
         self.build = build
         self.source, self.store, self.reporter = build.source, build.store, build.reporter
+        self.cache = Cache(self.store)
 
     def load(self, turns: list[Turn], span: Span) -> str | None:
-        """A built summary that still fits the span's turns, or None."""
-        if span.end > len(turns):
-            return None
-        record = self.store.load_summary(span.key, digest(turns[span.start:span.end]))
+        """A built summary that still holds (Cache), or None."""
+        record = self.cache.record(turns, span)
         return record['text'] if record else None
-
-    def context(self, turns: list[Turn], end: int) -> list[tuple[Span, str]]:
-        """Everything before position `end`, as compact as built summaries allow: from the first turn on, the
-        largest built summary at each position that ends by `end`."""
-        parts, position = [], 0
-        while position < end:
-            found = None
-            level = 1
-            while position % Span(level + 1, 0).size == 0 and position + Span(level + 1, 0).size <= end:
-                level += 1
-            for candidate in range(level, 0, -1):
-                span = Span(candidate, position)
-                text = self.load(turns, span)
-                if text is not None:
-                    found = (span, text)
-                    break
-            if found is None:
-                raise SummaryFailed(Span(1, position), 'no summary of these turns is built to show as context')
-            parts.append(found)
-            position = found[0].end
-        return parts
 
     def ensure(self, turns: list[Turn], spans: list[Span], *, wait: bool = True, skip=None) -> dict[str, str]:
         """Each span's summary, built if missing, children and earlier spans first, in order. Returns {span key:
@@ -229,6 +279,12 @@ class Summaries:
             if failures:
                 first = next(iter(failures.items()))
                 raise SummaryFailed(span, f'turn {first[0][:8]} has no summary tree: {first[1]}')
+            # Without `wait`, a turn another process is building is left to it and is no failure: its tree is not
+            # there yet, and a summary built now would leave that turn's response out.
+            unready = next((turn for turn in turns[span.start:span.end]
+                            if turn.leaves and not self.store.load_tree(turn)), None)
+            if unready is not None:
+                raise SummaryFailed(span, f'turn {unready.id[:8]} has no summary tree yet', quiet=not wait)
         announced = False
         while True:
             self.build._check()
@@ -249,12 +305,16 @@ class Summaries:
 
     def _write(self, turns: list[Turn], span: Span) -> str:
         """Build the span's summary from its turns at their roots, or its children, after the earlier context."""
-        earlier = self.context(turns, span.start)
-        parts = [Part(text=message(where, text)) for where, text in earlier]
+        expected = self.cache.inputs(turns, span)
+        earlier = self.cache.context(turns, span.start)
+        if expected is None or earlier is None:
+            raise SummaryFailed(span, 'no summary of the turns before it, or of its parts, is built')
+        parts = [Part(text=message(where, record['text'])) for where, record in earlier]
         if span.level == 1:
-            for turn in turns[span.start:span.end]:
-                self.store.load_tree(turn)
-            parts += [Part(turn=turn) for turn in turns[span.start:span.end]]
+            members = turns[span.start:span.end]
+            if any(turn.leaves and not self.store.load_tree(turn) for turn in members):
+                raise SummaryFailed(span, 'a turn in it has no summary tree yet', quiet=True)
+            parts += [Part(turn=turn) for turn in members]
             shown = 'the last turns above, each shown as its prompt and a summary of what the agent did'
         else:
             parts += [Part(text=message(child, self.load(turns, child))) for child in span.children()]
@@ -265,10 +325,10 @@ class Summaries:
         self.store.log(f'{span.where}: building (level {span.level})')
         self.reporter.progress(phase='summarizing', summary=span.key)
         text, model = self._summarize(span, parts, instruction)
-        self.store.save_summary(span.key, {'level': span.level, 'first': span.first, 'last': span.last,
-                                           'turns': digest(turns[span.start:span.end]), 'text': text,
-                                           'tokens': estimate_tokens(message(span, text)),
-                                           'harness': self.source.harness, 'model': model})
+        record = {'level': span.level, 'first': span.first, 'last': span.last, 'inputs': expected, 'text': text,
+                  'tokens': estimate_tokens(message(span, text)), 'harness': self.source.harness, 'model': model}
+        self.store.save_summary(span.key, record)
+        self.cache.saved(span, record)
         self.store.set_failure(span.id, None)
         self.store.log(f'{span.where}: built')
         return text
@@ -282,6 +342,10 @@ class Summaries:
                 reply = self.build._call(span, lambda chosen: self.source.summarize(parts, instruction, SYSTEM_PROMPT,
                                                                                   chosen), builder)
                 return parse(reply), builder.model
+            except SummaryFailed:
+                raise
+            except BuildFailed as error:  # rate limited past the retries: a failure of this summary, like any other
+                raise SummaryFailed(span, error.reason) from error
             except MergeError as error:
                 self.build._check()
                 failures += 1

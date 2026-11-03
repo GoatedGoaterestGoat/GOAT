@@ -242,15 +242,14 @@ class Store:
     def summary_lock(self, key: str, purpose: str) -> Held | None:
         return self._acquire(self.summaries / f'{_filename(key)}.lock', purpose)
 
-    def load_summary(self, key: str, turns: str) -> dict | None:
-        """The stored summary of span `key`, or None when there is none, or it was built over other turns (its
-        `turns` digest differs: the conversation's start changed, as when the harness's own compaction drops
-        turns)."""
+    def load_summary(self, key: str, inputs: str) -> dict | None:
+        """The stored summary of span `key`, or None when there is none, it is damaged, or it was built from other
+        inputs (levels.Cache: its turns as they read then, and the earlier summaries it saw)."""
         try:
             record = read(self.summaries / f'{_filename(key)}.json')
         except (OSError, ValueError):
             return None
-        if (not isinstance(record, dict) or record.get('schema') != 1 or record.get('turns') != turns
+        if (not isinstance(record, dict) or record.get('schema') != 1 or record.get('inputs') != inputs
                 or not isinstance(record.get('text'), str) or not record['text'].strip()):
             return None
         return record

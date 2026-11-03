@@ -14,6 +14,8 @@ import shutil
 import threading
 import time
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
 from compaction_support import BaseTest, compaction
@@ -658,6 +660,95 @@ class LevelsTest(AgentTest):
         self.assertIn('summary of turns 1-100', str(caught.exception))
         self.assertIn('the run broke', str(caught.exception))
         self.assertIsNone(source.rendered)
+
+
+class SpanReviewTest(AgentTest):
+    """The reviewer's repros of GOAT c7fd3bb's span summaries (goat-span-review-c7fd3bb), each failing there."""
+
+    def agent(self, source, name='a', budget=0):
+        directory = self.root / 'state/agents' / name
+        write(directory / 'properties.json', {'id': name, 'name': name, 'harness': 'fake'})
+        Store(directory).mark_turn_end('all')
+        settings = config.Settings(True, config.Schedule('last_k_raw', budget, 0), FAST)
+        return pipeline.Agent(self.root, directory, 'fake', settings, source)
+
+    def test_a_busy_tree_never_becomes_a_prompt_only_span_summary(self):
+        """A background tree build skips a turn whose lock /compact holds; taking that skip for success would build
+        the span with that turn's whole response missing, and keep it."""
+        turns = [turn(f't{i}', 1) for i in range(200)]
+        turns[0] = turn('t0', 2)
+        source = FakeSource(turns)
+        agent = self.agent(source)
+        build = Build(source, agent.store, agent.settings.builder, Reporter(agent.store))
+        with agent.store.turn_lock('t0', 'install'):
+            with self.assertRaises(levels.SummaryFailed) as caught:
+                levels.Summaries(build).ensure(source.turns(), [levels.Span(1, 0)], wait=False)
+        self.assertTrue(caught.exception.quiet)  # not a failure to record: the tree is on its way
+        self.assertEqual(source.summary_calls, [])
+
+    def test_a_summary_is_built_again_when_its_responses_or_its_earlier_context_change(self):
+        """A turn ID names its prompt row only, and a later summary is written from the earlier ones; a summary kept
+        after either changed describes a conversation that is no longer there."""
+        for case in ('same ID, new response', 'earlier context changed'):
+            with self.subTest(case=case):
+                source = FakeSource([turn(f't{i}', 1) for i in range(300)])
+                agent = self.agent(source, case.replace(' ', '-').replace(',', ''))
+                pipeline.compact(agent, [], Reporter(agent.store))
+                self.assertEqual(len(source.summary_calls), 2)
+                if case == 'same ID, new response':
+                    source._turns[0].leaves = [leaf('changed-assistant-row-and-content')]
+                else:
+                    source._turns[0] = turn('new-first-prompt-id', 1)
+                pipeline.compact(agent, [], Reporter(agent.store))
+                built = [spans(instruction) for _, instruction in source.summary_calls]
+                self.assertEqual((built.count((1, 100)), built.count((101, 200))), (2, 2))
+                pipeline.compact(agent, [], Reporter(agent.store))  # and an unchanged conversation reuses both
+                self.assertEqual(len(source.summary_calls), 4)
+
+    def test_rate_limit_exhaustion_records_the_summary_failure_for_backoff(self):
+        """Exhausted rate-limit retries are a failure of the summary like any other; escaping as a tree's failure,
+        they skipped the record the background builder's hold-back reads, so it retried at every turn end."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        source.summary_failures = [MergeError('rate_limit', 'provider busy')]
+        agent = self.agent(source)
+        agent.settings = replace(agent.settings, builder=replace(agent.settings.builder,
+                                 rate_limit=config.RateLimit(retries=0, first=0.01, multiplier=1, maximum=0.01)))
+        with patch.object(entry, '_agent', return_value=agent):
+            self.assertEqual(entry.worker(str(agent.directory)), 0)
+        self.assertIn(levels.Span(1, 0).id, agent.store.status().get('failures', {}))
+
+    def test_build_also_builds_the_tail_trees_the_summaries_cost_makes_the_plan_need(self):
+        """A summary's size is unknown until it is built and comes off the budget; --build planned the trees before
+        it and reported success while /compact still had trees to build."""
+        source = FakeSource([turn(f't{i}', 1 if i < 100 else 2, tokens=10) for i in range(200)])
+        source.summarize = lambda *args: '<summary>' + 'z' * 4000 + '</summary>'
+        agent = self.agent(source, budget=2500)
+        command = compaction('command')
+        mv = SimpleNamespace(universe=lambda root: SimpleNamespace(path=root),
+                             statusline=SimpleNamespace(write=lambda *args: None))
+        with patch.object(command, 'find_agent', return_value=agent), patch.object(command.support, 'MV', mv):
+            result = command.run(self.root, agent='a', build=True, plan=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['trees_missing'], 0)
+
+    def test_a_damaged_summary_record_never_breaks_planning(self):
+        """A summary's stored record is a cache; one missing its size, or with a size of the wrong type, raised in
+        every plan and dashboard preview. Its size now comes from its text."""
+        for damage in ('missing', 'a string'):
+            with self.subTest(size=damage):
+                source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+                agent = self.agent(source, damage.replace(' ', '-'))
+                pipeline.compact(agent, [], Reporter(agent.store))
+                path = agent.store.summaries / '1-1-100.json'
+                record = json.loads(path.read_text())
+                if damage == 'missing':
+                    del record['tokens']
+                else:
+                    record['tokens'] = 'many'
+                path.write_text(json.dumps(record))
+                rows = pipeline.summary_plan(pipeline.conversation(source.turns()), 200, agent.store)
+                self.assertTrue(rows[0]['built'])
+                self.assertIsInstance(rows[0]['tokens'], int)
 
 
 class EntryPointTest(AgentTest):

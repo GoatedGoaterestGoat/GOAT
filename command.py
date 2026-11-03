@@ -89,20 +89,29 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
     ended = len(conversation(target.source.ended(every, store.turn_end())))
     rows = planned(turns, schedule, store, ended)
     if build:
-        missing = [turn for turn, row in zip(turns, rows) if row['needs_tree'] and turn.root is None]
+        needed = lambda planned_rows: [turn for turn, row in zip(turns, planned_rows)
+                                       if row['needs_tree'] and turn.root is None]
         cancel = threading.Event()
         with _interrupt_cancels(cancel, target.source):
             builder = Build(target.source, store, target.settings.builder, Reporter(store, _stderr), cancel)
+            built = 0
             try:
+                # The trees, then the span summaries a compaction now would use, so it need not wait for them; then
+                # the trees the plan needs once the summaries' size is known (it comes off the budget).
+                missing = needed(rows)
                 failures = builder.turns(missing)
                 built = len(missing) - len(failures)
-                if not failures:  # then the span summaries a compaction now would use, so it need not wait for them
+                if not failures:
                     try:
                         levels.Summaries(builder).ensure(turns, levels.layout(ended))
                     except levels.SummaryFailed as error:
                         failures = {error.span.id: error.reason}
+                if not failures:
+                    missing = needed(planned(turns, schedule, store, ended))
+                    failures = builder.turns(missing)
+                    built += len(missing) - len(failures)
             except Cancelled:
-                failures, built = {'*': 'cancelled'}, 0
+                failures = {'*': 'cancelled'}
         result['built'] = built
         result['build_failures'] = failures
         result['ok'] = not failures  # mv2 exits 1 for a build with a failed turn or summary, or one cancelled

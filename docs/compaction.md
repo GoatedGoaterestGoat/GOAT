@@ -98,9 +98,10 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
     as it becomes usable (at the end of turn 800, the one for turns 601 to 700),
     children before parents, oldest first. A compaction that needs one not built
     yet builds it then; one that cannot be built stops the compaction with the
-    reason, as a missing tree does. A summary is built over the IDs of its turns,
-    and is built again if they change (as when the harness's own compaction
-    changes where the conversation starts).
+    reason, as a missing tree does. A summary is only built once every one of
+    its turns has its tree, and is built again when what it was built from
+    changes: one of its turns (its prompt or response, not just its ID), or an
+    earlier summary it saw as context. Turns added after it never change it.
   - **Budget.** The summaries' size comes off the top of `budget`, like prompt
     text; the scheduler shares the rest among the turns after them.
 
@@ -204,8 +205,8 @@ mv2 compaction worker --build                           # build the trees and su
 turn a summary stands for, that summary (`summary`, such as `1–100`). Such a
 turn needs its tree only while no built summary covers it. The dashboard's
 preview shows the same. `--build` builds the missing trees, then the missing
-summaries, and exits 1 when a tree or summary could not be built, or when it was
-cancelled. Ctrl-C cancels it: each turn stops at its next step and the merge
+summaries, then the trees the plan needs once their size is known, and exits 1
+when a tree or summary could not be built, or when it was cancelled. Ctrl-C cancels it: each turn stops at its next step and the merge
 in flight is stopped; a second Ctrl-C interrupts at once.
 
 ## Files
@@ -221,7 +222,7 @@ recreates the folder.
 | `config.json` | The agent's own scheduler. |
 | `trees/<turn>.json` | One tree per turn: summaries and structure, with leaves referenced by the harness's row IDs, not copied. A tree whose turn now reads differently is rebuilt. |
 | `trees/<turn>.lock` | Held by the process building that turn. |
-| `summaries/<level>-<first>-<last>.json` | One span summary: its text, the turns it covers (by a digest of their IDs) and the model that wrote it. |
+| `summaries/<level>-<first>-<last>.json` | One span summary: its text, a digest of what it was built from (its turns, and the earlier summaries it saw) and the model that wrote it. Its size is taken from its text; a damaged record is built again. |
 | `summaries/<level>-<first>-<last>.lock` | Held by the process building that summary. |
 | `build.log` | Every build event, including errors that a retry later recovered from. |
 | `status.json` | The current activity, the last 20 errors and turns whose build failed. |

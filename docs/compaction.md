@@ -193,7 +193,8 @@ errors are reported as they happen.
 
 Every helper call the harness makes (the guard, `install`, `status`,
 `background`) puts `MV2_SOURCE`, the import root of the mv2 that launched the
-agent, first on that call's own `PYTHONPATH`. So it runs that mv2, not whatever
+agent, first on that call's own `PYTHONPATH`, unless it is already first there.
+So it runs that mv2, not whatever
 mv2 the interpreter has installed, as in a run copy, a worktree or a
 non-editable install. The agent's own environment is left alone.
 
@@ -461,10 +462,10 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   compaction installs cannot carry that flag and look like typed prompts. So
   if a compaction lands inside a turn and an earlier prompt contained
   `/name`, the model could start that skill unasked. A manual `/compact` runs
-  between turns, so its rows are never checked; only Claude's automatic or
-  prompt-too-long compaction runs mid-turn (automatic compaction is off by
-  default here). Not confirmed live that the check covers the installed rows
-  then. Fixing it needs Claude Code to let a hook mark its rows as compaction
+  between turns, so its rows are never checked; only Claude's automatic
+  compaction (as the conversation nears its context window) or a
+  prompt-too-long compaction runs mid-turn. Not confirmed live that the check
+  covers the installed rows then. Fixing it needs Claude Code to let a hook mark its rows as compaction
   output.
 - Claude Code's mod API is early access; this was built and tested on Claude
   Code 2.1.287.

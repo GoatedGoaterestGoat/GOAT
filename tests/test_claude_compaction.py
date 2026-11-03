@@ -970,6 +970,21 @@ class AdapterTest(Fixture):
                 result = subprocess.run(['sh', '-c', guard], input='{}', capture_output=True, text=True,
                                         env={**os.environ, 'MV2_PYTHON': str(fake), 'FAKE_EXIT': str(code)})
                 self.assertEqual(result.returncode, expected)
+        # The PYTHONPATH the guard's child gets: MV2_SOURCE first, unless it is already the first entry (the multiverse
+        # mod's rule, so the two never disagree or stack it twice); later or as a mere prefix it still goes first.
+        seen = self.work / 'seen-path'
+        echo = self.work / 'echo-python'
+        echo.write_text(f'#!/bin/sh\nprintf %s "$PYTHONPATH" > "{seen}"\n')
+        echo.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if key not in ('PYTHONPATH', 'MV2_SOURCE')}
+        for source, path, expected in (('/s', None, '/s'), ('/s', '/user', '/s:/user'), ('/s', '/s', '/s'),
+                                       ('/s', '/s:/user', '/s:/user'), ('/s', '/user:/s', '/s:/user:/s'),
+                                       ('/s', '/s2', '/s:/s2'), (None, '/user', '/user')):
+            with self.subTest(source=source, path=path):
+                extra = {key: value for key, value in (('MV2_SOURCE', source), ('PYTHONPATH', path)) if value}
+                subprocess.run(['sh', '-c', guard], input='{}', capture_output=True, text=True,
+                               env={**environment, **extra, 'MV2_PYTHON': str(echo)})
+                self.assertEqual(seen.read_text(), expected)
         # The whole chain: mv2's helper runner, then this plugin's guard, which refuses (no tree compaction installed).
         plugins_config.set_enabled(self.root, 'compaction', True)
         source = str(Path(multiverse.__file__).resolve().parents[1])

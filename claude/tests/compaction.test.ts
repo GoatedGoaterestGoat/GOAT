@@ -313,6 +313,25 @@ describe('the helpers run the mv2 that launched the agent', () => {
     for (const env of w.runEnvs) expect(env?.PYTHONPATH).toBe('/mv2/src:/user/lib')
   })
 
+  // Already first is left alone (the multiverse mod's rule, so no '/mv2/src:/mv2/src'); later, or a mere prefix of the
+  // first entry, still goes first.
+  for (const [name, path, expected] of [
+    ['already the whole PYTHONPATH', '/mv2/src', '/mv2/src'],
+    ['already first', '/mv2/src:/user/lib', '/mv2/src:/user/lib'],
+    ['later on PYTHONPATH', '/user/lib:/mv2/src', '/mv2/src:/user/lib:/mv2/src'],
+    ['a prefix of the first entry', '/mv2/src2', '/mv2/src:/mv2/src2'],
+  ] as const) {
+    test(`MV2_SOURCE ${name}`, async ($, on) => {
+      const w = world(on, success, { env: { MV2_SOURCE: '/mv2/src', PYTHONPATH: path } })
+      await $.session.compact({ trigger: 'manual', messages: offered })
+      await $.classic.Stop({ stop_hook_active: false })
+      await w.clock.settle()
+      expect(w.spawned[0]?.env?.PYTHONPATH).toBe(expected)
+      expect(w.runEnvs.length).toBeGreaterThan(0)
+      for (const env of w.runEnvs) expect(env?.PYTHONPATH).toBe(expected)
+    })
+  }
+
   test('without MV2_SOURCE the helpers keep the environment as it is', async ($, on) => {
     const w = world(on, success, { env: { PYTHONPATH: '/user/lib' } })
     await $.session.compact({ trigger: 'manual', messages: offered })

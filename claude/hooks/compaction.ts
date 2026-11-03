@@ -102,9 +102,13 @@ async function config($: EngineInterface) {
   const [enabled, python, directory, source, path] = await Promise.all(
     [$.env.get("MV2_COMPACTION"), $.env.get("MV2_PYTHON"), $.env.get("MV2_AGENT_DIR"), $.env.get("MV2_SOURCE"),
      $.env.get("PYTHONPATH")])
-  // MV2_SOURCE, the running mv2's import root, goes first on PYTHONPATH for the helper's own child only: the helper
-  // then runs the mv2 that launched this agent, not whatever mv2 the interpreter has installed.
-  const env = source ? { env: { PYTHONPATH: path ? `${source}:${path}` : source } } : {}
+  // MV2_SOURCE, the running mv2's import root, goes first on PYTHONPATH for the helper's own child only, unless it is
+  // already first there (the multiverse mod's rule): the helper then runs the mv2 that launched this agent, not
+  // whatever mv2 the interpreter has installed.
+  const first = (path: string, source: string) => path === source || path.startsWith(`${source}:`)
+  const env = source
+    ? { env: { PYTHONPATH: !path ? source : first(path, source) ? path : `${source}:${path}` } }
+    : {}
   return { enabled: enabled === "1", python: python ?? "", directory: directory ?? "", env }
 }
 

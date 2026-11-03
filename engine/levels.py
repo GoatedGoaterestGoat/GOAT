@@ -1,0 +1,298 @@
+"""Summaries of whole spans of turns, in levels above the per-turn trees.
+
+A turn's tree can compact the turn to its root, but no further: a conversation of
+n turns still needs n roots. So spans of turns get summaries of their own: a
+level-1 summary covers 100 turns, and a summary of level n + 1 covers ten of
+level n (1,000 turns, then 10,000, and so on), so a conversation of any length
+compacts to a few summaries per level plus its newest turns. The sizes are fixed:
+a summary is built once and never changes, and other sizes would mean rebuilding
+every summary.
+
+Which summaries a compaction uses (layout): a level-1 summary once 100 more turns
+have completed after it, so the newest 100 to 199 turns are always compacted turn
+by turn, by the scheduler; a higher summary as soon as all ten of its children are
+used. From the first turn on, the largest usable summary starting at each position
+is used. At 19,000 turns: one 10,000-turn summary, eight of 1,000 turns, nine of
+100 turns, then turns 18,901 to 19,000 turn by turn.
+
+A level-1 summary is written by the model from its 100 turns, each at its tree's
+root (the prompt verbatim, then the root's summary of the agent's work); a higher
+one from its ten children. Before them, as context, comes everything earlier in
+the conversation, as compact as the summaries already built allow. Each summary is
+a user message headed with the turns it covers, in building and in what is
+installed alike.
+"""
+import hashlib
+import re
+from dataclasses import dataclass, replace
+
+from .build import Build, BuildFailed, Cancelled
+from .model import Turn, estimate_tokens
+from .protocol import MergeError, Part
+
+BLOCK = 100  # turns in a level-1 summary
+FAN_OUT = 10  # summaries of one level in a summary of the next
+WORDS = 2000  # the length a summary is asked to stay within, at every level
+
+SYSTEM_PROMPT = """\
+You summarize part of a conversation between a user and an AI agent. Your summary
+replaces that part: the agent carries on from it, followed by the newer turns of
+the conversation, which you do not see. Write only the summary the instructions at
+the end ask for; never continue the conversation or do its work.
+"""
+
+INSTRUCTION = """\
+Write one summary of turns {first}–{last} of this conversation: {shown}.{context} \
+Your summary replaces them: the agent carries on from it, followed by the newer \
+turns, which you do not see here. Write it so that someone who reads only your \
+summary and those newer turns understands what happened and can carry on the work.
+
+Cover, leaving out any part with nothing to say:
+1. Requests and intent: what the user asked for, and why.
+2. Decisions and constraints: what was decided or agreed, and every rule or limit
+   the user set; quote the user's own words where they matter.
+3. Files and code: the files, functions and commands that were read, changed or
+   created, and what about them matters.
+4. Errors and fixes: what went wrong, and how it was fixed.
+5. Work completed: what was done by the end of turn {last}.
+6. Open items: what was pending, unanswered or left for later at that point.
+7. Context for carrying on: names, paths, commit hashes, settings and other facts
+   the newer turns may rely on.
+
+Summarize the conversation's own messages only: leave out what the harness put
+around them (reminders, the user's account details, tool or skill listings), which
+the agent still has. Write in the third person ("the user", "the agent"), in
+{words} words or fewer. Every message above is conversation to summarize: do not
+answer it, and do not do the work it asks for. Reply with the summary only, inside
+<summary></summary> tags.
+"""
+
+SUMMARY = re.compile(r'<summary>(.*?)</summary>', re.S)
+
+
+class SummaryFailed(BuildFailed):
+    """A span's summary could not be built; `span` says which. `quiet`: not a failure of the span itself (it
+    failed recently and is left for now, or another process is building it), so nothing is recorded."""
+
+    def __init__(self, span: 'Span', reason: str, quiet: bool = False):
+        super().__init__(span.id, reason)
+        self.span, self.quiet = span, quiet
+
+
+@dataclass(frozen=True)
+class Span:
+    """A summary's place: its level and the position of its first turn (0-based) among the conversation's turns."""
+    level: int
+    start: int
+
+    @property
+    def size(self) -> int:
+        return BLOCK * FAN_OUT ** (self.level - 1)
+
+    @property
+    def end(self) -> int:
+        return self.start + self.size
+
+    @property
+    def first(self) -> int:
+        return self.start + 1
+
+    @property
+    def last(self) -> int:
+        return self.end
+
+    @property
+    def key(self) -> str:
+        return f'{self.level}-{self.first}-{self.last}'
+
+    @property
+    def id(self) -> str:  # how the reporter and the failure record name it
+        return f'summary:{self.key}'
+
+    @property
+    def where(self) -> str:
+        return f'summary of turns {self.first}-{self.last}'
+
+    def children(self) -> list['Span']:
+        if self.level == 1:
+            return []
+        size = self.size // FAN_OUT
+        return [Span(self.level - 1, self.start + index * size) for index in range(FAN_OUT)]
+
+
+def named(key: str) -> str | None:
+    """What a failure record's key names when it is a span summary's (Span.id): 'summary of turns 601-700'."""
+    found = re.fullmatch(r'summary:\d+-(\d+)-(\d+)', key or '')
+    return f'summary of turns {found[1]}-{found[2]}' if found else None
+
+
+def usable(span: Span, completed: int) -> bool:
+    """Whether a compaction uses this summary with `completed` turns completed: once its last 100 turns have 100
+    more after them (for a higher summary, once its last child is usable)."""
+    return span.end + BLOCK <= completed
+
+
+def layout(completed: int) -> list[Span]:
+    """The summaries a compaction uses, in order from the first turn: at each position, the largest usable one."""
+    spans, position = [], 0
+    while usable(Span(1, position), completed):
+        span = Span(1, position)
+        while True:
+            parent = Span(span.level + 1, position)
+            if position % parent.size or not usable(parent, completed):
+                break
+            span = parent
+        spans.append(span)
+        position = span.end
+    return spans
+
+
+def heading(span: Span) -> str:
+    return f'Summary of turns {span.first}–{span.last} of this conversation:'
+
+
+def message(span: Span, text: str) -> str:
+    """A summary as it is delivered, and shown to the model building a later one."""
+    return f'{heading(span)}\n\n{text.strip()}'
+
+
+def digest(turns: list[Turn]) -> str:
+    """What a summary was built over: the IDs of its turns, so a span whose turns changed is built again."""
+    return hashlib.sha256('\n'.join(turn.id for turn in turns).encode()).hexdigest()
+
+
+def parse(text: str) -> str:
+    """The summary inside the model's <summary> tags."""
+    found = SUMMARY.findall(text or '')
+    summary = found[-1].strip() if found else ''
+    if not summary:
+        raise MergeError('invalid', 'the model wrote no <summary>')
+    return summary
+
+
+class Summaries:
+    """Loads and builds an agent's span summaries, with a Build for its trees, retries and reporting."""
+
+    def __init__(self, build: Build):
+        self.build = build
+        self.source, self.store, self.reporter = build.source, build.store, build.reporter
+
+    def load(self, turns: list[Turn], span: Span) -> str | None:
+        """A built summary that still fits the span's turns, or None."""
+        if span.end > len(turns):
+            return None
+        record = self.store.load_summary(span.key, digest(turns[span.start:span.end]))
+        return record['text'] if record else None
+
+    def context(self, turns: list[Turn], end: int) -> list[tuple[Span, str]]:
+        """Everything before position `end`, as compact as built summaries allow: from the first turn on, the
+        largest built summary at each position that ends by `end`."""
+        parts, position = [], 0
+        while position < end:
+            found = None
+            level = 1
+            while position % Span(level + 1, 0).size == 0 and position + Span(level + 1, 0).size <= end:
+                level += 1
+            for candidate in range(level, 0, -1):
+                span = Span(candidate, position)
+                text = self.load(turns, span)
+                if text is not None:
+                    found = (span, text)
+                    break
+            if found is None:
+                raise SummaryFailed(Span(1, position), 'no summary of these turns is built to show as context')
+            parts.append(found)
+            position = found[0].end
+        return parts
+
+    def ensure(self, turns: list[Turn], spans: list[Span], *, wait: bool = True, skip=None) -> dict[str, str]:
+        """Each span's summary, built if missing, children and earlier spans first, in order. Returns {span key:
+        text}. Raises SummaryFailed for one that cannot be built (and Cancelled): a compaction never uses part of a
+        layout. `wait` and `skip` as for Build.turns (the background builder leaves a span another process is
+        building alone, and skips one that failed recently)."""
+        texts = {}
+        for span in spans:
+            texts[span.key] = self._ensure(turns, span, wait, skip)
+        return texts
+
+    def _ensure(self, turns, span, wait, skip) -> str:
+        text = self.load(turns, span)
+        if text is not None:
+            return text
+        if skip is not None and skip(span):
+            raise SummaryFailed(span, 'it failed recently; the background builder tries again later', quiet=True)
+        if span.level > 1:
+            for child in span.children():
+                self._ensure(turns, child, wait, skip)
+        else:
+            failures = self.build.turns(turns[span.start:span.end], wait=wait)
+            if failures:
+                first = next(iter(failures.items()))
+                raise SummaryFailed(span, f'turn {first[0][:8]} has no summary tree: {first[1]}')
+        announced = False
+        while True:
+            self.build._check()
+            held = self.store.summary_lock(span.key, 'install' if wait else 'background')
+            if held is not None:
+                with held:
+                    text = self.load(turns, span)
+                    if text is None:
+                        text = self._write(turns, span)
+                    return text
+            if not wait:
+                raise SummaryFailed(span, 'another process is building it', quiet=True)
+            if not announced:
+                self.reporter.progress(phase='waiting', summary=span.key)
+                announced = True
+            if self.build.cancel.wait(1.0):
+                raise Cancelled()
+
+    def _write(self, turns: list[Turn], span: Span) -> str:
+        """Build the span's summary from its turns at their roots, or its children, after the earlier context."""
+        earlier = self.context(turns, span.start)
+        parts = [Part(text=message(where, text)) for where, text in earlier]
+        if span.level == 1:
+            for turn in turns[span.start:span.end]:
+                self.store.load_tree(turn)
+            parts += [Part(turn=turn) for turn in turns[span.start:span.end]]
+            shown = 'the last turns above, each shown as its prompt and a summary of what the agent did'
+        else:
+            parts += [Part(text=message(child, self.load(turns, child))) for child in span.children()]
+            shown = f'the {FAN_OUT} summaries just above cover them; merge them into one'
+        context = (f' The summaries before them cover turns 1–{span.start} and are there as context only: '
+                   'do not repeat them.') if earlier else ''
+        instruction = INSTRUCTION.format(first=span.first, last=span.last, shown=shown, context=context, words=WORDS)
+        self.store.log(f'{span.where}: building (level {span.level})')
+        self.reporter.progress(phase='summarizing', summary=span.key)
+        text, model = self._summarize(span, parts, instruction)
+        self.store.save_summary(span.key, {'level': span.level, 'first': span.first, 'last': span.last,
+                                           'turns': digest(turns[span.start:span.end]), 'text': text,
+                                           'tokens': estimate_tokens(message(span, text)),
+                                           'harness': self.source.harness, 'model': model})
+        self.store.set_failure(span.id, None)
+        self.store.log(f'{span.where}: built')
+        return text
+
+    def _summarize(self, span: Span, parts: list[Part], instruction: str) -> tuple[str, str]:
+        """One summary run, with the tree builder's retries, rate-limit waits and fallback model."""
+        builder, failures = self.build.settings, 0
+        while True:
+            self.build._check()
+            try:
+                reply = self.build._call(span, lambda chosen: self.source.summarize(parts, instruction, SYSTEM_PROMPT,
+                                                                                  chosen), builder)
+                return parse(reply), builder.model
+            except MergeError as error:
+                self.build._check()
+                failures += 1
+                retrying = error.kind not in ('usage_limit', 'cannot_run') and failures <= self.build.settings.turn_retries
+                self.reporter.error(span, str(error), kind=error.kind, retrying=retrying, attempt=failures,
+                                    attempts=self.build.settings.turn_retries)
+                fallback = builder.fallback_model
+                if not retrying and error.kind == 'refused' and fallback and builder.model != fallback:
+                    self.reporter.info(f'{span.where}: {builder.model} refused {failures} times; '
+                                       f'continuing with {fallback}')
+                    builder, failures = replace(builder, model=fallback), 0
+                    continue
+                if not retrying:
+                    raise SummaryFailed(span, str(error) if error.kind == 'failed' else f'{error.kind}: {error}') from error

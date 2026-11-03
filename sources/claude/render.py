@@ -41,9 +41,10 @@ def _images_note(count: int) -> str:
     return f'_[{count} image(s) omitted to fit compaction budget]_'
 
 
-def render(turns, frontiers) -> dict:
-    """{'messages', 'sources', 'count', 'built', 'dropped'} for the hook and the install record."""
-    messages = []
+def render(turns, frontiers, summaries=()) -> dict:
+    """{'messages', 'sources', 'count', 'built', 'dropped'} for the hook and the install record. `summaries`, the
+    span summaries standing for the oldest turns (levels.py), come first, each a user message."""
+    messages = [{'role': 'user', 'text': text, 'toolUses': []} for text in summaries]
     counts = {'dropped': 0}
     pending: list[str] = []  # calls delivered and not yet answered
 

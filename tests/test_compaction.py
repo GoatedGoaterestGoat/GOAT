@@ -6,6 +6,7 @@ the protocol the generic code relies on, with no model or harness process.
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -19,7 +20,8 @@ from compaction_support import BaseTest, compaction
 from multiverse.store import write
 
 
-entry, config, pipeline, schedule = (compaction(f'engine.{name}') for name in ('actions', 'config', 'pipeline', 'schedule'))
+entry, config, levels, pipeline, schedule = (compaction(f'engine.{name}')
+                                              for name in ('actions', 'config', 'levels', 'pipeline', 'schedule'))
 Build, BuildFailed, Cancelled, Reporter = (getattr(compaction('engine.build'), name)
                                            for name in ('Build', 'BuildFailed', 'Cancelled', 'Reporter'))
 Leaf, Node, Turn, tree_from_record, tree_record = (getattr(compaction('engine.model'), name)
@@ -52,6 +54,9 @@ class FakeSource:
         self.rendered = None
         self.cancelled = False
         self.still_storing = []  # what storing() answers, one call at a time; then False
+        self.summary_calls = []  # (parts, instruction) of each span summary run, in order
+        self.summary_failures = []  # MergeErrors summarize() raises, in order, before succeeding
+        self.summaries = None
 
     def unavailable(self):
         return None
@@ -72,6 +77,9 @@ class FakeSource:
     def completed(self, turns, marker):
         return turns if marker == 'all' else turns[:-1]
 
+    def ended(self, turns, marker):
+        return turns if marker == 'all' else turns[:-1]
+
     def storing(self, turns, marker):
         return self.still_storing.pop(0) if self.still_storing else False
 
@@ -81,10 +89,19 @@ class FakeSource:
             raise self.failures.pop(0)
         return Merge(0, 2, f'summary of {len(frontier)}')
 
-    def render(self, turns, frontiers, offered, images):
+    def summarize(self, parts, instruction, system, builder):
+        self.summary_calls.append((parts, instruction))
+        if self.summary_failures:
+            raise self.summary_failures.pop(0)
+        first, last = re.search(r'turns (\d+)–(\d+)', instruction).groups()
+        return f'<summary>what happened in turns {first}-{last}</summary>'
+
+    def render(self, turns, frontiers, offered, images, summaries=()):
         self.rendered = {t.id: frontiers[t.id] for t in turns}
         self.images = images
-        messages = [{'text': getattr(entry, 'summary', None) or entry.preview} for t in turns for entry in frontiers[t.id]]
+        self.summaries = list(summaries)
+        messages = [{'text': text} for text in summaries]
+        messages += [{'text': getattr(entry, 'summary', None) or entry.preview} for t in turns for entry in frontiers[t.id]]
         return {'messages': messages, 'count': len(messages)}
 
     def cancel(self):
@@ -531,6 +548,95 @@ class PipelineTest(AgentTest):
         self.assertLess(stats['tokens_after'], 3 * (5 + 300))
 
 
+def spans(instruction):
+    """The turns a summary run was asked for, as (first, last)."""
+    return tuple(map(int, re.search(r'turns (\d+)–(\d+)', instruction).groups()))
+
+
+class LevelsTest(AgentTest):
+    def compact(self, source):
+        store = Store(self.root / 'state/agents/a')
+        store.mark_turn_end('all')
+        settings = config.Settings(True, config.Schedule('last_k_raw', 0, 2), FAST)
+        agent = pipeline.Agent(self.root, self.root / 'state/agents/a', 'fake', settings, source)
+        return pipeline.compact(agent, [], Reporter(store))
+
+    def test_a_summary_is_used_once_100_turns_follow_it_and_a_higher_one_once_its_ten_children_are(self):
+        """Which turns become span summaries: an off-by-one swaps the newest turns for a summary, or leaves a level
+        unused, with nothing to show for it but a worse context."""
+        hundreds = lambda first, count: [f'1-{first + 100 * b}-{first + 100 * b + 99}' for b in range(count)]
+        for completed, expected in ((199, []), (200, ['1-1-100']), (276, ['1-1-100']), (838, hundreds(1, 7)),
+                                    (1099, hundreds(1, 9)), (1100, ['2-1-1000']),
+                                    (19000, ['3-1-10000', *[f'2-{1000 * b + 1}-{1000 * b + 1000}' for b in range(10, 18)],
+                                             *hundreds(18001, 9)])):
+            with self.subTest(completed=completed):
+                self.assertEqual([span.key for span in levels.layout(completed)], expected)
+
+    def test_the_oldest_turns_are_delivered_as_a_summary_built_once_from_their_roots(self):
+        """What replaces 100 turns: their summary first, the turns after it compacted as before; a summary built
+        again on every compaction would spend a model call each time, and one kept after its turns changed would
+        describe another conversation."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(250)])
+        payload, stats = self.compact(source)
+        self.assertEqual(len(source.summary_calls), 1)
+        parts, instruction = source.summary_calls[0]
+        self.assertEqual([part.turn.id for part in parts], [f't{i}' for i in range(100)])  # nothing earlier yet
+        self.assertEqual(spans(instruction), (1, 100))
+        self.assertEqual(source.summaries, ['Summary of turns 1–100 of this conversation:\n\nwhat happened in turns 1-100'])
+        self.assertEqual(sorted(source.rendered), sorted(f't{i}' for i in range(100, 250)))
+        self.assertEqual(payload['messages'][0]['text'], source.summaries[0])
+        self.assertEqual((stats['turns'], stats['span_summaries']), (250, 1))
+        self.compact(source)
+        self.assertEqual(len(source.summary_calls), 1)
+        source._turns[5] = turn('rewritten', 1)  # the conversation's start changed (the harness's own compaction)
+        self.compact(source)
+        self.assertEqual(len(source.summary_calls), 2)
+
+    def test_a_higher_summary_merges_its_children_and_each_build_sees_what_came_before_as_compact_as_it_is(self):
+        """The level above: ten 100-turn summaries become one of 1,000 turns, and every build sees the earlier
+        conversation at its most compact; a build that missed the earlier summaries, or saw ten where one stands,
+        would write a worse summary unseen."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(1100)])
+        self.compact(source)
+        self.assertEqual([spans(instruction) for _, instruction in source.summary_calls],
+                         [(100 * b + 1, 100 * b + 100) for b in range(10)] + [(1, 1000)])
+        parts, _ = source.summary_calls[4]  # turns 401-500: the four summaries before, then its own 100 turns
+        self.assertEqual([part.text.split('\n')[0] for part in parts[:4]],
+                         [f'Summary of turns {100 * b + 1}–{100 * b + 100} of this conversation:' for b in range(4)])
+        self.assertEqual([part.turn.id for part in parts[4:]], [f't{i}' for i in range(400, 500)])
+        parts, _ = source.summary_calls[10]
+        self.assertEqual(len(parts), 10)
+        self.assertTrue(all(part.text for part in parts))
+        self.assertEqual([text.split('\n')[0] for text in source.summaries],
+                         ['Summary of turns 1–1000 of this conversation:'])
+        source._turns += [turn(f't{i}', 1) for i in range(1100, 1200)]
+        self.compact(source)
+        parts, instruction = source.summary_calls[-1]
+        self.assertEqual(spans(instruction), (1001, 1100))
+        self.assertEqual(parts[0].text.split('\n')[0], 'Summary of turns 1–1000 of this conversation:')
+        self.assertEqual([part.turn.id for part in parts[1:]], [f't{i}' for i in range(1000, 1100)])
+        self.assertEqual(len(source.summaries), 2)
+
+    def test_a_compaction_counts_the_turns_that_have_ended_not_only_those_stored_in_full(self):
+        """Found live: /compact reads the history only up to the live session's last message, which leaves out the
+        newest turn's end row; counting the turns stored in full there used one summary fewer, unseen."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        source.completed = lambda turns, marker: turns[:-1]  # as the read that stops at the live tip sees them
+        payload, stats = self.compact(source)
+        self.assertEqual(stats['span_summaries'], 1)
+
+    def test_a_summary_that_cannot_be_built_stops_the_compaction(self):
+        """The user's choice: a failed summary gives up with the reason, as a failed tree does; installing the turns
+        without it would quietly change what a compaction keeps."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        source.summary_failures = [MergeError('failed', 'the run broke')] * (FAST.turn_retries + 1)
+        with self.assertRaises(pipeline.CompactionError) as caught:
+            self.compact(source)
+        self.assertIn('summary of turns 1-100', str(caught.exception))
+        self.assertIn('the run broke', str(caught.exception))
+        self.assertIsNone(source.rendered)
+
+
 class EntryPointTest(AgentTest):
     def setUp(self):
         super().setUp()
@@ -541,6 +647,27 @@ class EntryPointTest(AgentTest):
                                    config.Builder(background=background, rate_limit=FAST.rate_limit))
         agent = pipeline.Agent(self.root, self.directory, 'fake', settings, source)
         return patch.object(entry, '_agent', return_value=agent)
+
+    def test_the_background_builder_builds_a_summary_once_it_is_usable_and_holds_back_one_that_failed(self):
+        """The background builder readies summaries before /compact needs them (turn 800 ends: turns 601-700 are
+        built); one that failed is left for a while rather than retried at every turn end, which would spend a model
+        call each time, unseen."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(300)])
+        Store(self.directory).mark_turn_end('all')
+        with self.patched(source):
+            self.assertEqual(entry.worker(str(self.directory)), 0)
+        self.assertEqual([spans(instruction) for _, instruction in source.summary_calls], [(1, 100), (101, 200)])
+        source._turns.append(turn('t300', 1))
+        source.summary_failures = [MergeError('failed', 'the run broke')] * (FAST.turn_retries + 1)
+        with self.patched(source):
+            self.assertEqual(entry.worker(str(self.directory)), 0)  # 301 turns: nothing new is usable
+            source._turns += [turn(f't{i}', 1) for i in range(301, 400)]  # 400 turns: turns 201-300 are
+            self.assertEqual(entry.worker(str(self.directory)), 0)
+            self.assertEqual(len(source.summary_calls), 2 + FAST.turn_retries + 1)
+            self.assertIn('the run broke', Store(self.directory).status()['failures']['summary:1-201-300']['reason'])
+            self.assertEqual(levels.named('summary:1-201-300'), 'summary of turns 201-300')  # as failure lists name it
+            self.assertEqual(entry.worker(str(self.directory)), 0)  # within the retry wait: left alone
+            self.assertEqual(len(source.summary_calls), 2 + FAST.turn_retries + 1)
 
     def guard(self, stdin='{}'):
         """The guard's exit code and what it printed, run as the agent's session runs it."""

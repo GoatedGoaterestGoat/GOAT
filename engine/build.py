@@ -64,7 +64,7 @@ class Reporter:
 
     def error(self, turn: Turn | None, message: str, *, kind: str, retrying: bool, attempt: int | None = None,
               attempts: int | None = None, wait: float | None = None):
-        where = f'turn {turn.id[:8]}' if turn else 'compaction'
+        where = getattr(turn, 'where', None) or (f'turn {turn.id[:8]}' if turn else 'compaction')
         detail = f'{where}: {kind}: {message}'
         if retrying:
             detail += f' (retry {attempt}/{attempts}' + (f' in {wait:.0f}s)' if wait else ' now)')
@@ -104,12 +104,17 @@ class Build:
             raise Cancelled()
 
     def _merge(self, turn: Turn, frontier, builder: Builder):
+        return self._call(turn, lambda chosen: self.source.merge(turn, frontier, chosen), builder)
+
+    def _call(self, subject, call, builder: Builder):
+        """One model call for `subject` (a turn, or a summary's span), waiting out rate limits as the builder
+        settings say; other errors go to the caller."""
         attempt = 0
         limits = builder.rate_limit
         while True:
             self._check()
             try:
-                return self.source.merge(turn, frontier, builder)
+                return call(builder)
             except MergeError as error:
                 self._check()
                 if error.kind == 'cancelled':
@@ -118,10 +123,10 @@ class Build:
                     raise
                 attempt += 1
                 if attempt > limits.retries:
-                    self.reporter.error(turn, str(error), kind=error.kind, retrying=False)
-                    raise BuildFailed(turn.id, f'still rate limited after {limits.retries} retries: {error}') from error
+                    self.reporter.error(subject, str(error), kind=error.kind, retrying=False)
+                    raise BuildFailed(subject.id, f'still rate limited after {limits.retries} retries: {error}') from error
                 wait = limits.wait(attempt, error.retry_after)
-                self.reporter.error(turn, str(error), kind=error.kind, retrying=True, attempt=attempt,
+                self.reporter.error(subject, str(error), kind=error.kind, retrying=True, attempt=attempt,
                                     attempts=limits.retries, wait=wait)
                 if self.cancel.wait(wait):
                     raise Cancelled() from error

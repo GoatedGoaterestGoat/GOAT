@@ -1,11 +1,13 @@
-"""One compaction: allocate, make sure the needed trees exist, expand and render."""
+"""One compaction: span summaries for the oldest turns, then allocate, make sure the needed trees exist, expand
+and render."""
 from dataclasses import dataclass, replace
 import threading
 
 from . import config as settings_file
+from . import levels
 from .build import Build, Reporter
 from .config import Schedule, Settings
-from .model import Turn
+from .model import Turn, estimate_tokens
 from .protocol import CompactionSource
 from .schedule import allocate, frontier_for, frontier_tokens, kept_raw, needs_tree
 from .store import Store
@@ -114,23 +116,39 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
     if not turns:
         raise CompactionError('There is no conversation to compact yet')
     store = agent.store
-    shares, images = allocate(turns, schedule)
-    for turn in turns:
+    build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
+    # The oldest turns as span summaries, once enough turns have completed after them (levels.py); a summary
+    # not built yet is built now, and one that cannot be built stops the compaction, as a tree does.
+    spans = levels.layout(len(conversation(agent.source.ended(every, store.turn_end()))))
+    summaries = []
+    if spans:
+        try:
+            texts = levels.Summaries(build).ensure(turns, spans)
+        except levels.SummaryFailed as error:
+            raise CompactionError(f'Could not build the {error.span.where}: {error.reason}') from error
+        summaries = [levels.message(span, texts[span.key]) for span in spans]
+    rest = turns[spans[-1].end:] if spans else turns
+    summary_tokens = sum(estimate_tokens(text) for text in summaries)
+    shares, images = allocate(rest, replace(schedule, budget=max(0, schedule.budget - summary_tokens)))
+    for turn in rest:
         store.load_tree(turn)
-    missing = [turn for turn in turns if needs_tree(turn, shares[turn.id]) and turn.root is None]
+    missing = [turn for turn in rest if needs_tree(turn, shares[turn.id]) and turn.root is None]
     if missing:
         reporter.info(f'building {len(missing)} missing summary tree(s)')
-        failures = Build(agent.source, store, agent.settings.builder, reporter, cancel).turns(missing)
+        failures = build.turns(missing)
         if failures:
             reasons = '; '.join(f'turn {turn_id[:8]}: {reason}' for turn_id, reason in failures.items())
             raise CompactionError(f'Could not build {len(failures)} summary tree(s): {reasons}')
-    frontiers = {turn.id: frontier_for(turn, shares[turn.id]) for turn in turns}
-    payload = agent.source.render(turns, frontiers, offered, images)
-    prompts = sum(turn.prompt.tokens for turn in turns if turn.prompt)
-    dropped_images = sum(turn.prompt.images for turn in turns if turn.prompt and turn.id not in images)
-    stats = {'turns': len(turns), 'summarized': sum(1 for turn in turns if not kept_raw(turn, shares[turn.id])),
-             'dropped_turns': len(every) - len(turns),
-             'tokens_before': prompts + sum(turn.tokens + turn.omitted for turn in turns),
-             'tokens_after': prompts - dropped_images + sum(frontier_tokens(frontier) for frontier in frontiers.values()),
+    frontiers = {turn.id: frontier_for(turn, shares[turn.id]) for turn in rest}
+    payload = agent.source.render(rest, frontiers, offered, images, summaries)
+    prompts = sum(turn.prompt.tokens for turn in rest if turn.prompt)
+    dropped_images = sum(turn.prompt.images for turn in rest if turn.prompt and turn.id not in images)
+    stats = {'turns': len(turns),
+             'summarized': len(turns) - len(rest) + sum(1 for turn in rest if not kept_raw(turn, shares[turn.id])),
+             'span_summaries': len(spans), 'dropped_turns': len(every) - len(turns),
+             'tokens_before': sum(turn.prompt.tokens for turn in turns if turn.prompt)
+                              + sum(turn.tokens + turn.omitted for turn in turns),
+             'tokens_after': summary_tokens + prompts - dropped_images
+                             + sum(frontier_tokens(frontier) for frontier in frontiers.values()),
              'scheduler': schedule.settings(), 'scheduler_from': origin}
     return payload, stats

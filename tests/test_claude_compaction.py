@@ -486,6 +486,32 @@ class RenderTest(unittest.TestCase):
             'Look\n\n_[2 image(s) omitted to fit compaction budget]_', '_[1 image(s) omitted to fit compaction budget]_',
             '_(no user prompt for this turn)_'])
 
+
+    def test_span_summaries_come_first_and_a_summary_run_sees_each_turn_as_a_compaction_keeps_it(self):
+        """Summaries of the oldest turns are delivered first, each one row the install record counts (a miscount
+        loses the install record); and a summary run is shown each turn as its prompt and its root, so it
+        summarizes what a compaction keeps."""
+        Turn, Part = compaction('engine.model').Turn, compaction('engine.protocol').Part
+        heading = 'Summary of turns 1–100 of this conversation:\n\nThe user asked for a list.'
+        exchange = Leaf('tool_exchange', ('u', 'r'), 10, content={'tool_use_id': 'tu1', 'name': 'Bash',
+                                                                  'input': {'command': 'ls'}, 'result_text': 'a b'})
+        text = Leaf('asst_text', ('x',), 3, content={'text': 'done'})
+        one = Turn('one', Leaf('user_text', ('p',), 2, content={'text': 'Do it'}), [exchange, text])
+        one.root = Node(0, [exchange, text], 'I listed the files.', 5)
+        two = Turn('two', Leaf('user_text', ('q',), 1, content={'text': 'And now?'}), [exchange])
+        two.root = exchange
+        payload = render.render([one], {'one': [one.root]}, [heading])
+        self.assertEqual(payload['messages'], [{'role': 'user', 'text': heading, 'toolUses': []},
+                                               {'role': 'user', 'text': 'Do it', 'toolUses': []},
+                                               {'role': 'assistant', 'text': 'I listed the files.', 'toolUses': []}])
+        self.assertEqual((payload['count'], payload['built']), (3, 3))
+        messages = merge.summary_messages([Part(text=heading), Part(turn=one), Part(turn=two)])
+        self.assertEqual([(m.role, [block.text for block in m.blocks]) for m in messages][:4],
+                         [('user', [heading]), ('user', ['Do it']), ('assistant', ['I listed the files.']),
+                          ('user', ['And now?'])])
+        self.assertEqual(messages[4].role, 'assistant')
+        self.assertIn('Tool call: `Bash`', messages[4].blocks[0].text)  # a single-leaf turn's root is its leaf
+        self.assertIn('a b', messages[4].blocks[0].text)
     def test_every_tool_call_is_answered_before_anything_follows(self):
         """Every call is answered by its result, or v1's placeholder when one side was summarized, before anything else
         follows; a broken order makes every later request of the compacted session fail."""

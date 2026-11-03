@@ -5,8 +5,9 @@ own summary. Each turn of the conversation gets a **summary tree**, built in the
 background as the turn ends. When the session compacts, each turn's tree is
 expanded to the share of a budget its scheduler gives it, and the old turns are
 replaced by those partially expanded summaries. It is the same conversation in
-the same session: the agent keeps its identity and system prompt, and nothing
-tells it that a summary was made.
+the same session: the agent keeps its identity and system prompt. In a long
+conversation the oldest turns are replaced by **span summaries** of 100 turns
+and more, so a conversation of any length compacts to a bounded size.
 
 The algorithm is Multiverse v1's (`multiverse-plugin/vendor/compaction`), with
 the same parser, merge prompts, schedulers and expansion. What changed is the
@@ -62,6 +63,46 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
   - `uniform`: equal shares.
   - `recency_boosted`: proportional, with recent turns weighted up to
     `recency_ratio` times, halving over `recency_half_life` turns.
+
+- **Span summaries.** A tree compacts its turn to its root, but no further, so a
+  long conversation still keeps one root per turn. Spans of turns therefore get
+  summaries of their own: one per 100 turns, then one per ten of those (1,000
+  turns), then one per ten of those (10,000), and so on. The sizes are fixed,
+  since changing them would mean rebuilding every summary.
+  - **Which are used.** A 100-turn summary once 100 more turns have completed
+    after it, so the newest 100 to 199 turns are always compacted turn by turn,
+    by the scheduler above. A higher summary as soon as all ten of its children
+    are used. From the first turn on, the largest usable summary at each
+    position is used. At 276 turns: turns 1 to 100 as one summary, then 101 to
+    276 turn by turn. At 19,000: one 10,000-turn summary, eight of 1,000 turns,
+    nine of 100 turns, then turns 18,901 to 19,000 turn by turn.
+  - **How they are built.** One model call each, with the builder settings
+    below. A 100-turn summary is written from its turns each at its tree's root
+    (the prompt verbatim, then the root's summary of the agent's work); a higher
+    one from its ten children. Before them comes everything earlier in the
+    conversation, as compact as the summaries already built allow, as context
+    only. The model is asked for a summary of at most 2,000 words, inside
+    `<summary>` tags, covering the user's requests, decisions and constraints
+    (with the user's own words where they matter), files and code, errors and
+    fixes, the work completed, open items and the context for carrying on, the
+    sections of Claude Code's own summary of an earlier part of a conversation.
+    It leaves out what the harness puts around the conversation (reminders,
+    account details, tool listings), which the agent still has.
+  - **How they are delivered.** Each summary is a user message, first in the
+    compacted conversation, headed with the turns it covers: "Summary of turns
+    601–700 of this conversation:". It covers both your requests and the agent's
+    work, so unlike a turn's summary it is not written as the agent's own reply.
+    A summary never changes once built, so the start of the compacted
+    conversation stays the same from one compaction to the next.
+  - **When they are built.** The background builder builds each summary as soon
+    as it becomes usable (at the end of turn 800, the one for turns 601 to 700),
+    children before parents, oldest first. A compaction that needs one not built
+    yet builds it then; one that cannot be built stops the compaction with the
+    reason, as a missing tree does. A summary is built over the IDs of its turns,
+    and is built again if they change (as when the harness's own compaction
+    changes where the conversation starts).
+  - **Budget.** The summaries' size comes off the top of `budget`, like prompt
+    text; the scheduler shares the rest among the turns after them.
 
 ## Configuration
 
@@ -175,6 +216,8 @@ recreates the folder.
 | `config.json` | The agent's own scheduler. |
 | `trees/<turn>.json` | One tree per turn: summaries and structure, with leaves referenced by the harness's row IDs, not copied. A tree whose turn now reads differently is rebuilt. |
 | `trees/<turn>.lock` | Held by the process building that turn. |
+| `summaries/<level>-<first>-<last>.json` | One span summary: its text, the turns it covers (by a digest of their IDs) and the model that wrote it. |
+| `summaries/<level>-<first>-<last>.lock` | Held by the process building that summary. |
 | `build.log` | Every build event, including errors that a retry later recovered from. |
 | `status.json` | The current activity, the last 20 errors and turns whose build failed. |
 | `turn-end.json` | Where the newest finished turn ended (the harness's marker). |

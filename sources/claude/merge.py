@@ -258,19 +258,49 @@ def parse(text: str) -> Merge:
         raise MergeError('invalid', f'the reply lacked a usable start, end and summary: {error}') from error
 
 
+def _run(source, messages, instruction, system, builder, what):
+    """One run by mv2 under the agent's own Claude storage; its errors as MergeError kinds."""
+    try:
+        reply = source.run_once(messages, prompt=instruction, system=system, model=builder.model,
+                                effort=source.run_effort(builder.model, builder.effort),
+                                transport_retries=builder.transport_retries, timeout=TIMEOUT)
+    except api.RunError as error:
+        kind = KINDS.get(error.kind, 'failed')
+        said = str(error) if kind == error.kind else f'{error.kind}: {error}'  # the run's own kind, where it says more
+        raise MergeError(kind, said, retry_after=error.retry_after) from None
+    if reply.stop == 'refusal':
+        raise MergeError('refused', f'the model refused this {what}')
+    return reply.text
+
+
 def run(source, turn, frontier, builder) -> Merge:
     """One merge step: the context for this frontier, run once by mv2 under the agent's own Claude storage."""
     first = len(frontier) == len(turn.leaves) and all(isinstance(entry, Leaf) for entry in frontier)
     messages = (from_rows(turn, source.rows, source.order) if first
                 else from_frontier(turn, frontier, source.rows_by_uuid, source.run_images()))
     instruction = INSTRUCTION.format(n_entries=len(frontier), frontier_index=frontier_index(frontier))
-    try:
-        reply = source.run_once(messages, prompt=instruction, system=SYSTEM_PROMPT, model=builder.model,
-                                effort=source.run_effort(builder.model, builder.effort), transport_retries=builder.transport_retries, timeout=TIMEOUT)
-    except api.RunError as error:
-        kind = KINDS.get(error.kind, 'failed')
-        said = str(error) if kind == error.kind else f'{error.kind}: {error}'  # the run's own kind, where it says more
-        raise MergeError(kind, said, retry_after=error.retry_after) from None
-    if reply.stop == 'refusal':
-        raise MergeError('refused', 'the model refused this merge')
-    return parse(reply.text)
+    return parse(_run(source, messages, instruction, SYSTEM_PROMPT, builder, 'merge'))
+
+
+def summary_messages(parts) -> list:
+    """A span summary's context (levels.py) as built messages: an earlier summary as a user message; a turn as its
+    prompt (user) and its root (assistant): the root's summary as delivered, or a single leaf as a merge shows it.
+    Images are left out, as the summary keeps none."""
+    messages = []
+    for part in parts:
+        if part.text is not None:
+            messages.append(api.Message('user', (api.TextBlock(part.text),)))
+            continue
+        turn = part.turn
+        prompt = (turn.prompt.content.get('text', '') if turn.prompt else '') or '<original user prompt was empty>'
+        messages.append(api.Message('user', (api.TextBlock(prompt),)))
+        root = turn.root
+        text = (root.summary.strip() if isinstance(root, Node) else _leaf_text(root)) if root is not None else ''
+        if text:
+            messages.append(api.Message('assistant', (api.TextBlock(text),)))
+    return messages
+
+
+def summarize(source, parts, instruction, system, builder) -> str:
+    """A span summary's run: its context, then the instruction; the reply's text."""
+    return _run(source, summary_messages(parts), instruction, system, builder, 'summary')

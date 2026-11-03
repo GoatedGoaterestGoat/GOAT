@@ -318,6 +318,9 @@ class ClaudeCompaction:
             found.append(turn)
         return found
 
+    def ended(self, turns, marker):
+        return self._ended(turns, marker)
+
     def completed(self, turns, marker):
         """The turns Claude has stored in full (see _finished)."""
         return [turn for turn in turns if self._finished(turn)]
@@ -329,8 +332,11 @@ class ClaudeCompaction:
     def merge(self, turn, frontier, builder):
         return merging.run(self, turn, frontier, builder)
 
-    def render(self, turns, frontiers, offered, images):
-        return rendering.render(turns, frontiers)
+    def summarize(self, parts, instruction, system, builder):
+        return merging.summarize(self, parts, instruction, system, builder)
+
+    def render(self, turns, frontiers, offered, images, summaries=()):
+        return rendering.render(turns, frontiers, summaries)
 
     # Recovery ------------------------------------------------------------------
 

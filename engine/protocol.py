@@ -53,6 +53,14 @@ class Merge:
     summary: str
 
 
+@dataclass
+class Part:
+    """One piece of a span summary's context (levels.py): an earlier summary already headed as it is delivered
+    (`text`), or a turn shown at its tree's root (`turn`: its prompt, then its root)."""
+    text: str | None = None
+    turn: Turn | None = None
+
+
 class CompactionSource(Protocol):
     """One session's transcript and model, as compaction needs them."""
 
@@ -102,6 +110,12 @@ class CompactionSource(Protocol):
         """
         ...
 
+    def ended(self, turns: list[Turn], marker: str | None) -> list[Turn]:
+        """The turns the turn-end marker says have ended, whether or not the harness has stored all of each yet
+        (completed() asks that too). Which span summaries a compaction uses counts these: a read that stops at the
+        live session's last message can miss the row that says the newest turn is whole."""
+        ...
+
     def storing(self, turns: list[Turn], marker: str | None) -> bool:
         """Whether a turn the marker says has ended is still being written to the transcript.
 
@@ -122,6 +136,12 @@ class CompactionSource(Protocol):
         """
         ...
 
+    def summarize(self, parts: list[Part], instruction: str, system: str, builder: Any) -> str:
+        """Ask the model for a span summary: `parts` in order as the conversation, `instruction` after them, under
+        the `system` prompt. Returns the reply's text (levels.py reads the summary from it). Raises MergeError as
+        merge() does."""
+        ...
+
     def verify(self, offered: Any) -> None:
         """Raise pipeline.HandOver when the turns just read do not cover the live session.
 
@@ -133,9 +153,11 @@ class CompactionSource(Protocol):
         """
 
     def render(self, turns: list[Turn], frontiers: dict[str, list[Entry]], offered: Any,
-               images: set[str]) -> dict[str, Any]:
+               images: set[str], summaries: list[str] = ()) -> dict[str, Any]:
         """The harness's installable form of the compacted conversation.
 
+        `summaries` come first: the span summaries standing for the oldest
+        turns, each headed as levels.message() heads it, each a user message.
         `turns` are the turns that stay (dropped ones are not passed);
         `frontiers` maps each to the entries it keeps, and `images` names the
         turns whose prompt keeps its images (the others are noted as omitted).

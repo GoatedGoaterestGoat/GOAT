@@ -24,6 +24,7 @@ guard       a harness's last line of defence: refuse its own compaction (exit 2)
 These are not `mv2` commands; people use `mv2 compaction` (command.py).
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ import time
 
 from .. import support
 from . import config as settings_file
+from . import levels
 from .build import Build, Cancelled, Reporter, json_lines
 from .pipeline import CompactionError, HandOver, compact, conversation, plan
 from .store import AgentGone, Store, ensure
@@ -131,10 +133,8 @@ def _install(directory: str, request: dict, emit) -> int:
         cancel.set()
         agent.source.cancel()
 
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, stop)
     reporter = Reporter(store, emit)
-    with held:
+    with _signals(stop), held:
         _quietly(store.set_activity, {'phase': 'compacting', 'trigger': request.get('trigger')})
         try:
             payload, stats = compact(agent, request.get('offered'), reporter, cancel, changes,
@@ -343,6 +343,17 @@ def counts(agent, marker=None) -> dict:
             'missing': sum(1 for row in rows if row['needs_tree'] and not row['has_tree'])}
 
 
+@contextmanager
+def _signals(handler):
+    """SIGTERM, SIGINT and SIGHUP go to `handler` while the block runs, and back to what they were after it."""
+    previous = {signum: signal.signal(signum, handler) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+
+
 def worker(directory: str) -> int:
     agent = _agent(directory)
     store = agent.store
@@ -358,9 +369,7 @@ def worker(directory: str) -> int:
         cancel.set()
         agent.source.cancel()
 
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, stop)
-    with held:
+    with _signals(stop), held:
         reporter = Reporter(store)
         # A turn may finish while we build: look again until nothing new is left.
         for _ in range(5):
@@ -373,6 +382,19 @@ def worker(directory: str) -> int:
                 return 0
             if build.built == 0:
                 break
+        # Then the span summaries that have become usable (levels.py), oldest first. One that fails is
+        # recorded and left until BACKGROUND_RETRY_AFTER has passed, as a turn is; /compact builds it then.
+        turns = conversation(agent.source.completed(agent.source.turns(), store.turn_end()))
+        build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
+        recent = lambda span: store.recent_failure(span.id, BACKGROUND_RETRY_AFTER) is not None
+        try:
+            levels.Summaries(build).ensure(turns, levels.layout(len(turns)), wait=False, skip=recent)
+        except Cancelled:
+            return 0
+        except levels.SummaryFailed as error:
+            if not error.quiet:
+                store.set_failure(error.span.id, error.reason)
+                store.log(f'{error.span.where}: failed: {error.reason}')
     return 0
 
 

@@ -144,6 +144,7 @@ class Store:
         self.agent_dir = Path(agent_dir)
         self.directory = self.agent_dir / 'compaction'
         self.trees = self.directory / 'trees'
+        self.summaries = self.directory / 'summaries'
 
     @property
     def gone(self) -> bool:
@@ -235,6 +236,29 @@ class Store:
         self._writable()
         write(self.tree_path(turn.id), tree_record(turn, root, built_at=now(), **meta))
         turn.root = root
+
+    # Span summaries (levels.py) -----------------------------------------
+
+    def summary_lock(self, key: str, purpose: str) -> Held | None:
+        return self._acquire(self.summaries / f'{_filename(key)}.lock', purpose)
+
+    def load_summary(self, key: str, turns: str) -> dict | None:
+        """The stored summary of span `key`, or None when there is none, or it was built over other turns (its
+        `turns` digest differs: the conversation's start changed, as when the harness's own compaction drops
+        turns)."""
+        try:
+            record = read(self.summaries / f'{_filename(key)}.json')
+        except (OSError, ValueError):
+            return None
+        if (not isinstance(record, dict) or record.get('schema') != 1 or record.get('turns') != turns
+                or not isinstance(record.get('text'), str) or not record['text'].strip()):
+            return None
+        return record
+
+    def save_summary(self, key: str, record: dict):
+        self._writable()
+        ensure(self.summaries)
+        write(self.summaries / f'{_filename(key)}.json', {'schema': 1, 'key': key, **record, 'built_at': now()})
 
     def rekey(self, moves: dict):
         """Give trees and failures the IDs a harness's turns have now ({former ID: ID}), once. A tree is moved only

@@ -15,6 +15,7 @@ from multiverse.plugins.api import files
 from . import support
 from .engine import actions
 from .engine import config as settings_file
+from .engine import levels
 from .engine.build import Build, Cancelled, Reporter
 from .engine.config import IMAGE_MODES, SCHEDULERS
 from .engine.pipeline import conversation, plan as planned
@@ -317,14 +318,15 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
 
 
 def _failures(failed: dict, turns) -> list[str]:
-    """Each turn whose build is still failed, as 'turn <n>: <reason>', numbered as the plan numbers turns.
+    """Each turn whose build is still failed, as 'turn <n>: <reason>', numbered as the plan numbers turns, and each
+    span summary as 'summary of turns <first>-<last>: <reason>'.
 
     A failed turn no longer in the conversation is named by its id instead.
     """
     position = {turn.id: index for index, turn in enumerate(turns, 1)}
     ordered = sorted(failed.items(), key=lambda item: (position.get(item[0], len(position) + 1), item[0]))
-    return [f"turn {position[turn_id] if turn_id in position else turn_id[:8]}: {(entry or {}).get('reason') or 'failed'}"
-            for turn_id, entry in ordered]
+    named = lambda key: levels.named(key) or f"turn {position[key] if key in position else key[:8]}"
+    return [f"{named(turn_id)}: {(entry or {}).get('reason') or 'failed'}" for turn_id, entry in ordered]
 
 
 def set_scheduler(root=None, *, agent, scheduler):

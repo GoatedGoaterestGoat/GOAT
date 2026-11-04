@@ -371,30 +371,27 @@ def worker(directory: str) -> int:
 
     with _signals(stop), held:
         reporter = Reporter(store)
-        # A turn may finish while we build: look again until nothing new is left.
+        # A turn may end while we build: look again, trees and span summaries alike, until a round builds nothing
+        # and no turn ended during it (its own background start found this builder running and left it the turn).
+        recent = lambda item: store.recent_failure(item.id, BACKGROUND_RETRY_AFTER) is not None
         for _ in range(5):
-            turns = conversation(agent.source.completed(agent.source.turns(), store.turn_end()))
+            marker = store.turn_end()
+            turns = conversation(agent.source.completed(agent.source.turns(), marker))
             build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
-            skip = lambda turn: store.recent_failure(turn.id, BACKGROUND_RETRY_AFTER) is not None
+            summaries = levels.Summaries(build)
             try:
-                build.turns(turns, wait=False, skip=skip)
+                build.turns(turns, wait=False, skip=recent)
+                # Then the span summaries that have become usable (levels.py), oldest first. One that fails is
+                # recorded and left until BACKGROUND_RETRY_AFTER has passed, as a turn is; /compact builds it then.
+                summaries.ensure(turns, levels.layout(len(turns)), wait=False, skip=recent)
             except Cancelled:
                 return 0
-            if build.built == 0:
+            except levels.SummaryFailed as error:
+                if not error.quiet:
+                    store.set_failure(error.span.id, error.reason)
+                    store.log(f'{error.span.where}: failed: {error.reason}')
+            if build.built == 0 and summaries.built == 0 and store.turn_end() == marker:
                 break
-        # Then the span summaries that have become usable (levels.py), oldest first. One that fails is
-        # recorded and left until BACKGROUND_RETRY_AFTER has passed, as a turn is; /compact builds it then.
-        turns = conversation(agent.source.completed(agent.source.turns(), store.turn_end()))
-        build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
-        recent = lambda span: store.recent_failure(span.id, BACKGROUND_RETRY_AFTER) is not None
-        try:
-            levels.Summaries(build).ensure(turns, levels.layout(len(turns)), wait=False, skip=recent)
-        except Cancelled:
-            return 0
-        except levels.SummaryFailed as error:
-            if not error.quiet:
-                store.set_failure(error.span.id, error.reason)
-                store.log(f'{error.span.where}: failed: {error.reason}')
     return 0
 
 

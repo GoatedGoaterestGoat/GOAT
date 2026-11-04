@@ -1328,6 +1328,31 @@ class InstallTest(Fixture):
         self.assertEqual([(row['summary'], row['built']) for row in result['summaries']], [('1-1-1', True), ('1-2-2', True)])
         self.assertEqual([row.get('summary') for row in result['plan']], ['1–1', '2–2', None])
 
+    def test_every_span_summary_run_ends_on_a_reply_whatever_its_last_part(self):
+        """COMPACTION-11: mv2's run takes messages that end with an assistant message. A higher summary's context is
+        all summaries (user messages), and a span can end on a prompt with no reply of its own (Claude stores queued
+        follow-ups as several prompts and one reply); both were refused at every attempt, so every later /compact
+        and --build failed for good."""
+        import time
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        r = Rows()
+        r.user('Task 0', 'p0')
+        r.user('And one more thing for task 0', 'q0')  # a follow-up queued while the agent worked: no reply of its own
+        r.assistant('m0', {'type': 'text', 'text': 'did task 0 and the follow-up'}, 5)
+        for index in range(1, 11):
+            r.user(f'Task {index}', f'p{index}')
+            r.assistant(f'm{index}', {'type': 'text', 'text': f'did task {index}'}, 5)
+        self.write_transcript(r.rows)
+        Store(self.agent_dir).mark_turn_end(str(int(time.time() * 1000)))
+        command, levels = compaction('command'), compaction('engine.levels')
+        with patch.object(levels, 'BLOCK', 1):  # 12 turns: one summary of turns 1-10 (level 2), then one of turn 11
+            result = command.run(self.root, agent=self.agent_dir.name, scheduler='last_k_raw', k=0, budget=0,
+                                 build=True, plan=True)
+        self.assertIs(result['ok'], True, result.get('build_failures'))
+        self.assertEqual([(row['summary'], row['built']) for row in result['summaries']], [('2-1-10', True), ('1-11-11', True)])
+        self.assertTrue((self.agent_dir / 'compaction/summaries/1-1-1.json').is_file())  # the prompt-only turn's own
+        self.assertEqual(result['summaries_built'], 12)  # ten children, their parent and turn 11's: --build says so
+
     def install(self, offered):
         events = []
         code = entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append)

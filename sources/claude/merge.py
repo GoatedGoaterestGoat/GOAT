@@ -282,10 +282,18 @@ def run(source, turn, frontier, builder) -> Merge:
     return parse(_run(source, messages, instruction, SYSTEM_PROMPT, builder, 'merge'))
 
 
+# How a span summary's context ends when its last part is not a reply: mv2's run takes messages that end with an
+# assistant message (the prompt is the next user message). A higher summary's context is all summaries, and a span
+# can end on a prompt with no reply of its own (Claude stores queued follow-ups as several prompts and one reply).
+NO_REPLY = '(No reply to this message of its own: a later reply answers it.)'
+SUMMARIES_READ = '(I have read the summaries above.)'
+
+
 def summary_messages(parts) -> list:
     """A span summary's context (levels.py) as built messages: an earlier summary as a user message; a turn as its
     prompt (user) and its root (assistant): the root's summary as delivered, or a single leaf as a merge shows it.
-    Images are left out, as the summary keeps none."""
+    Images are left out, as the summary keeps none. It always ends with an assistant message (NO_REPLY,
+    SUMMARIES_READ)."""
     messages = []
     for part in parts:
         if part.text is not None:
@@ -298,6 +306,9 @@ def summary_messages(parts) -> list:
         text = (root.summary.strip() if isinstance(root, Node) else _leaf_text(root)) if root is not None else ''
         if text:
             messages.append(api.Message('assistant', (api.TextBlock(text),)))
+    if messages and messages[-1].role != 'assistant':
+        closing = NO_REPLY if parts[-1].turn is not None else SUMMARIES_READ
+        messages.append(api.Message('assistant', (api.TextBlock(closing),)))
     return messages
 
 

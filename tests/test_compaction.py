@@ -778,10 +778,33 @@ class EntryPointTest(AgentTest):
             source._turns += [turn(f't{i}', 1) for i in range(301, 400)]  # 400 turns: turns 201-300 are
             self.assertEqual(entry.worker(str(self.directory)), 0)
             self.assertEqual(len(source.summary_calls), 2 + FAST.turn_retries + 1)
-            self.assertIn('the run broke', Store(self.directory).status()['failures']['summary:1-201-300']['reason'])
+            status = Store(self.directory).status()
+            self.assertIn('the run broke', status['failures']['summary:1-201-300']['reason'])
             self.assertEqual(levels.named('summary:1-201-300'), 'summary of turns 201-300')  # as failure lists name it
+            self.assertEqual(status['errors'][-1]['where'], 'summary of turns 201-300')  # not "turn summary:"
+            self.assertEqual(compaction('command')._failed(status['failures'], counted=True),
+                             {'failed_turns': 0, 'failed_summaries': 1})  # not "1 failed turns"
             self.assertEqual(entry.worker(str(self.directory)), 0)  # within the retry wait: left alone
             self.assertEqual(len(source.summary_calls), 2 + FAST.turn_retries + 1)
+
+    def test_the_background_builder_builds_a_span_that_became_usable_while_it_ran(self):
+        """A turn that ends while the builder runs finds it running and leaves it the work; a builder that stopped
+        after one pass left that turn's span (and tree) until the next turn end (qa-compaction: span 19-20, usable
+        at turn 22, built after turn 23)."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        source.completed = lambda turns, marker: turns
+        Store(self.directory).mark_turn_end('first')
+        write_summary = source.summarize
+
+        def summarize(*args):
+            if len(source._turns) == 200:  # 100 turns end while the first summary is written
+                source._turns += [turn(f't{i}', 1) for i in range(200, 300)]
+                Store(self.directory).mark_turn_end('later')
+            return write_summary(*args)
+        source.summarize = summarize
+        with self.patched(source):
+            self.assertEqual(entry.worker(str(self.directory)), 0)
+        self.assertEqual([spans(instruction) for _, instruction in source.summary_calls], [(1, 100), (101, 200)])
 
     def guard(self, stdin='{}'):
         """The guard's exit code and what it printed, run as the agent's session runs it."""

@@ -47,7 +47,8 @@ def _changed_schedule(agent, scheduler, budget, k, recency_ratio, recency_half_l
 def _stderr(event):
     if event.get('event') == 'error':
         retry = f" (retry {event['attempt']}/{event['attempts']})" if event.get('retrying') else ''
-        print(f"error: turn {(event.get('turn') or '')[:8]}: {event['kind']}: {event['message']}{retry}", file=sys.stderr)
+        where = event.get('where') or f"turn {(event.get('turn') or '')[:8]}"
+        print(f"error: {where}: {event['kind']}: {event['message']}{retry}", file=sys.stderr)
     elif event.get('event') == 'progress' and event.get('phase') == 'built':
         failed = event.get('failed') or 0  # a failed turn is finished, not built
         print(f"built {event['turns_done'] - failed}/{event['turns']} turn(s)" + (f', {failed} failed' if failed else ''),
@@ -80,7 +81,7 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
               'unavailable': target.source.unavailable(),
               'scheduler': schedule.settings(), 'scheduler_from': origin,
               'builder': settings_file.describe(target.settings)['builder'], **_counts(target),
-              'activity': status.get('activity'), 'failed_turns': status.get('failures', {}),
+              'activity': status.get('activity'), **_failed(status.get('failures', {})),
               'recent_errors': status.get('errors', [])[-5:]}
     if not (plan or build):
         return result
@@ -102,10 +103,15 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
                 failures = builder.turns(missing)
                 built = len(missing) - len(failures)
                 if not failures:
+                    summaries = levels.Summaries(builder)
                     try:
-                        levels.Summaries(builder).ensure(turns, levels.layout(ended))
+                        summaries.ensure(turns, levels.layout(ended))
                     except levels.SummaryFailed as error:
                         failures = {error.span.id: error.reason}
+                    result['summaries_built'] = summaries.built
+                    if summaries.built:
+                        print(f"built {summaries.built} span summar{'y' if summaries.built == 1 else 'ies'}",
+                              file=sys.stderr)
                 if not failures:
                     missing = needed(planned(turns, schedule, store, ended))
                     failures = builder.turns(missing)
@@ -241,7 +247,7 @@ def overview(root=None):
         errors = status.get('errors', [])
         members.append({'id': item.id, 'name': item.name, 'harness': item.harness, 'live': item.live,
                         'scheduler': schedule.settings(), 'scheduler_from': origin, **_stored_counts(store),
-                        'activity': _activity(store), 'failed_turns': len(status.get('failures', {})),
+                        'activity': _activity(store), **_failed(status.get('failures', {}), counted=True),
                         'last_error': errors[-1].get('message') if errors else None})
     unknown = support.unknown_lines(root, support.unknown(loaded, families)) if not problem else []
     return {'universe': str(root), 'path': str(path), 'exists': path.exists(), 'schema': loaded.schema,
@@ -298,7 +304,7 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
     result = {'agent': target.directory.name, 'name': name, 'harness': target.harness, 'enabled': target.settings.enabled,
               'unavailable': target.source.unavailable(), 'scheduler': written.settings(), 'scheduler_from': origin,
               'default': target.settings.default.settings(), **_stored_counts(store),
-              'activity': _activity(store), 'failed_turns': len(status.get('failures', {})),
+              'activity': _activity(store), **_failed(status.get('failures', {}), counted=True),
               'recent_errors': status.get('errors', [])[-5:]}
     failed = status.get('failures', {})
     if not preview:
@@ -324,6 +330,16 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
                          'dropped_turns': len(every) - len(turns), 'tokens_before': estimate['tokens_before'],
                          'tokens_after': estimate['tokens_after'], 'after_partial': estimate['after_partial']}
     return result
+
+
+def _failed(failures: dict, counted=False) -> dict:
+    """The status record's failures, a turn's apart from a span summary's (levels.named): 'failed_turns' and
+    'failed_summaries', as dicts or, `counted`, as counts."""
+    turns = {key: entry for key, entry in failures.items() if levels.named(key) is None}
+    summaries = {key: entry for key, entry in failures.items() if levels.named(key) is not None}
+    if counted:
+        return {'failed_turns': len(turns), 'failed_summaries': len(summaries)}
+    return {'failed_turns': turns, 'failed_summaries': summaries}
 
 
 def _failures(failed: dict, turns) -> list[str]:

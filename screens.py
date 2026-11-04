@@ -352,6 +352,8 @@ def agent_state(agent):
     parts = [clean(agent.get('activity') or 'idle')]
     if agent.get('failed_turns'):
         parts.append(f"{agent['failed_turns']} failed turns")
+    if agent.get('failed_summaries'):
+        parts.append(f"{agent['failed_summaries']} failed summaries")
     return " · ".join(parts)
 
 
@@ -435,6 +437,9 @@ class AgentScreen(SchedulerScreen):
         failed = detail.get('failed_turns') or 0
         if failed:
             state.append(f"{failed} failed turns")
+        if detail.get('failed_summaries'):
+            state.append(f"{detail['failed_summaries']} failed summaries")
+        failed = failed or detail.get('failed_summaries') or 0
         lines = [" · ".join(state)]
         if failed:
             reasons = [clean(item) for item in (detail.get('failures') or [])]
@@ -499,7 +504,7 @@ class AgentScreen(SchedulerScreen):
                 if self.preview_error:
                     self.error("")
                     self.preview_error = False
-                self.detail = {**self.detail, **{k: detail[k] for k in ('trees', 'turns', 'activity', 'failed_turns',
+                self.detail = {**self.detail, **{k: detail[k] for k in ('trees', 'turns', 'activity', 'failed_turns', 'failed_summaries',
                                                                           'recent_errors', 'failures', 'enabled', 'unavailable')
                                                  if k in detail}}
                 self.show_status(self.detail)

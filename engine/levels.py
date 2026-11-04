@@ -249,6 +249,7 @@ class Summaries:
         self.build = build
         self.source, self.store, self.reporter = build.source, build.store, build.reporter
         self.cache = Cache(self.store)
+        self.built = 0  # summaries this instance wrote
 
     def load(self, turns: list[Turn], span: Span) -> str | None:
         """A built summary that still holds (Cache), or None."""
@@ -329,6 +330,7 @@ class Summaries:
                   'tokens': estimate_tokens(message(span, text)), 'harness': self.source.harness, 'model': model}
         self.store.save_summary(span.key, record)
         self.cache.saved(span, record)
+        self.built += 1
         self.store.set_failure(span.id, None)
         self.store.log(f'{span.where}: built')
         return text

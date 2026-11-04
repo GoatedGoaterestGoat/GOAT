@@ -69,7 +69,7 @@ class Reporter:
         if retrying:
             detail += f' (retry {attempt}/{attempts}' + (f' in {wait:.0f}s)' if wait else ' now)')
         self.store.log(detail)
-        entry = {'turn': turn.id if turn else None, 'kind': kind, 'message': message, 'retrying': retrying,
+        entry = {'turn': turn.id if turn else None, 'where': where, 'kind': kind, 'message': message, 'retrying': retrying,
                  'attempt': attempt, 'attempts': attempts, 'wait': wait}
         try:
             self.store.add_error(entry)

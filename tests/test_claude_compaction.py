@@ -1328,6 +1328,32 @@ class InstallTest(Fixture):
         self.assertEqual([(row['summary'], row['built']) for row in result['summaries']], [('1-1-1', True), ('1-2-2', True)])
         self.assertEqual([row.get('summary') for row in result['plan']], ['1–1', '2–2', None])
 
+    def test_a_rewritten_reply_of_the_same_size_rebuilds_its_span_summary_through_claudes_reader(self):
+        """Recheck of ccd513e, through the real reader: a transcript row rewritten in place keeps its UUID and size,
+        and a summary checked by rows and sizes alone kept describing the old text."""
+        import time
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        r = Rows()
+        replies = []
+        for index in range(200):
+            r.user(f'Task {index}', f'p{index}')
+            replies.append(r.assistant(f'm{index}', {'type': 'text', 'text': 'old'}, 5))
+        self.write_transcript(r.rows)
+        store = Store(self.agent_dir)
+        store.mark_turn_end(str(int(time.time() * 1000)))
+        source = self.source()
+        settings = config.Settings(True, config.Schedule('last_k_raw', 0, 0), config.Builder(fallback_model=None))
+        agent = pipeline.Agent(self.root, self.agent_dir, 'claude', settings, source)
+        Reporter = compaction('engine.build').Reporter
+        with patch.object(source, 'summarize', return_value='<summary>what turns 1-100 did</summary>') as summarize:
+            pipeline.compact(agent, [], Reporter(store))
+            self.assertEqual(summarize.call_count, 1)
+            replies[0]['message']['content'][0]['text'] = 'new'  # same row, same size
+            self.write_transcript(r.rows)
+            self.assertEqual(source.turns()[0].leaves[0].content['text'], 'new')
+            pipeline.compact(agent, [], Reporter(store))
+            self.assertEqual(summarize.call_count, 2)
+
     def test_every_span_summary_run_ends_on_a_reply_whatever_its_last_part(self):
         """COMPACTION-11: mv2's run takes messages that end with an assistant message. A higher summary's context is
         all summaries (user messages), and a span can end on a prompt with no reply of its own (Claude stores queued

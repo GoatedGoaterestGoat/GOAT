@@ -100,8 +100,9 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
     yet builds it then; one that cannot be built stops the compaction with the
     reason, as a missing tree does. A summary is only built once every one of
     its turns has its tree, and is built again when what it was built from
-    changes: one of its turns (its prompt or response, not just its ID), or an
-    earlier summary it saw as context. Turns added after it never change it.
+    changes: one of its turns (its prompt or response, even an edit of the same
+    size, not just its ID), or an earlier summary it saw as context. Turns added
+    after it never change it.
   - **Budget.** The summaries' size comes off the top of `budget`, like prompt
     text; the scheduler shares the rest among the turns after them.
 

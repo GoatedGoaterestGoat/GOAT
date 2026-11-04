@@ -731,6 +731,36 @@ class SpanReviewTest(AgentTest):
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['trees_missing'], 0)
 
+    def test_a_summary_another_builder_published_while_this_one_waited_for_its_lock_is_used(self):
+        """Recheck of ccd513e: a builder that found no summary must look again on disk once it holds the span's lock;
+        reusing its earlier miss, it built (and paid for) the same unchanged summary a second time."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        agent = self.agent(source)
+        store = agent.store
+        acquire, published = store.summary_lock, []
+
+        def lock(key, purpose):
+            if not published:  # another builder publishes this summary just before this one takes the lock
+                published.append(key)
+                peer = Build(source, Store(agent.directory), agent.settings.builder, Reporter(store))
+                levels.Summaries(peer).ensure(source.turns(), [levels.Span(1, 0)])
+            return acquire(key, purpose)
+        with patch.object(store, 'summary_lock', side_effect=lock):
+            levels.Summaries(Build(source, store, agent.settings.builder, Reporter(store))).ensure(
+                source.turns(), [levels.Span(1, 0)])
+        self.assertEqual(len(source.summary_calls), 1)
+
+    def test_a_summary_is_built_again_when_a_turns_text_changes_at_the_same_size(self):
+        """Recheck of ccd513e: a rewritten row keeps its ID and can keep its estimated size, so only its text tells
+        the summary built from it apart from the conversation now."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        agent = self.agent(source)
+        pipeline.compact(agent, [], Reporter(agent.store))
+        rewritten = source._turns[0].leaves[0]
+        rewritten.content['text'] = 'X' * len(rewritten.content['text'])
+        pipeline.compact(agent, [], Reporter(agent.store))
+        self.assertEqual(len(source.summary_calls), 2)
+
     def test_a_damaged_summary_record_never_breaks_planning(self):
         """A summary's stored record is a cache; one missing its size, or with a size of the wrong type, raised in
         every plan and dashboard preview. Its size now comes from its text."""

@@ -157,11 +157,17 @@ def message(span: Span, text: str) -> str:
     return f'{heading(span)}\n\n{text.strip()}'
 
 
+def _content(leaf) -> str:
+    """A digest of what the harness read for a leaf (its own payload: text, a tool call's input and result)."""
+    return hashlib.sha256(json.dumps(leaf.content, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def revision(turn: Turn) -> list:
-    """A turn as a summary is built from it: its ID, its prompt and its leaves (each one's kind, rows and size). An
-    ID names the prompt's row only, so a response rewritten under the same prompt is a new revision."""
-    prompt = [list(turn.prompt.refs), turn.prompt.tokens] if turn.prompt else None
-    return [turn.id, prompt, [[leaf.kind, list(leaf.refs), leaf.tokens] for leaf in turn.leaves]]
+    """A turn as a summary is built from it: its ID, its prompt and its leaves (each one's kind, rows, size and a
+    digest of its text). An ID names the prompt's row only, and a row rewritten in place keeps its ID and can keep
+    its size, so only the text tells a rewritten turn apart."""
+    prompt = [list(turn.prompt.refs), turn.prompt.tokens, _content(turn.prompt)] if turn.prompt else None
+    return [turn.id, prompt, [[leaf.kind, list(leaf.refs), leaf.tokens, _content(leaf)] for leaf in turn.leaves]]
 
 
 def digest(value) -> str:
@@ -226,6 +232,11 @@ class Cache:
             parts.append(found)
             position = found[0].end
         return parts
+
+    def reread(self):
+        """Forget what was read: another builder may have published a summary since (a miss read before a span's
+        lock is no answer once it is held)."""
+        self._records.clear()
 
     def saved(self, span: Span, record: dict):
         """A summary just built: later summaries are checked against it from now on."""
@@ -292,6 +303,7 @@ class Summaries:
             held = self.store.summary_lock(span.key, 'install' if wait else 'background')
             if held is not None:
                 with held:
+                    self.cache.reread()  # another builder may have published it while this one looked and locked
                     text = self.load(turns, span)
                     if text is None:
                         text = self._write(turns, span)

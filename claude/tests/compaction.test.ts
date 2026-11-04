@@ -95,6 +95,22 @@ describe('session.compact', () => {
     expect(w.logs.at(-1)).toBe('mv2 compaction: 3 turns, 1 summarized, about 9000 → 1200 tokens')
   })
 
+  test('a span summary\'s progress and errors are named in words, never as a turn', async ($, on) => {
+    // qa-compaction: the notice read "turn summary:: cannot_run ..." (the summary's ID cut as if a turn's)
+    const where = 'summary of turns 1-20'
+    const w = world(on, [
+      { event: 'progress', phase: 'summarizing', summary: '2-1-20', where },
+      { event: 'error', turn: 'summary:2-1-20', where, kind: 'rate_limit', message: 'HTTP 429', retrying: true, attempt: 1, attempts: 10, wait: 20 },
+      { event: 'error', turn: 'summary:2-1-20', where, kind: 'cannot_run', message: 'invalid_request', retrying: false },
+      { event: 'failed', message: 'Could not build the summary of turns 1-20: cannot_run: invalid_request' },
+    ], { exit: 1 })
+    await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(w.statuses).toContain('compacting · writing the summary of turns 1-20')
+    expect(w.statuses).toContain('compacting · rate_limit on summary of turns 1-20, retrying in 20s')
+    expect(w.logs).toContain('mv2 compaction: summary of turns 1-20: cannot_run: invalid_request')
+    expect(w.logs.join('\n')).not.toContain('turn summary')
+  })
+
   test('a failed install skips with its reason and never falls back to Claude', async ($, on) => {
     const w = world(on, [{ event: 'failed', message: 'Could not build 1 summary tree(s): turn abc: refused' }], { exit: 1 })
     const result = await $.session.compact({ trigger: 'manual', messages: offered })

@@ -274,7 +274,13 @@ class Summaries:
         building alone, and skips one that failed recently)."""
         texts = {}
         for span in spans:
-            texts[span.key] = self._ensure(turns, span, wait, skip)
+            try:
+                texts[span.key] = self._ensure(turns, span, wait, skip)
+            except SummaryFailed as error:
+                if not error.quiet:  # the summary's own failure, recorded as a tree's is: counted, and held back
+                    self.store.set_failure(error.span.id, error.reason)
+                    self.store.log(f'{error.span.where}: failed: {error.reason}')
+                raise
         return texts
 
     def _ensure(self, turns, span, wait, skip) -> str:
@@ -287,10 +293,10 @@ class Summaries:
             for child in span.children():
                 self._ensure(turns, child, wait, skip)
         else:
-            failures = self.build.turns(turns[span.start:span.end], wait=wait)
-            if failures:
+            failures = self.build.turns(turns[span.start:span.end], wait=wait, skip=skip)
+            if failures:  # the tree's failure, recorded on the turn (quiet: one cause counts once)
                 first = next(iter(failures.items()))
-                raise SummaryFailed(span, f'turn {first[0][:8]} has no summary tree: {first[1]}')
+                raise SummaryFailed(span, f'turn {first[0][:8]} has no summary tree: {first[1]}', quiet=True)
             # Without `wait`, a turn another process is building is left to it and is no failure: its tree is not
             # there yet, and a summary built now would leave that turn's response out.
             unready = next((turn for turn in turns[span.start:span.end]
@@ -311,7 +317,7 @@ class Summaries:
             if not wait:
                 raise SummaryFailed(span, 'another process is building it', quiet=True)
             if not announced:
-                self.reporter.progress(phase='waiting', summary=span.key)
+                self.reporter.progress(phase='waiting', summary=span.key, where=span.where)
                 announced = True
             if self.build.cancel.wait(1.0):
                 raise Cancelled()
@@ -336,7 +342,7 @@ class Summaries:
                    'do not repeat them.') if earlier else ''
         instruction = INSTRUCTION.format(first=span.first, last=span.last, shown=shown, context=context, words=WORDS)
         self.store.log(f'{span.where}: building (level {span.level})')
-        self.reporter.progress(phase='summarizing', summary=span.key)
+        self.reporter.progress(phase='summarizing', summary=span.key, where=span.where)
         text, model = self._summarize(span, parts, instruction)
         record = {'level': span.level, 'first': span.first, 'last': span.last, 'inputs': expected, 'text': text,
                   'tokens': estimate_tokens(message(span, text)), 'harness': self.source.harness, 'model': model}

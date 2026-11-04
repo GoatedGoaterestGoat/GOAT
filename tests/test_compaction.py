@@ -660,6 +660,13 @@ class LevelsTest(AgentTest):
         self.assertIn('summary of turns 1-100', str(caught.exception))
         self.assertIn('the run broke', str(caught.exception))
         self.assertIsNone(source.rendered)
+        # and it counts as a failed tree would (qa-compaction): recorded, on the status line, as a failed summary
+        status = Store(self.root / 'state/agents/a').status()
+        self.assertIn('summary:1-1-100', status['failures'])
+        self.assertEqual(compaction('command')._failed(status['failures'], counted=True),
+                         {'failed_turns': 0, 'failed_summaries': 1})
+        self.assertEqual(entry.line({'enabled': True, 'trees': 1, 'turns': 1, 'failed': len(status['failures'])}),
+                         'trees 1/1 · 1 failed')
 
 
 class SpanReviewTest(AgentTest):

@@ -386,10 +386,8 @@ def worker(directory: str) -> int:
                 summaries.ensure(turns, levels.layout(len(turns)), wait=False, skip=recent)
             except Cancelled:
                 return 0
-            except levels.SummaryFailed as error:
-                if not error.quiet:
-                    store.set_failure(error.span.id, error.reason)
-                    store.log(f'{error.span.where}: failed: {error.reason}')
+            except levels.SummaryFailed:
+                pass  # recorded (Summaries.ensure) unless it was no failure of its own; left for a later round
             if build.built == 0 and summaries.built == 0 and store.turn_end() == marker:
                 break
     return 0

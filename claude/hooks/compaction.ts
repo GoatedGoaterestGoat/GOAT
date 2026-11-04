@@ -152,6 +152,13 @@ function turn(value: unknown): string {
   return typeof value === "string" ? value.slice(0, 8) : "?"
 }
 
+// What an event is about, in words: a span summary ("summary of turns 1-20", as the engine names it), a turn, or
+// the compaction itself.
+function subject(event: Event): string {
+  if (typeof event.where === "string" && event.where) return event.where
+  return event.turn ? `turn ${turn(event.turn)}` : "compaction"
+}
+
 // The status line for one progress event.
 export function progressLine(event: Event): string | undefined {
   const done = number(event.turns_done), total = number(event.turns)
@@ -159,14 +166,18 @@ export function progressLine(event: Event): string | undefined {
     return `compacting ${bar(done, total)} ${done}/${total} turns · turn ${turn(event.turn)}: ` +
       `${number(event.merges)} merges, ${number(event.merges_left)} to go`
   }
-  if (event.phase === "waiting") return `compacting ${bar(done, total)} · waiting for the builder of turn ${turn(event.turn)}`
+  if (event.phase === "summarizing") return `compacting · writing the ${subject(event)}`
+  if (event.phase === "waiting") {
+    return event.summary ? `compacting · waiting for the builder of the ${subject(event)}`
+      : `compacting ${bar(done, total)} · waiting for the builder of turn ${turn(event.turn)}`
+  }
   if (event.phase === "built") return `compacting ${bar(done, total)} ${done}/${total} turns`
   return undefined
 }
 
 // The notice for one error event: every error is shown, retried or not.
 export function errorLine(event: Event): string {
-  const where = event.turn ? `turn ${turn(event.turn)}` : "compaction"
+  const where = subject(event)
   const retry = event.retrying
     ? ` (retry ${number(event.attempt)}/${number(event.attempts)}${event.wait ? ` in ${Math.round(number(event.wait))}s` : ""})`
     : ""
@@ -224,7 +235,7 @@ async function install($: EngineInterface, trigger: string, instructions: string
       $.ui.log(line)
       $.ui.toast(line, { timeoutMs: 8000 })
       if (event.retrying && event.wait) {
-        showProgress($, `compacting · ${String(event.kind)} on turn ${turn(event.turn)}, retrying in ${Math.round(number(event.wait))}s`)
+        showProgress($, `compacting · ${String(event.kind)} on ${subject(event)}, retrying in ${Math.round(number(event.wait))}s`)
       }
     } else if (event.event === "log") {
       $.ui.log(`mv2 compaction: ${String(event.message)}`)

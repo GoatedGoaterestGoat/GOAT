@@ -274,13 +274,7 @@ class Summaries:
         building alone, and skips one that failed recently)."""
         texts = {}
         for span in spans:
-            try:
-                texts[span.key] = self._ensure(turns, span, wait, skip)
-            except SummaryFailed as error:
-                if not error.quiet:  # the summary's own failure, recorded as a tree's is: counted, and held back
-                    self.store.set_failure(error.span.id, error.reason)
-                    self.store.log(f'{error.span.where}: failed: {error.reason}')
-                raise
+            texts[span.key] = self._ensure(turns, span, wait, skip)
         return texts
 
     def _ensure(self, turns, span, wait, skip) -> str:
@@ -312,7 +306,15 @@ class Summaries:
                     self.cache.reread()  # another builder may have published it while this one looked and locked
                     text = self.load(turns, span)
                     if text is None:
-                        text = self._write(turns, span)
+                        try:
+                            text = self._write(turns, span)
+                        except SummaryFailed as error:
+                            # The summary's own failure, recorded as a tree's is (counted, and held back), and while
+                            # the lock is held: a later builder's success, which clears it, always comes after.
+                            if not error.quiet:
+                                self.store.set_failure(error.span.id, error.reason)
+                                self.store.log(f'{error.span.where}: failed: {error.reason}')
+                            raise
                     return text
             if not wait:
                 raise SummaryFailed(span, 'another process is building it', quiet=True)

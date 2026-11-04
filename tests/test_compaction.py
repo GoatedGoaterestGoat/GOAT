@@ -14,6 +14,7 @@ import shutil
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -767,6 +768,37 @@ class SpanReviewTest(AgentTest):
         rewritten.content['text'] = 'X' * len(rewritten.content['text'])
         pipeline.compact(agent, [], Reporter(agent.store))
         self.assertEqual(len(source.summary_calls), 2)
+
+    def test_a_failure_never_outlives_a_later_builders_success(self):
+        """Final recheck of 9fab02a: a failure recorded after the span's lock was released could land after a later
+        builder published the summary and cleared its failure, so a good summary stayed counted as failed."""
+        source = FakeSource([turn(f't{i}', 1) for i in range(200)])
+        source.summary_failures = [MergeError('failed', 'earlier attempt broke')] * (FAST.turn_retries + 1)
+        agent = self.agent(source)
+        store = agent.store
+        acquire, published = store.summary_lock, []
+
+        def lock(key, purpose):  # a peer builds the summary right after the failed builder releases the lock
+            held = acquire(key, purpose)
+
+            @contextmanager
+            def then_a_peer():
+                try:
+                    with held:
+                        yield held
+                except levels.SummaryFailed:
+                    if not published:
+                        published.append(key)
+                        peer = Build(source, Store(agent.directory), agent.settings.builder, Reporter(store))
+                        levels.Summaries(peer).ensure(source.turns(), [levels.Span(1, 0)])
+                    raise
+            return then_a_peer() if held is not None else None
+        with patch.object(store, 'summary_lock', side_effect=lock), self.assertRaises(levels.SummaryFailed):
+            levels.Summaries(Build(source, store, agent.settings.builder, Reporter(store))).ensure(
+                source.turns(), [levels.Span(1, 0)])
+        self.assertEqual(published, ['1-1-100'])
+        self.assertIsNotNone(levels.Cache(store).record(source.turns(), levels.Span(1, 0)))
+        self.assertNotIn(levels.Span(1, 0).id, store.status().get('failures', {}))
 
     def test_a_damaged_summary_record_never_breaks_planning(self):
         """A summary's stored record is a cache; one missing its size, or with a size of the wrong type, raised in

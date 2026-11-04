@@ -101,8 +101,10 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
     reason, as a missing tree does. A summary is only built once every one of
     its turns has its tree, and is built again when what it was built from
     changes: one of its turns (its prompt or response, even an edit of the same
-    size, not just its ID), or an earlier summary it saw as context. Turns added
-    after it never change it.
+    size, not just its ID), or one of the turns behind the earlier summaries it
+    saw as context. An earlier summary written again from the same turns (after
+    a damaged record, say) does not rebuild it, and turns added after it never
+    change it.
   - **Budget.** The summaries' size comes off the top of `budget`, like prompt
     text; the scheduler shares the rest among the turns after them.
 
@@ -223,7 +225,7 @@ recreates the folder.
 | `config.json` | The agent's own scheduler. |
 | `trees/<turn>.json` | One tree per turn: summaries and structure, with leaves referenced by the harness's row IDs, not copied. A tree whose turn now reads differently is rebuilt. |
 | `trees/<turn>.lock` | Held by the process building that turn. |
-| `summaries/<level>-<first>-<last>.json` | One span summary: its text, a digest of what it was built from (its turns, and the earlier summaries it saw) and the model that wrote it. Its size is taken from its text; a damaged record is built again. |
+| `summaries/<level>-<first>-<last>.json` | One span summary: its text, a digest of what it was built from (its turns, and what the earlier summaries it saw were built from) and the model that wrote it. Its size is taken from its text; a damaged record is built again. |
 | `summaries/<level>-<first>-<last>.lock` | Held by the process building that summary. |
 | `build.log` | Every build event, including errors that a retry later recovered from. |
 | `status.json` | The current activity, the last 20 errors and turns whose build failed. |

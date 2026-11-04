@@ -77,6 +77,14 @@ def conversation(turns: list[Turn]) -> list[Turn]:
     return [turn for turn in turns if not turn.dropped]
 
 
+def ended_count(source: CompactionSource, every: list[Turn], marker: str | None) -> int:
+    """How many conversation turns have ended (the turn-end marker's prefix): the count span summaries are laid out
+    by. Every caller (a compaction, the background builder, the plan, the preview, --build) lays them over
+    conversation(every) by this count, so all agree on which turns each summary covers. The completed turns, a
+    filter that leaves out a turn mv2 never marks finished (a typed /rename), shift every position after it."""
+    return len(conversation(source.ended(every, marker)))
+
+
 def summary_plan(turns: list[Turn], ended: int | None, store: Store | None = None,
                  cache: 'levels.Cache | None' = None) -> list[dict]:
     """The span summaries a compaction now would use (levels.layout over the `ended` turns): each one's turns, its
@@ -177,7 +185,7 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
     build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
     # The oldest turns as span summaries, once enough turns have completed after them (levels.py); a summary
     # not built yet is built now, and one that cannot be built stops the compaction, as a tree does.
-    spans = levels.layout(len(conversation(agent.source.ended(every, store.turn_end()))))
+    spans = levels.layout(ended_count(agent.source, every, store.turn_end()))
     summaries = []
     if spans:
         try:

@@ -38,7 +38,7 @@ from .. import support
 from . import config as settings_file
 from . import levels
 from .build import Build, Cancelled, Reporter, json_lines
-from .pipeline import CompactionError, HandOver, compact, conversation, plan
+from .pipeline import CompactionError, HandOver, compact, conversation, ended_count, plan
 from .store import AgentGone, Store, ensure
 
 # A turn whose background build failed is not retried in the background for this long;
@@ -336,7 +336,7 @@ def counts(agent, marker=None) -> dict:
     store = agent.store
     schedule, _ = agent.schedule()
     turns = conversation(agent.source.turns())
-    rows = plan(turns, schedule, store, len(agent.source.ended(turns, marker or store.turn_end())))
+    rows = plan(turns, schedule, store, ended_count(agent.source, turns, marker or store.turn_end()))
     ended = {turn.id for turn in agent.source.completed(turns, marker or store.turn_end())}
     completed = [row for row in rows if row['turn'] in ended]
     return {'trees': sum(1 for row in completed if row['has_tree'] or not row['leaves']), 'turns': len(completed),
@@ -376,14 +376,17 @@ def worker(directory: str) -> int:
         recent = lambda item: store.recent_failure(item.id, BACKGROUND_RETRY_AFTER) is not None
         for _ in range(5):
             marker = store.turn_end()
-            turns = conversation(agent.source.completed(agent.source.turns(), marker))
+            every = agent.source.turns()
+            turns = conversation(agent.source.completed(every, marker))  # trees: only turns stored in full
             build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
             summaries = levels.Summaries(build)
             try:
                 build.turns(turns, wait=False, skip=recent)
-                # Then the span summaries that have become usable (levels.py), oldest first. One that fails is
+                # Then the span summaries that have become usable (levels.py), oldest first, over the turns and
+                # count a compaction uses (ended_count), or the two would reject each other's. One that fails is
                 # recorded and left until BACKGROUND_RETRY_AFTER has passed, as a turn is; /compact builds it then.
-                summaries.ensure(turns, levels.layout(len(turns)), wait=False, skip=recent)
+                summaries.ensure(conversation(every), levels.layout(ended_count(agent.source, every, marker)),
+                                 wait=False, skip=recent)
             except Cancelled:
                 return 0
             except levels.SummaryFailed:

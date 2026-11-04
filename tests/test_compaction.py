@@ -861,7 +861,7 @@ class EntryPointTest(AgentTest):
         after one pass left that turn's span (and tree) until the next turn end (qa-compaction: span 19-20, usable
         at turn 22, built after turn 23)."""
         source = FakeSource([turn(f't{i}', 1) for i in range(200)])
-        source.completed = lambda turns, marker: turns
+        source.completed = source.ended = lambda turns, marker: turns  # every turn read has ended, and is stored
         Store(self.directory).mark_turn_end('first')
         write_summary = source.summarize
 

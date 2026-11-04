@@ -1354,6 +1354,41 @@ class InstallTest(Fixture):
             pipeline.compact(agent, [], Reporter(store))
             self.assertEqual(summarize.call_count, 2)
 
+    def test_the_background_builder_and_compact_lay_span_summaries_over_the_same_turns(self):
+        """Shao's review of PR #33: the background builder laid span summaries over the completed turns, /compact over
+        every turn. A turn mv2 never marks finished (a typed /rename) shifts every position after it, so each side
+        rejected the other's summaries and they rebuilt them at every /compact, for the rest of the session."""
+        import time
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        r = Rows()
+        r.user('Task 0', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'did task 0'}, 5)
+        r.user('/rename better', 'p1')  # a typed command with no output row: mv2 never marks it finished
+        for index in range(2, 7):
+            r.user(f'Task {index}', f'p{index}')
+            r.assistant(f'm{index}', {'type': 'text', 'text': f'did task {index}'}, 5)
+        self.write_transcript(r.rows)
+        store = Store(self.agent_dir)
+        store.mark_turn_end(str(int(time.time() * 1000)))
+        source = self.source()
+        turns = pipeline.conversation(source.turns())
+        self.assertIn('/rename better', [turn.prompt.content.get('text') for turn in turns if turn.prompt])
+        self.assertNotIn(turns[1], source.completed(turns, store.turn_end()))  # the case: kept, never complete
+        settings = config.Settings(True, config.Schedule('last_k_raw', 0, 0), config.Builder(fallback_model=None))
+        agent = pipeline.Agent(self.root, self.agent_dir, 'claude', settings, source)
+        Reporter, levels = compaction('engine.build').Reporter, compaction('engine.levels')
+        with patch.object(levels, 'BLOCK', 1), patch.object(entry, '_agent', return_value=agent), \
+                patch.object(source, 'summarize', return_value='<summary>what those turns did</summary>') as summarize:
+            entry.worker(str(self.agent_dir))
+            built = summarize.call_count
+            self.assertGreater(built, 0)
+            payload, stats = pipeline.compact(agent, [], Reporter(store))
+            self.assertEqual(stats['span_summaries'], 6)  # turns 1-6, the /rename (turn 2) among them
+            self.assertEqual(summarize.call_count, built)  # the background builder built all /compact uses
+            entry.worker(str(self.agent_dir))
+            pipeline.compact(agent, [], Reporter(store))
+            self.assertEqual(summarize.call_count, built)  # and nothing is rebuilt, on either side
+
     def test_every_span_summary_run_ends_on_a_reply_whatever_its_last_part(self):
         """COMPACTION-11: mv2's run takes messages that end with an assistant message. A higher summary's context is
         all summaries (user messages), and a span can end on a prompt with no reply of its own (Claude stores queued

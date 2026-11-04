@@ -18,7 +18,7 @@ from .engine import config as settings_file
 from .engine import levels
 from .engine.build import Build, Cancelled, Reporter
 from .engine.config import IMAGE_MODES, SCHEDULERS
-from .engine.pipeline import conversation, plan as planned, preview as estimated, summary_plan
+from .engine.pipeline import conversation, ended_count, plan as planned, preview as estimated, summary_plan
 from .engine.store import Store
 
 SAVED = object()  # agent_view previews the agent's saved scheduler
@@ -87,7 +87,7 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
         return result
     every = target.source.turns()
     turns = conversation(every)
-    ended = len(conversation(target.source.ended(every, store.turn_end())))
+    ended = ended_count(target.source, every, store.turn_end())
     rows = planned(turns, schedule, store, ended)
     if build:
         needed = lambda planned_rows: [turn for turn, row in zip(turns, planned_rows)
@@ -315,7 +315,7 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
     every = target.source.turns()
     turns = conversation(every)
     result['failures'] = _failures(failed, turns)
-    estimate = estimated(turns, schedule, store, len(conversation(target.source.ended(every, store.turn_end()))))
+    estimate = estimated(turns, schedule, store, ended_count(target.source, every, store.turn_end()))
     rows = estimate['rows']
     if target.settings.enabled:  # the same "trees N/M" as the status line, from the turns read here
         ended = {turn.id for turn in target.source.completed(turns, store.turn_end())}

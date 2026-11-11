@@ -19,7 +19,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
-from compaction_support import BaseTest, compaction
+from compaction_support import BaseTest, compaction, configure
 from multiverse.store import write
 
 
@@ -1039,6 +1039,36 @@ class EntryPointTest(AgentTest):
         facts = events.of('status')[-1]
         self.assertEqual((facts['trees'], facts['turns'], facts['building']), (4, 5, True))
         self.assertFalse(full.is_alive())
+
+    def test_a_status_learned_while_on_never_restores_an_item_cleared_after_compaction_went_off(self):
+        """The reviewer's recheck of 269864c: a full status still reading while compaction was turned off wrote its
+        item after the off turn end had cleared it, and nothing refreshes it while off, so "trees 0/1" stayed; the
+        off turn end must not wait for that read either."""
+        entered, release = threading.Event(), threading.Event()
+
+        class Slow(FakeSource):  # a full status's read, until released
+            def turns(self, live=None):
+                entered.set()
+                release.wait(10)
+                return super().turns(live)
+        with self.patched(Slow([turn('t0', 3), turn('t1', 3)])) as opened:
+            on = opened.return_value
+        full = threading.Thread(target=entry.status, args=(on, lambda event: None))
+        full.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            configure(self.root, {'harnesses': {'fake': {'enabled': False}}})  # turned off while it reads
+            with self.patched(FakeSource([turn('t0', 3)]), enabled=False), patch.object(entry.subprocess, 'Popen'):
+                off = threading.Thread(target=entry.background, args=(str(self.directory), 'off', Events()))
+                off.start()
+                off.join(2)
+                self.assertFalse(off.is_alive(), 'the off turn end waited for the read')
+        finally:
+            release.set()
+            full.join(10)
+        self.assertFalse(full.is_alive())
+        item = self.directory / 'status-items' / 'compaction.txt'
+        self.assertEqual(item.read_text() if item.exists() else '', '')
 
     def test_a_turn_end_with_compaction_off_clears_the_status_line_item(self):
         """With compaction off, settle writes nothing, so the turn-end call is what clears an item left from while

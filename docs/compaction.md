@@ -377,7 +377,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   waits for a status being written: it records the turn end, starts `settle`
   and gives Claude the last status learned (a large transcript can take seconds
   to read); `settle` writes the status line once the turn is stored, and with
-  compaction off the helper clears it. If it ever doesn't finish, the
+  compaction off the helper clears it (a status learned while it was still on
+  never writes it back). If it ever doesn't finish, the
   notice says the turn-end update didn't; a builder it started runs on, the next
   turn end records every turn that has ended, and `/compact` builds whatever is
   still missing. A hot reload of the mod (its files changed) starts its state

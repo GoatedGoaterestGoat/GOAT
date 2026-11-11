@@ -364,6 +364,24 @@ class Store:
         finally:
             held.__exit__(None, None, None)
 
+    @contextmanager
+    def item_lock(self):
+        """Held only while the status-line item is checked and written, never while a status is learned: so an
+        item written for compaction off and one learned while it was on are never interleaved, and the turn end,
+        which clears it while off, never waits on a transcript read (publishing() covers those). Best effort: a
+        folder that is gone or cannot be written takes no lock."""
+        try:
+            ensure(self.directory)
+            held = lock(self.directory / '.item.lock')
+            held.__enter__()
+        except OSError:  # AgentGone and Unwritable among them
+            yield
+            return
+        try:
+            yield
+        finally:
+            held.__exit__(None, None, None)
+
     def set_counts(self, counts: dict):
         """The last "trees N/M" status learned (actions.counts), for screens that must not read transcripts."""
         with self._status() as status:

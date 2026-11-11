@@ -245,15 +245,29 @@ def show(agent, facts: dict, compact_failed: bool | None = None):
     `compact_failed` None: as the status file says."""
     if agent.store.gone:  # never recreate the folder of an agent that is gone
         return
-    if compact_failed is None:
-        compact_failed = agent.store.status().get('compact_failed', False)
-        if not compact_failed and not _writable(agent.store.directory):
-            # The flag of a failed /compact could not be stored there: keep what the item already says.
-            compact_failed = '/compact failed' in _item(agent)
+    with agent.store.item_lock():
+        if facts.get('enabled') and not _on_now(agent):
+            # Turned off since this status was learned: write what the turn end writes while off (nothing), or an
+            # older status read while it was on would put back an item the off turn end cleared.
+            facts = {**facts, 'enabled': False}
+        if compact_failed is None:
+            compact_failed = agent.store.status().get('compact_failed', False)
+            if not compact_failed and not _writable(agent.store.directory):
+                # The flag of a failed /compact could not be stored there: keep what the item already says.
+                compact_failed = '/compact failed' in _item(agent)
+        try:
+            support.MV.statusline.write(agent.directory, 'compaction', line(facts, compact_failed))
+        except (OSError, ValueError):  # the status line is best effort
+            pass
+
+
+def _on_now(agent) -> bool:
+    """Whether tree compaction is on for the agent's harness as its settings say now (they may have changed since
+    the agent was opened); settings it cannot use, or not converted yet, act as off."""
     try:
-        support.MV.statusline.write(agent.directory, 'compaction', line(facts, compact_failed))
-    except (OSError, ValueError):  # the status line is best effort
-        pass
+        return settings_file.load(agent.root).for_harness(agent.harness).enabled
+    except (OSError, ValueError):
+        return False
 
 
 def _writable(directory) -> bool:

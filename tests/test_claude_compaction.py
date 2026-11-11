@@ -1334,21 +1334,25 @@ class InstallTest(Fixture):
         # reads before the build take as long as they take, and a Ctrl-C there is not the case this row is about.
         log = Path(os.environ['FAKE_LOG'])
         calls = len(log.read_text().splitlines()) if log.exists() else 0
-        sent = []
+        sent, stop = [], threading.Event()
 
         def interrupt_once_a_merge_runs():
             deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and not stop.is_set():
                 if log.exists() and len(log.read_text().splitlines()) > calls:
                     sent.append(time.monotonic())
                     os.kill(os.getpid(), signal.SIGINT)
                     return
-                time.sleep(0.05)
+                stop.wait(0.05)
         with patch.dict(os.environ, {'FAKE_MODE': 'slow'}):
             waiter = threading.Thread(target=interrupt_once_a_merge_runs, daemon=True)
             waiter.start()
-            result = command.run(self.root, **build)
-            waiter.join(5)
+            try:
+                result = command.run(self.root, **build)
+            finally:  # a run that ends or raises before any merge must never leave a Ctrl-C for a later test
+                stop.set()
+                waiter.join(5)
+        self.assertFalse(waiter.is_alive())
         self.assertTrue(sent, 'no merge started')
         self.assertLess(time.monotonic() - sent[0], 15)  # not the 30 s each slow merge takes
         self.assertEqual((result['ok'], result['build_failures']), (False, {'*': 'cancelled'}))

@@ -252,12 +252,13 @@ non-editable install. The agent's own environment is left alone.
 
 If anything fails (a turn whose tree cannot be built, a crash, a settings file
 it cannot read, its own files it cannot write, as on a full disk), the
-compaction is abandoned with the reason and the conversation stays as it was. It never falls back to the harness's own
-compaction, with one exception: when the harness's record of the session does
-not cover the live session, installing would replace the conversation with the
-part it does cover. That compaction is then the harness's own, once, with a
-notice naming the reason; the record it writes lets the next compaction be a
-tree compaction again.
+compaction is abandoned with the reason and the conversation stays as it was.
+It never falls back to the harness's own compaction: someone who turned tree
+compaction on chose it over the harness's summary, and one such summary would
+also change what later tree compactions work from. That includes a harness
+record that does not cover the live session, where installing would replace the
+conversation with the part it does cover: the compaction fails, and the notice
+says what would let the session compact again.
 
 ### One-off scheduler settings
 
@@ -328,8 +329,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   spends nothing on them.
 - **Claude's own summary only while compaction is off.** While tree compaction
   is on for the session, the hook answers every main-session compaction, or
-  skips it with the reason, or hands it to Claude when the transcript does not
-  cover the live session (below); if it ever cannot answer (the mod failed to load,
+  skips it with the reason, a transcript that doesn't cover the live session
+  included (below); if it ever cannot answer (the mod failed to load,
   the hook ran out of time), the `PreCompact` hook refuses Claude's own
   compaction with a message. Both follow the switch as it is now, not as it was
   at launch: once compaction is off for a running session (the plugin turned
@@ -378,7 +379,7 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   shows completed turns that have their tree out of all completed turns,
   `trees 51/52`, with `· building` while the background builder works, turns
   whose build failed, and a failed `/compact` (until a compaction succeeds,
-  ours or, after a hand-over, Claude's own; while the
+  ours or, once tree compaction is off, Claude's own; while the
   agent's `compaction/` folder can't be written, where that would be stored,
   the line keeps what it already shows). A turn is completed once Claude
   has stored all its rows (its `turn_duration` row, or a later turn): the turn
@@ -440,19 +441,15 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 - **A transcript missing part of the session.** When Claude's writes to the
   transcript fail for a while (permission denied, a full disk), it later stores
   a row whose parent it never stored, and the live session holds messages the
-  transcript doesn't. Either one hands that `/compact` to Claude's own
-  compaction ("Claude's transcript is missing part of this conversation …;
-  Claude compacts this time"), and the `PreCompact` guard lets that one
-  compaction through: the same session and trigger, within 30 seconds, once.
-  A check that doesn't name that session and trigger leaves the allowance
-  unused. The same hand-over happens when the pane runs another Claude session
-  than the one mv2 recorded for the agent (after an in-pane `/resume`): the
-  hook sends the session Claude runs, and the allowance names that one, so
-  Claude's compaction of it goes ahead.
-  Claude keeps its own history, and its summary then stands for everything
-  before the gap: later compactions start from that summary and the rows Claude
-  kept, as Claude resumes the session itself, so they are tree compactions
-  again.
+  transcript doesn't. Either one fails that compaction, `/compact` and automatic
+  or idle compactions alike: "Claude's transcript is missing part of this
+  conversation (a row it never stored before 2026-11-09 14:03 UTC, …)". Such a
+  record stays that way, so the notice also says what lets the session compact
+  again: a new conversation (`/clear`), or tree compaction turned off for the
+  harness, which lets Claude compact it. The same happens when the pane runs
+  another Claude session than the one mv2 recorded for the agent (after an
+  in-pane `/resume`): compaction can't read that session's record. Claude's own
+  compaction never runs in its place while tree compaction is on.
 - **Finding the transcript.** mv2 finds it, in the Claude home the agent's
   launches use (as mv2 recorded it, not the dashboard's or the plugin host's;
   without a record, only inside the agent's own session, as it inherited it).

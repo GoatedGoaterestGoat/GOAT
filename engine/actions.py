@@ -38,7 +38,7 @@ from .. import support
 from . import config as settings_file
 from . import levels
 from .build import Build, Cancelled, Reporter, json_lines
-from .pipeline import CompactionError, HandOver, compact, conversation, ended_count, plan
+from .pipeline import CompactionError, compact, conversation, ended_count, plan
 from .store import AgentGone, Store, ensure
 
 # A turn whose background build failed is not retried in the background for this long;
@@ -142,18 +142,7 @@ def _install(directory: str, request: dict, emit) -> int:
             install_id, path = store.save_install({**payload, 'stats': stats, 'trigger': request.get('trigger')})
         except Cancelled:
             return fail('cancelled')
-        except HandOver as error:  # installing would lose part of the conversation: the harness compacts it once
-            try:
-                trigger = request.get('trigger') if request.get('trigger') in ('manual', 'auto') else None
-                # The session the harness runs, as its install trigger said (the guard sees that one), else the
-                # one the source read.
-                store.allow_native(str(error), trigger=trigger, session=request.get('session') or error.session)
-            except OSError as failure:  # the guard would refuse the harness's compaction: say why instead
-                return fail(f"{error}, and it could not be handed to the harness's own compaction: {failure}")
-            _quietly(store.log, f'compaction handed to the harness: {error}')
-            emit({'event': 'unavailable', 'message': str(error)})
-            return 0
-        except CompactionError as error:
+        except CompactionError as error:  # Uncovered among them: never handed to the harness's own compaction
             return fail(str(error))
         except Exception as error:  # report everything; the harness must never fall back silently
             import traceback
@@ -398,9 +387,9 @@ def worker(directory: str) -> int:
 
 def guard(stdin_text: str) -> int:
     """Claude-style PreCompact hook: allow a subagent's own compaction; refuse the session's while tree
-    compaction is on for it, allow it once compaction is off there (the harness or the universe's settings
-    turned it off, or they cannot be used), as the session.compact hook then does, and allow it once when
-    install handed this compaction over (Store.allow_native)."""
+    compaction is on for it, whatever install made of it (a failed one included), and allow it once compaction is
+    off there (the harness or the universe's settings turned it off, or they cannot be used), as the
+    session.compact hook then does."""
     try:
         event = json.loads(stdin_text or '{}')
     except ValueError:
@@ -423,10 +412,6 @@ def guard(stdin_text: str) -> int:
             off, reason = False, ''
         if off:
             print(f"mv2 compaction: {reason}; the harness's own compaction runs.", file=sys.stderr)
-            return 0
-        handed = Store(Path(where)).take_native(event if isinstance(event, dict) else {})
-        if handed is not None:  # install handed this compaction over (pipeline.HandOver)
-            print(f"mv2 compaction: {handed}; the harness's own compaction runs this time.", file=sys.stderr)
             return 0
     log = f' See {Path(where) / "compaction" / "build.log"}.' if where else ''
     print('mv2 compaction is enabled for this session, but it did not install a compaction, so the '
@@ -463,7 +448,7 @@ def main(argv=None) -> int:
             return background(args.agent_dir, args.turn_ended)
         if args.action == 'status':
             agent = _agent(args.agent_dir)
-            if args.compacted:  # the harness's own compaction just succeeded (after a hand-over)
+            if args.compacted:  # the harness's own compaction just succeeded (tree compaction is off for it)
                 _quietly(agent.store.set_compact_failed, False)
             status(agent, marker=args.turn_ended, compact_failed=False if args.compacted else None)
             return 0

@@ -129,8 +129,8 @@ describe('session.compact', () => {
     expect(w.toasts).toEqual([])
   })
 
-  test('Claude\'s own compaction after a hand-over clears "/compact failed"', async ($, on) => {
-    const w = world(on, [{ event: 'unavailable', message: "Claude's transcript is missing part of this conversation" }])
+  test('Claude\'s own compaction once tree compaction is off clears "/compact failed"', async ($, on) => {
+    const w = world(on, [{ event: 'unavailable', message: 'compaction is off for the claude harness in this universe' }])
     await $.session.compact({ trigger: 'manual', messages: offered })
     expect(w.core).toEqual(['manual'])
     await w.clock.settle()

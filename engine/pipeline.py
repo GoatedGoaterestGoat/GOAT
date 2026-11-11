@@ -17,15 +17,11 @@ class CompactionError(Exception):
     """A compaction that cannot go ahead; the conversation stays as it is."""
 
 
-class HandOver(CompactionError):
-    """A compaction that must be the harness's own: what the source read does not cover the live session, so
-    installing it would lose the rest of the conversation. The harness compacts this once instead, which also
-    gives the source a record it can read again. `session` is the harness's id for the session, when the source
-    knows it: the guard lets through only that session's compaction."""
-
-    def __init__(self, message: str, session: str | None = None):
-        super().__init__(message)
-        self.session = session
+class Uncovered(CompactionError):
+    """What the source read does not cover the live session (a gap in the harness's record, live messages it
+    lacks, another session than the one it reads), so installing would replace the conversation with the part it
+    does cover. It fails like any other compaction: while tree compaction is on, the harness's own compaction never
+    runs in its place. The message says why, and what would let the session compact again."""
 
 
 @dataclass
@@ -164,7 +160,7 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
     `changes` are one-off scheduler settings for this compaction only. `session`
     is the harness's id for the session it runs, as its install trigger said:
     when it is not the one the source reads (the agent was resumed into another
-    session in its pane), the compaction is handed over (HandOver). Raises
+    session in its pane), the compaction fails (Uncovered). Raises
     CompactionError when it cannot be made in full: nothing partial is ever
     returned for installing.
     """
@@ -174,8 +170,9 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
         raise CompactionError(str(error)) from error
     bound = agent.source.session_id()
     if session and bound and session != bound:  # the harness runs another session than the one the source reads
-        raise HandOver(f'this pane runs {agent.harness} session {session[:8]}, not the session mv2 recorded for '
-                       f'the agent ({bound[:8]}), so its record is not the one compaction reads', session=session)
+        raise Uncovered(f'this pane runs {agent.harness} session {session[:8]}, not the session mv2 recorded for '
+                        f'the agent ({bound[:8]}), so compaction cannot read this session; turning tree compaction '
+                        f'off for the {agent.harness} harness lets the harness compact it')
     every = agent.source.turns(offered)
     agent.source.verify(offered)
     turns = conversation(every)

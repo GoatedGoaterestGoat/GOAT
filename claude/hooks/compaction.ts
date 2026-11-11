@@ -112,7 +112,8 @@ async function config($: EngineInterface) {
   return { enabled: enabled === "1", python: python ?? "", directory: directory ?? "", env }
 }
 
-// `compacted`: Claude's own compaction just succeeded (after a hand-over), so no /compact has failed since.
+// `compacted`: Claude's own compaction just succeeded (tree compaction is off for the session), so no /compact has
+// failed since.
 async function refresh($: EngineInterface, compacted = false) {
   const { enabled, python, directory, env } = await config($)
   if (!enabled || !python || !directory) return

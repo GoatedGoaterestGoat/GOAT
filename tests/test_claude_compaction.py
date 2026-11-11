@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -622,7 +623,7 @@ class MergeTest(Fixture):
         with patch.object(source.agent, 'transcript_turns', side_effect=turns):
             found = source.turns(offered)
         self.assertNotIn('ONLY HISTORICAL CONTEXT', json.dumps([t.prompt.content for t in found if t.prompt]))
-        with self.assertRaises(pipeline.HandOver):  # one history, before the compaction: the live messages it lacks
+        with self.assertRaises(pipeline.Uncovered):  # one history, before the compaction: the live messages it lacks
             source.verify(offered)                  # hand this compaction over, never render it without the summary
         found = source.turns(offered)  # read again, it is the history after the compaction, summary first
         source.verify(offered)
@@ -1425,26 +1426,35 @@ class InstallTest(Fixture):
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
             return entry.guard(json.dumps(event))
 
-    def test_a_transcript_missing_part_of_the_session_hands_that_compaction_to_claude(self):
-        """Installing from a transcript with a gap replaces the live conversation with its tail: data loss."""
+    def test_a_transcript_missing_part_of_the_session_fails_that_compaction_and_claude_never_compacts_instead(self):
+        """GOAT issue #2: installing from a transcript that doesn't cover the live session would replace the
+        conversation with its tail, and handing the compaction to Claude ran the summary a person with tree
+        compaction on chose against, every time, since such a record stays that way. It fails instead, and the
+        guard keeps refusing Claude's own compaction, an allowance an older GOAT left behind included."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         r = self.tasks()
         live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
-        for stored, why in (
-                ([row for index, row in enumerate(r.rows) if index != 5], 'a row in task 1 was never stored'),
-                (r.rows[:-4], 'the last turn was never stored'),  # the chain is whole; the live session says more
+        for stored, why, said in (
+                ([row for index, row in enumerate(r.rows) if index != 5], 'a row in task 1 was never stored',
+                 'a row it never stored before 2026-09-01'),
+                (r.rows[:-4], 'the last turn was never stored', "missing 4 of this session's messages"),
         ):
-            with self.subTest(why):
-                self.write_transcript(stored)
-                code, events = self.install(live)
-                self.assertEqual(code, 0, events)
-                self.assertEqual([event['event'] for event in events if event['event'] in ('message', 'result')], [])
-                handed = [event for event in events if event['event'] == 'unavailable']
-                self.assertEqual(len(handed), 1, events)
-                self.assertIn('transcript', handed[0]['message'])
-                # Claude's own compaction may run this once: the guard lets it through, then refuses again.
-                self.assertEqual(self.guard(), 0)
-                self.assertEqual(self.guard(), 2)
+            for trigger in ('manual', 'auto'):
+                with self.subTest(why, trigger=trigger):
+                    self.write_transcript(stored)
+                    events = []
+                    code = entry.install(str(self.agent_dir), {'trigger': trigger, 'offered': live}, events.append)
+                    self.assertEqual(code, 1, events)
+                    self.assertEqual([event['event'] for event in events
+                                      if event['event'] in ('message', 'result', 'unavailable', 'failed')], ['failed'])
+                    self.assertIn(said, events[-1]['message'])
+                    self.assertIn('/clear', events[-1]['message'])  # and what would let it compact again
+                    self.assertTrue(Store(self.agent_dir).status().get('compact_failed'))
+                    write(Store(self.agent_dir).directory / 'hand-over.json',  # as GOAT up to 7155a0c wrote it
+                          {'reason': 'x', 'time': time.time(), 'trigger': trigger, 'session': self.session_id})
+                    event = {'session_id': self.session_id, 'trigger': trigger, 'hook_event_name': 'PreCompact'}
+                    with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
+                        self.assertEqual(entry.guard(json.dumps(event)), 2)
 
     def test_an_agent_launched_before_mv2_recorded_its_claude_home_compacts_in_its_own_session(self):
         """A Claude session running across the update has no recorded home: refusing it in its own session blocks
@@ -1584,16 +1594,6 @@ class InstallTest(Fixture):
             self.assertIn('/compact failed', shown)  # the status line says so, though its flag can't be stored
             self.assertEqual((refreshed, ended), (0, 0))
             self.assertIn('/compact failed', after)
-        with self.subTest('a hand-over whose allowance cannot be written'):
-            self.write_transcript([row for index, row in enumerate(r.rows) if index != 2])
-            (folder / 'hand-over.json').mkdir()  # the allowance cannot be stored there
-            code, events = self.install(live)
-            self.assertEqual(code, 1)
-            self.assertEqual([event['event'] for event in events if event['event'] in ('unavailable', 'failed')],
-                             ['failed'], events)
-            self.assertIn("could not be handed to the harness's own compaction", events[-1]['message'])
-            self.assertNotIn('unexpected error', events[-1]['message'])
-            self.assertEqual(self.guard(), 2)  # nothing was handed over, so Claude's own compaction is refused
 
     def test_after_a_rewind_the_live_branch_is_the_conversation(self):
         """After a rewind with no new prompt the newest row is the abandoned branch: compacting from it would put
@@ -1609,35 +1609,9 @@ class InstallTest(Fixture):
         self.assertIn('Task 1', texts)
         self.assertNotIn('Task 2', texts)
 
-    def test_a_hand_over_lets_through_only_that_sessions_compaction_and_only_soon(self):
-        """The guard's allowance must not outlive the compaction it was made for: any Claude compaction it lets
-        through while tree compaction is on is the summary the person chose against."""
-        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        r = self.tasks(2)
-        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
-        self.write_transcript([row for index, row in enumerate(r.rows) if index != 2])
-
-        def guard(event):
-            with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
-                return entry.guard(json.dumps(event))
-
-        mine = {'session_id': self.session_id, 'trigger': 'manual', 'hook_event_name': 'PreCompact'}
-        self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')
-        self.assertEqual(guard({**mine, 'session_id': str(uuid4())}), 2)  # another session's compaction
-        self.assertEqual(guard({**mine, 'trigger': 'auto'}), 2)  # another compaction of this session
-        for event in ({}, {'trigger': 'manual'}, {'session_id': self.session_id},
-                      {**mine, 'trigger': 'sometimes'}):  # input that names no compaction must not use it up
-            with self.subTest(event=event):
-                self.assertEqual(guard(event), 2)
-        self.assertEqual(guard(mine), 0)
-        self.assertEqual(guard(mine), 2)  # used up
-        self.assertEqual(self.install(live)[1][-1]['event'], 'unavailable')
-        with patch.object(Store, 'HAND_OVER_SECONDS', -1):
-            self.assertEqual(guard(mine), 2)  # too late: some other compaction
-
-    def test_a_pane_running_another_claude_session_hands_its_compaction_to_claude(self):
-        """After an in-pane /resume the live session isn't the one mv2 recorded: a hand-over naming mv2's session
-        makes the guard refuse the very compaction the notice promised Claude would do, so nothing compacts."""
+    def test_a_pane_running_another_claude_session_fails_its_compaction(self):
+        """After an in-pane /resume the live session isn't the one mv2 recorded, so compaction can't read it; it
+        fails naming the session, and the guard refuses Claude's own compaction of it (GOAT issue #2)."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         r = self.tasks(2)
         self.write_transcript(r.rows)
@@ -1648,17 +1622,16 @@ class InstallTest(Fixture):
                 live = [{'handle': str(uuid4()), 'role': 'user'}]
                 code = entry.install(str(self.agent_dir), {'trigger': trigger, 'offered': live, 'session': resumed},
                                      events.append)
-                self.assertEqual(code, 0, events)
-                handed = [event for event in events if event['event'] == 'unavailable']
-                self.assertEqual(len(handed), 1, events)
-                self.assertIn(resumed[:8], handed[0]['message'])
+                self.assertEqual(code, 1, events)
+                self.assertEqual(events[-1]['event'], 'failed', events)
+                self.assertIn(resumed[:8], events[-1]['message'])
                 event = {'session_id': resumed, 'trigger': trigger, 'hook_event_name': 'PreCompact'}
                 with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
-                    self.assertEqual(entry.guard(json.dumps(event)), 0)  # the session Claude compacts is let through
+                    self.assertEqual(entry.guard(json.dumps(event)), 2)
 
-    def test_claudes_own_compaction_after_a_hand_over_clears_compact_failed(self):
-        """After a hand-over Claude's compaction succeeded, yet "/compact failed" stayed on the status line until the
-        next tree compaction: the line said the agent could not compact when it just had."""
+    def test_claudes_own_compaction_once_tree_compaction_is_off_clears_compact_failed(self):
+        """With tree compaction turned off after a failed /compact, Claude's compaction succeeded, yet "/compact
+        failed" stayed on the status line: the line said the agent could not compact when it just had."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         self.write_transcript(self.tasks(2).rows)
         Store(self.agent_dir).set_compact_failed(True)

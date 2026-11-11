@@ -406,47 +406,6 @@ class Store:
             return None
         return marker if isinstance(marker, str) and marker else None
 
-    HAND_OVER_SECONDS = 30  # the harness's compaction starts at once after the hand-over
-
-    def allow_native(self, reason: str, trigger: str | None = None, session: str | None = None):
-        """Let the harness's own compaction of this one compaction run (pipeline.HandOver): the guard refuses it
-        otherwise while tree compaction is on. The allowance names the session and the trigger it was made for,
-        lasts HAND_OVER_SECONDS, and the guard uses it up. Raises OSError when it cannot be stored."""
-        if self.gone:
-            return
-        try:
-            write(self.directory / 'hand-over.json', {'reason': reason, 'at': now(), 'time': time.time(),
-                                                      'trigger': trigger, 'session': session})
-        except AgentGone:
-            return
-
-    def take_native(self, event: dict) -> str | None:
-        """The reason of the hand-over this compaction (the guard's event) was allowed by, used up; None when
-        there is none: another session's, another trigger's, a stale one or none at all. An event that does not
-        name the session and trigger the allowance names gets None and leaves it unused."""
-        path = self.directory / 'hand-over.json'
-        try:
-            value = read(path)
-        except (OSError, ValueError):
-            return None
-        try:
-            fresh = 0 <= time.time() - float(value.get('time')) <= self.HAND_OVER_SECONDS
-        except (AttributeError, TypeError, ValueError):
-            fresh = False
-        if not fresh:
-            path.unlink(missing_ok=True)
-            return None
-        # Fail closed: what the allowance names, the event must name too, the same.
-        if value.get('session') and event.get('session_id') != value['session']:
-            return None
-        if value.get('trigger') and event.get('trigger') != value['trigger']:
-            return None
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return None  # another guard used it first
-        return str(value.get('reason') or 'the compaction was handed over')
-
     # Installs --------------------------------------------------------------
 
     def save_install(self, payload: dict) -> tuple[str, Path]:

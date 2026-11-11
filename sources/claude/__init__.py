@@ -22,7 +22,7 @@ import threading
 
 from multiverse.plugins import api
 
-from ...engine.pipeline import CompactionError, HandOver
+from ...engine.pipeline import CompactionError, Uncovered
 from ...engine.protocol import MergeError
 from ...engine.store import Store, ensure
 from . import merge as merging
@@ -132,7 +132,7 @@ class ClaudeCompaction:
         self.rows_by_uuid: dict[str, dict] = {}
         self.order: list[str] = []
         self.ends: dict[str, tuple] = {}  # turn ID: (mv2's Turn.finished, when it started)
-        self.gap = self.summary = None
+        self.gap = self.summary = self.gap_at = None
         self._runs: set[threading.Event] = set()  # each running merge's cancel event
         self._lock = threading.Lock()
         self._cancelled = False
@@ -257,6 +257,9 @@ class ClaudeCompaction:
         if tip is not None and page.tip != tip:
             self.store.log(f'read the history from its newest row: the live tip {tip} is not stored')
         self.gap = page.gap
+        # The first row stored after the gap: when Claude's record picks up again.
+        after_gap = next((row for row in rows if page.gap and (row.data or {}).get('parentUuid') == page.gap), None)
+        self.gap_at = _moment(after_gap.at) if after_gap is not None else None
         self.rows = {row.ref: row for row in rows if row.ref and row.data is not None}
         self.rows_by_uuid = {ref: row.data for ref, row in self.rows.items()}
         self.order = [row.ref for row in rows if row.ref]
@@ -283,18 +286,22 @@ class ClaudeCompaction:
             self.store.rekey(moves)
 
     def verify(self, offered):
-        """HandOver when Claude's transcript does not cover the live session: a row whose parent it never
+        """Uncovered when Claude's transcript does not cover the live session: a row whose parent it never
         stored (its writes failed for a while), or a message the session.compact hook offers that the
-        transcript's conversation does not hold."""
+        transcript's conversation does not hold. Such a record stays that way, so the failure says what would let
+        the session compact again."""
+        way_out = (f'; tree compaction cannot compact this session until it starts a new conversation (/clear), or '
+                   f'until tree compaction is turned off for the {self.session.harness} harness')
         if self.gap:
-            raise HandOver("Claude's transcript is missing part of this conversation (a row it never stored, as "
-                           'when its writes failed)', session=self.session.native_id)
+            when = f' before {self.gap_at.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC' if self.gap_at else ''
+            raise Uncovered(f"Claude's transcript is missing part of this conversation (a row it never stored{when}, "
+                            f'as when its writes failed){way_out}')
         walked = set(self.order)
         missing = [entry.get('handle') for entry in offered or []
                    if isinstance(entry, dict) and entry.get('handle') and entry.get('handle') not in walked]
         if missing:
-            raise HandOver(f"Claude's transcript is missing {len(missing)} of this session's messages (as when its "
-                           'writes failed)', session=self.session.native_id)
+            raise Uncovered(f"Claude's transcript is missing {len(missing)} of this session's messages (as when its "
+                            f'writes failed){way_out}')
 
     def _finished(self, turn) -> bool:
         """Whether Claude has stored the whole turn: mv2's Turn.finished (its end row, or a later turn stored; a

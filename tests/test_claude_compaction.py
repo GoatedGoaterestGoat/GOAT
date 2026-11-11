@@ -1330,11 +1330,27 @@ class InstallTest(Fixture):
             result = command.run(self.root, **build)
         self.assertIs(result['ok'], False)  # mv2 exits 1 for a record with "ok": false
         self.assertEqual(len(result['build_failures']), 3)
+        # Ctrl-C once a slow merge runs (the fake logs each call before it sleeps), not after a fixed time: the
+        # reads before the build take as long as they take, and a Ctrl-C there is not the case this row is about.
+        log = Path(os.environ['FAKE_LOG'])
+        calls = len(log.read_text().splitlines()) if log.exists() else 0
+        sent = []
+
+        def interrupt_once_a_merge_runs():
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if log.exists() and len(log.read_text().splitlines()) > calls:
+                    sent.append(time.monotonic())
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                time.sleep(0.05)
         with patch.dict(os.environ, {'FAKE_MODE': 'slow'}):
-            threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()
-            started = time.monotonic()
+            waiter = threading.Thread(target=interrupt_once_a_merge_runs, daemon=True)
+            waiter.start()
             result = command.run(self.root, **build)
-        self.assertLess(time.monotonic() - started, 15)  # not the 30 s each slow merge takes
+            waiter.join(5)
+        self.assertTrue(sent, 'no merge started')
+        self.assertLess(time.monotonic() - sent[0], 15)  # not the 30 s each slow merge takes
         self.assertEqual((result['ok'], result['build_failures']), (False, {'*': 'cancelled'}))
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)  # Ctrl-C means itself again
 

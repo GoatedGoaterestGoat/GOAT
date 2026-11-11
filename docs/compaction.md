@@ -372,9 +372,15 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   only then builds: a turn is built whole, never from its first rows. Statuses
   are written one at a time, and a `settle` that a newer turn end overtook
   writes nothing, so the newest count always stands. Both
-  build only while background building is on. A hot reload of the mod
-  (its files changed) starts its state over: the hook awaits its builder call so
-  a reload cannot cancel it, and reads the status again after one.
+  build only while background building is on. Claude waits for the `Stop` hook,
+  and gives the helper 15 s, so the helper never reads the conversation: it
+  records the turn end, starts `settle` and shows the last status learned (a
+  large transcript can take seconds to read). If it ever doesn't finish, the
+  notice says the turn-end update didn't; a builder it started runs on, the next
+  turn end records every turn that has ended, and `/compact` builds whatever is
+  still missing. A hot reload of the mod (its files changed) starts its state
+  over: the hook awaits its builder call so a reload cannot cancel it, and reads
+  the status again after one.
 - **Status line.** The mod's status line (`statusline.json`'s `compaction` item)
   shows completed turns that have their tree out of all completed turns,
   `trees 51/52`, with `· building` while the background builder works, turns

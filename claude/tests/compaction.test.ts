@@ -10,7 +10,7 @@ import { oneOff, parseStatus, refused } from '../hooks/compaction'
 type Spawned = { argv: readonly string[]; input?: string; env?: Record<string, string> }
 
 type Options = { enabled?: boolean; exit?: number | null; statuses?: object[]; stderr?: string; off?: boolean;
-                 env?: Record<string, string> }
+                 env?: Record<string, string>; stuck?: boolean }
 
 // `statuses` answer the status and background runs in turn, the last one repeating.
 function world(on: On, events: object[], options: Options = {}) {
@@ -29,6 +29,9 @@ function world(on: On, events: object[], options: Options = {}) {
   on('process.run', async ($, e) => {
     runs.push(e.argv)
     runEnvs.push(e.init?.env)
+    if (options.stuck && e.argv[5] === 'background') {  // as when the engine aborts a run past its timeoutMs
+      throw new Error(`$.process.run(${e.argv[0]}) aborted: still running after ${e.init?.timeoutMs}ms`)
+    }
     if (options.off) {  // mv2 refuses the plugin's helper: the plugin is off here now
       const stderr = `mv2 plugin compaction ${e.argv[5]}: compaction is off here\n`
       return { value: { exitCode: 1, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
@@ -255,6 +258,19 @@ describe('status line', () => {
     await w.clock.settle()
     expect(w.runs).toEqual([['/python', '-m', 'multiverse.plugins', 'run', 'compaction', 'background', '--agent-dir', '/agent',
                              '--turn-ended', String(w.clock.now())]])
+  })
+
+  test('a turn-end call that does not finish says what did not finish, never that a build failed', async ($, on) => {
+    // The turn-end call starts the builder, then answers; the builder runs on whatever happens to the call.
+    const w = world(on, [], { stuck: true })
+    await $.classic.Stop({ stop_hook_active: false })
+    await $.classic.SessionStart({ source: 'resume' })
+    await w.clock.settle()
+    const said = w.logs.filter((line) => line.includes('turn-end update did not finish'))
+    expect(said.length).toBe(2)
+    expect(said[0]).toContain('process.run')  // the call's own error, in parentheses
+    expect(said[0]).toContain('trees still missing are built later, or by /compact')
+    expect(w.logs.join('\n')).not.toContain('build failed')
   })
 
   test('a status read the plugin can no longer answer drops the item', async ($, on) => {

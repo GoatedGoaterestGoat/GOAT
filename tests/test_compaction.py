@@ -1007,6 +1007,24 @@ class EntryPointTest(AgentTest):
         self.assertEqual(events.items[-1], {'event': 'status', 'enabled': False, 'building': False, 'failed': 1})
         self.assertFalse(item.exists())
 
+    def test_the_turn_end_call_never_reads_the_conversation(self):
+        """The harness waits for this call at every turn end, under a time limit (15 s for Claude): reading a large
+        transcript there timed it out, reported as a failed build, while the builder it had just started ran on. It
+        shows the last counts learned instead, and leaves the item alone before any were learned."""
+        source = FakeSource([turn('t0', 3)])
+        source.turns = lambda live=None: self.fail('the turn-end call read the conversation')
+        item = self.directory / 'status-items' / 'compaction.txt'
+        events = Events()
+        with self.patched(source), patch.object(entry.subprocess, 'Popen'):
+            self.assertEqual(entry.background(str(self.directory), '1', events), 0)
+            self.assertNotIn('turns', events.of('status')[-1])
+            self.assertFalse(item.exists())  # nothing learned yet: no "trees" to show, and nothing blanked
+            Store(self.directory).set_counts({'trees': 4, 'turns': 5, 'missing': 1})
+            self.assertEqual(entry.background(str(self.directory), '2', events), 0)
+        facts = events.of('status')[-1]
+        self.assertEqual((facts['trees'], facts['turns'], facts['building']), (4, 5, True))
+        self.assertEqual(item.read_text().strip(), 'trees 4/5 · building')
+
     def test_background_stores_the_turn_end_and_starts_settle_in_its_own_session(self):
         """The turn end is recorded and settle detached with the runner's exact arguments; a settle that dies with the
         hook, or fails into its detached log, is never seen (COMPACTION-3, c492be5)."""

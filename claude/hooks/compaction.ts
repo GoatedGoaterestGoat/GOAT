@@ -309,6 +309,14 @@ async function install($: EngineInterface, trigger: string, instructions: string
   return { messages: answer }
 }
 
+// The turn-end call (background) did not finish, as when it ran out of time. Nothing is lost: a builder it started
+// runs on, the next turn end or session start records every turn that has ended, and /compact builds whatever trees
+// are still missing. It never means a build failed.
+function turnEndFailed($: EngineInterface, error: unknown) {
+  $.ui.log(`mv2 compaction: the turn-end update did not finish (${String(error)}); trees still missing are built ` +
+    "later, or by /compact")
+}
+
 async function background($: EngineInterface) {
   const { enabled, python, directory, env } = await config($)
   if (!enabled || !python || !directory) return
@@ -365,7 +373,7 @@ export function registerCompaction(on: On) {
     const result = await next(e)
     known.status = undefined
     $.clock.after(0, () => {
-      background($).catch((error) => $.ui.log(`mv2 compaction: background build failed: ${String(error)}`))
+      background($).catch((error) => turnEndFailed($, error))
     })
     return result
   })
@@ -389,7 +397,7 @@ export function registerCompaction(on: On) {
     try {
       await background($)
     } catch (error) {
-      $.ui.log(`mv2 compaction: background build failed: ${String(error)}`)
+      turnEndFailed($, error)
     }
     return result
   })

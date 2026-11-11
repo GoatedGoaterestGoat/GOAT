@@ -176,11 +176,12 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
 
     `marker` is the harness's turn-end signal: where the finished turn ended (at
     a session's start, the start itself: every turn so far has ended). It is
-    recorded while compaction is on. The harness may still be storing that
-    turn's last rows (it called us from its turn-end hook), so the status
-    printed here leaves such a turn out, and `settle` writes the status again,
-    and builds, once the turn is whole. Background building off: `settle` only
-    writes the status.
+    recorded while compaction is on. It never reads the conversation: the
+    harness waits for this call at every turn end, and a large transcript can
+    take seconds to read. The status printed (and shown) here is the last one
+    learned, with whether a builder runs; `settle`, in its own session, waits
+    until the turn is stored, writes the status again from the conversation, and
+    builds. Background building off: `settle` only writes the status.
     """
     agent = _agent(directory)
     started = False
@@ -192,14 +193,14 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
             ensure(store.directory)
             log = (store.directory / 'build.log').open('a')
         except OSError:  # the agent went meanwhile, or its folder cannot be written: nothing to start for it
-            status(agent, emit, marker=marker)
+            status(agent, emit, marker=marker, cached=True)
             return 0
         with log:
             subprocess.Popen([sys.executable, '-m', 'multiverse.plugins', '-u', str(agent.root), 'run', 'compaction',
                               'settle', '--agent-dir', str(agent.directory), *(['--turn-ended', marker] if marker else [])],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
         started = agent.settings.builder.background and store.worker_holder() is None
-    status(agent, emit, building=started, marker=marker)
+    status(agent, emit, building=started, marker=marker, cached=True)
     return 0
 
 
@@ -267,7 +268,7 @@ def _item(agent) -> str:
         return ''
 
 
-def status(agent, emit=None, building=False, marker=None, only_for=None, compact_failed=None) -> int:
+def status(agent, emit=None, building=False, marker=None, only_for=None, compact_failed=None, cached=False) -> int:
     """One JSON line on where the agent's compaction stands, written to its status-line item too.
 
     With compaction on: `trees`, `turns` and `missing` as counts() says ("trees
@@ -282,7 +283,9 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     `compact_failed`: the status line's "/compact failed" as the caller knows
     it (a failed install whose flag could not be stored); None: as stored. When
     the agent's compaction folder cannot be written, the status is still learned
-    and shown, without the publishing lock.
+    and shown, without the publishing lock. `cached`: use the counts the last full
+    status stored instead of reading the conversation (the turn-end call, which a
+    harness waits for); with none stored yet, the status-line item is left as it is.
     """
     emit = emit or json_lines()
     store = agent.store
@@ -299,13 +302,17 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
         facts = {'event': 'status', 'enabled': agent.settings.enabled,
                  'building': building or store.worker_holder() is not None,
                  'failed': len(store.status().get('failures', {}))}
-        if agent.settings.enabled:
+        if agent.settings.enabled and cached:
+            stored = store.status().get('counts') or {}
+            facts.update({key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored})
+        elif agent.settings.enabled:
             try:
                 facts.update(counts(agent, marker))
             except (OSError, ValueError, KeyError) as error:
                 facts['problem'] = str(error)
-        show(agent, facts, compact_failed)
-        if 'turns' in facts:
+        if not cached or 'turns' in facts:
+            show(agent, facts, compact_failed)
+        if 'turns' in facts and not cached:
             try:
                 store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
             except (OSError, ValueError):  # what the settings screen shows; best effort

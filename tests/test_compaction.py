@@ -1097,6 +1097,19 @@ class EntryPointTest(AgentTest):
         item = self.directory / 'status-items' / 'compaction.txt'
         self.assertEqual(item.read_text() if item.exists() else '', '')
 
+    def test_a_builder_step_started_before_the_plugin_went_off_stops_quietly(self):
+        """qa-compaction: a settle that ran after the plugin was turned off logged mv2's refusal ("compaction has no
+        access here; reading transcript turns needs observe") as an error; turned off, it has nothing to do."""
+        from multiverse.plugins import config as switches
+        source = FakeSource([turn('t0', 3), turn('t1', 3)])
+        Store(self.directory).mark_turn_end('all')
+        switches.set_enabled(self.root, 'compaction', False)
+        source.turns = lambda live=None: self.fail('read the conversation while compaction is off')
+        with self.patched(source), patch('sys.stderr', new=io.StringIO()) as err:
+            self.assertEqual(entry.settle(str(self.directory), 'all', sleep=lambda seconds: None), 0)
+            self.assertEqual(entry.worker(str(self.directory)), 0)
+        self.assertEqual((err.getvalue(), source.calls), ('', 0))
+
     def test_a_turn_end_with_compaction_off_clears_the_status_line_item(self):
         """With compaction off, settle writes nothing, so the turn-end call is what clears an item left from while
         it was on; a stale "trees 4/5 · building" would stay on the status line."""

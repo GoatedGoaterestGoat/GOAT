@@ -209,7 +209,7 @@ def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=ti
     """Wait until the harness has stored the turns `marker` ended (at most SETTLE_SECONDS), write the status,
     then run the builder when background building is on."""
     agent = _agent(directory)
-    if not agent.settings.enabled or agent.store.gone:
+    if agent.store.gone or not _on_now(agent):  # off since the turn end started it (the plugin or the harness)
         return 0
     deadline = clock() + SETTLE_SECONDS
     while True:
@@ -381,6 +381,8 @@ def _signals(handler):
 def worker(directory: str) -> int:
     agent = _agent(directory)
     store = agent.store
+    if not _on_now(agent):  # turned off since it was started: nothing to build, and nothing to complain about
+        return 0
     try:
         held = store.worker_lock()
     except AgentGone:

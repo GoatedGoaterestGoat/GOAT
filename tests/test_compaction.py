@@ -1007,23 +1007,49 @@ class EntryPointTest(AgentTest):
         self.assertEqual(events.items[-1], {'event': 'status', 'enabled': False, 'building': False, 'failed': 1})
         self.assertFalse(item.exists())
 
-    def test_the_turn_end_call_never_reads_the_conversation(self):
+    def test_the_turn_end_call_never_reads_the_conversation_nor_waits_for_a_status_being_written(self):
         """The harness waits for this call at every turn end, under a time limit (15 s for Claude): reading a large
-        transcript there timed it out, reported as a failed build, while the builder it had just started ran on. It
-        shows the last counts learned instead, and leaves the item alone before any were learned."""
-        source = FakeSource([turn('t0', 3)])
-        source.turns = lambda live=None: self.fail('the turn-end call read the conversation')
+        transcript there timed it out, reported as a failed build, while the builder it had just started ran on; and
+        waiting for the publishing lock, which a full status holds while it reads, would wait on that read all the
+        same. It gives the harness the last counts learned and leaves the status-line item to settle."""
+        entered, release = threading.Event(), threading.Event()
+
+        class Slow(FakeSource):  # a full status's read, until released
+            def turns(self, live=None):
+                entered.set()
+                release.wait(10)
+                return super().turns(live)
+        source = Slow([turn('t0', 3)])
         item = self.directory / 'status-items' / 'compaction.txt'
-        events = Events()
-        with self.patched(source), patch.object(entry.subprocess, 'Popen'):
-            self.assertEqual(entry.background(str(self.directory), '1', events), 0)
-            self.assertNotIn('turns', events.of('status')[-1])
-            self.assertFalse(item.exists())  # nothing learned yet: no "trees" to show, and nothing blanked
+        with self.patched(source) as opened, patch.object(entry.subprocess, 'Popen'):
             Store(self.directory).set_counts({'trees': 4, 'turns': 5, 'missing': 1})
-            self.assertEqual(entry.background(str(self.directory), '2', events), 0)
+            full = threading.Thread(target=entry.status, args=(opened.return_value, lambda event: None))
+            full.start()
+            self.assertTrue(entered.wait(5))
+            events = Events()
+            source.turns = lambda live=None: self.fail('the turn-end call read the conversation')
+            try:
+                done = threading.Thread(target=entry.background, args=(str(self.directory), '2', events))
+                done.start()
+                done.join(2)
+                self.assertFalse(done.is_alive(), 'the turn-end call waited for the full status')
+            finally:
+                release.set()
+                full.join(10)
         facts = events.of('status')[-1]
         self.assertEqual((facts['trees'], facts['turns'], facts['building']), (4, 5, True))
-        self.assertEqual(item.read_text().strip(), 'trees 4/5 · building')
+        self.assertFalse(full.is_alive())
+
+    def test_a_turn_end_with_compaction_off_clears_the_status_line_item(self):
+        """With compaction off, settle writes nothing, so the turn-end call is what clears an item left from while
+        it was on; a stale "trees 4/5 · building" would stay on the status line."""
+        item = self.directory / 'status-items' / 'compaction.txt'
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_text('trees 4/5 · building')
+        with self.patched(FakeSource([turn('t0', 3)]), enabled=False), patch.object(entry.subprocess, 'Popen') as popen:
+            self.assertEqual(entry.background(str(self.directory), '3', Events()), 0)
+            popen.assert_not_called()
+        self.assertEqual(item.read_text() if item.exists() else '', '')
 
     def test_background_stores_the_turn_end_and_starts_settle_in_its_own_session(self):
         """The turn end is recorded and settle detached with the runner's exact arguments; a settle that dies with the

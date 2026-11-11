@@ -178,10 +178,11 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
     a session's start, the start itself: every turn so far has ended). It is
     recorded while compaction is on. It never reads the conversation: the
     harness waits for this call at every turn end, and a large transcript can
-    take seconds to read. The status printed (and shown) here is the last one
-    learned, with whether a builder runs; `settle`, in its own session, waits
-    until the turn is stored, writes the status again from the conversation, and
-    builds. Background building off: `settle` only writes the status.
+    take seconds to read, and a full status holds the publishing lock while it
+    does. The status printed here, for the harness, is the last one learned, with
+    whether a builder runs; `settle`, in its own session, waits until the turn
+    is stored, writes the status and its status-line item from the conversation,
+    and builds. Background building off: `settle` only writes the status.
     """
     agent = _agent(directory)
     started = False
@@ -283,12 +284,26 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     `compact_failed`: the status line's "/compact failed" as the caller knows
     it (a failed install whose flag could not be stored); None: as stored. When
     the agent's compaction folder cannot be written, the status is still learned
-    and shown, without the publishing lock. `cached`: use the counts the last full
-    status stored instead of reading the conversation (the turn-end call, which a
-    harness waits for); with none stored yet, the status-line item is left as it is.
+    and shown, without the publishing lock. `cached`, for the turn-end call, which
+    a harness waits for under a time limit: the counts the last full status stored,
+    without reading the conversation, and without the publishing lock, which a full
+    status holds while it reads; so it writes no status-line item, except to clear
+    it while compaction is off (that needs no counts). The turn end's `settle`
+    writes the item from the conversation once the turn is stored.
     """
     emit = emit or json_lines()
     store = agent.store
+    if cached:
+        facts = {'event': 'status', 'enabled': agent.settings.enabled,
+                 'building': building or store.worker_holder() is not None,
+                 'failed': len(store.status().get('failures', {}))}
+        if agent.settings.enabled:
+            stored = store.status().get('counts') or {}
+            facts.update({key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored})
+        else:
+            show(agent, facts, compact_failed)  # off: '' clears an item left from while it was on
+        emit(facts)
+        return True
     try:
         publishing = store.publishing()
         publishing.__enter__()
@@ -302,17 +317,13 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
         facts = {'event': 'status', 'enabled': agent.settings.enabled,
                  'building': building or store.worker_holder() is not None,
                  'failed': len(store.status().get('failures', {}))}
-        if agent.settings.enabled and cached:
-            stored = store.status().get('counts') or {}
-            facts.update({key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored})
-        elif agent.settings.enabled:
+        if agent.settings.enabled:
             try:
                 facts.update(counts(agent, marker))
             except (OSError, ValueError, KeyError) as error:
                 facts['problem'] = str(error)
-        if not cached or 'turns' in facts:
-            show(agent, facts, compact_failed)
-        if 'turns' in facts and not cached:
+        show(agent, facts, compact_failed)
+        if 'turns' in facts:
             try:
                 store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
             except (OSError, ValueError):  # what the settings screen shows; best effort

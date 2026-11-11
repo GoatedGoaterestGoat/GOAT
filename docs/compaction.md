@@ -373,9 +373,11 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   are written one at a time, and a `settle` that a newer turn end overtook
   writes nothing, so the newest count always stands. Both
   build only while background building is on. Claude waits for the `Stop` hook,
-  and gives the helper 15 s, so the helper never reads the conversation: it
-  records the turn end, starts `settle` and shows the last status learned (a
-  large transcript can take seconds to read). If it ever doesn't finish, the
+  and gives the helper 15 s, so the helper never reads the conversation, nor
+  waits for a status being written: it records the turn end, starts `settle`
+  and gives Claude the last status learned (a large transcript can take seconds
+  to read); `settle` writes the status line once the turn is stored, and with
+  compaction off the helper clears it. If it ever doesn't finish, the
   notice says the turn-end update didn't; a builder it started runs on, the next
   turn end records every turn that has ended, and `/compact` builds whatever is
   still missing. A hot reload of the mod (its files changed) starts its state

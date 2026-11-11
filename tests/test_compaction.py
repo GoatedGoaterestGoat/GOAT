@@ -1109,6 +1109,11 @@ class EntryPointTest(AgentTest):
             self.assertEqual(entry.settle(str(self.directory), 'all', sleep=lambda seconds: None), 0)
             self.assertEqual(entry.worker(str(self.directory)), 0)
         self.assertEqual((err.getvalue(), source.calls), ('', 0))
+        # And with the agent opened for real, as the helper does: the API refuses that once the plugin is off, so the
+        # check comes first (the reviewer's probe).
+        for action in (lambda: entry.settle(str(self.directory), 'all', sleep=lambda seconds: None),
+                       lambda: entry.worker(str(self.directory))):
+            self.assertEqual(action(), 0)
 
     def test_a_turn_end_with_compaction_off_clears_the_status_line_item(self):
         """With compaction off, settle writes nothing, so the turn-end call is what clears an item left from while

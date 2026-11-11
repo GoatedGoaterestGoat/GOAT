@@ -60,6 +60,19 @@ def _agent(directory: str):
     return support.open_agent(root, directory.name)
 
 
+def _plugin_off(directory: str) -> bool:
+    """Whether the plugin is off in the agent's universe, known before the agent is opened: opening it through the
+    API is refused once the plugin is off (no access there). Only a known "off" counts: anything else, an access
+    level that cannot be read included, is left for opening the agent to report."""
+    directory = Path(directory).resolve()
+    if len(directory.parents) <= 2:
+        return False
+    try:
+        return support.MV.access(directory.parents[2]) is None
+    except (OSError, ValueError):
+        return False
+
+
 def off_reason(harness) -> str:
     return f'compaction is off for the {harness} harness in this universe'
 
@@ -208,8 +221,10 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
 def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=time.monotonic) -> int:
     """Wait until the harness has stored the turns `marker` ended (at most SETTLE_SECONDS), write the status,
     then run the builder when background building is on."""
+    if _plugin_off(directory):  # turned off since the turn end started it: nothing to do, nothing to complain about
+        return 0
     agent = _agent(directory)
-    if agent.store.gone or not _on_now(agent):  # off since the turn end started it (the plugin or the harness)
+    if agent.store.gone or not _on_now(agent):  # or the harness turned off
         return 0
     deadline = clock() + SETTLE_SECONDS
     while True:
@@ -379,9 +394,11 @@ def _signals(handler):
 
 
 def worker(directory: str) -> int:
+    if _plugin_off(directory):  # turned off since it was started: nothing to build, nothing to complain about
+        return 0
     agent = _agent(directory)
     store = agent.store
-    if not _on_now(agent):  # turned off since it was started: nothing to build, and nothing to complain about
+    if not _on_now(agent):  # or the harness turned off
         return 0
     try:
         held = store.worker_lock()

@@ -262,10 +262,13 @@ def show(agent, facts: dict, compact_failed: bool | None = None):
 
 
 def _on_now(agent) -> bool:
-    """Whether tree compaction is on for the agent's harness as its settings say now (they may have changed since
-    the agent was opened); settings it cannot use, or not converted yet, act as off."""
+    """Whether tree compaction is on for the agent now (either may have changed since the agent was opened): the
+    plugin on in its universe (the API's access level, which reads plugins.json afresh: None where it is off) and
+    its harness on in the settings. Settings it cannot use, or not converted yet, act as off; so does an access
+    level that cannot be read, since clearing the item costs nothing a later status does not write again."""
     try:
-        return settings_file.load(agent.root).for_harness(agent.harness).enabled
+        return (support.MV.access(agent.root) is not None
+                and settings_file.load(agent.root).for_harness(agent.harness).enabled)
     except (OSError, ValueError):
         return False
 

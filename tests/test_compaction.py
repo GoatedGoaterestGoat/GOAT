@@ -732,7 +732,7 @@ class SpanReviewTest(AgentTest):
         source.summarize = lambda *args: '<summary>' + 'z' * 4000 + '</summary>'
         agent = self.agent(source, budget=2500)
         command = compaction('command')
-        mv = SimpleNamespace(universe=lambda root: SimpleNamespace(path=root),
+        mv = SimpleNamespace(universe=lambda root: SimpleNamespace(path=root), access=lambda root=None: 'act',
                              statusline=SimpleNamespace(write=lambda *args: None))
         with patch.object(command, 'find_agent', return_value=agent), patch.object(command.support, 'MV', mv):
             result = command.run(self.root, agent='a', build=True, plan=True)
@@ -1063,6 +1063,33 @@ class EntryPointTest(AgentTest):
                 off.start()
                 off.join(2)
                 self.assertFalse(off.is_alive(), 'the off turn end waited for the read')
+        finally:
+            release.set()
+            full.join(10)
+        self.assertFalse(full.is_alive())
+        item = self.directory / 'status-items' / 'compaction.txt'
+        self.assertEqual(item.read_text() if item.exists() else '', '')
+
+    def test_a_status_learned_while_the_plugin_was_on_never_restores_an_item_cleared_after_it_went_off(self):
+        """The reviewer's recheck of 01774ab: the plugin turned off in plugins.json (the Claude hook then clears the
+        item) mid-read: the status learned while it was on must not write it back. GOAT sees that switch through
+        the API's access level."""
+        from multiverse.plugins import config as switches
+        entered, release = threading.Event(), threading.Event()
+
+        class Slow(FakeSource):  # a full status's read, until released
+            def turns(self, live=None):
+                entered.set()
+                release.wait(10)
+                return super().turns(live)
+        with self.patched(Slow([turn('t0', 3), turn('t1', 3)])) as opened:
+            on = opened.return_value
+        full = threading.Thread(target=entry.status, args=(on, lambda event: None))
+        full.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            switches.set_enabled(self.root, 'compaction', False)
+            compaction('support').MV.statusline.write(self.directory, 'compaction', '')  # as the hook clears it
         finally:
             release.set()
             full.join(10)

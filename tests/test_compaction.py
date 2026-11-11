@@ -1225,12 +1225,15 @@ class EntryPointTest(AgentTest):
 
     def test_the_worker_builds_every_turn_the_marker_says_has_ended(self):
         """The background builder builds every completed turn but never the one still running, a dropped one or one
-        that failed within the hour; each wrong one spends tokens, or builds half a turn, unseen."""
+        that failed within the hour; each wrong one spends tokens, or builds half a turn, unseen. Done, it writes
+        the status line, which otherwise said "building" until the harness's next refresh."""
         source = FakeSource([turn('t0', 3), turn('t1', 3)])
         with self.patched(source):
             Store(self.directory).mark_turn_end('all')
             self.assertEqual(entry.worker(str(self.directory)), 0)
         self.assertEqual(Store(self.directory).tree_count(), 2)
+        # and the status line says it is done at once, not "building" until the harness's next refresh (qa-compaction)
+        self.assertEqual((self.directory / 'status-items' / 'compaction.txt').read_text().strip(), 'trees 2/2')
         source = FakeSource([turn('u0', 3), turn('u1', 3)])
         with self.patched(source):
             Store(self.directory).mark_turn_end('newest-still-running')

@@ -397,7 +397,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   dashboard's compaction screens. Whether a turn is complete is mv2's (its turns'
   `finished`). It is learned when the session starts, when a
   turn ends (again once its rows are stored), every 15 s while a builder runs,
-  after each `/compact` and by `mv2 compaction AGENT` (the plugin's `status`
+  when the background builder is done, after each `/compact` and by
+  `mv2 compaction AGENT` (the plugin's `status`
   helper action). A running `/compact` shows its progress in the same slot.
 - **Merges** are v1's privileged CLI merges, run through mv2's one-shot run
   (plugin API 1.14, `harness.run_once`): one model reply, with no tools and

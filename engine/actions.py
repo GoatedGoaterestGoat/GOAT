@@ -381,6 +381,7 @@ def worker(directory: str) -> int:
         # A turn may end while we build: look again, trees and span summaries alike, until a round builds nothing
         # and no turn ended during it (its own background start found this builder running and left it the turn).
         recent = lambda item: store.recent_failure(item.id, BACKGROUND_RETRY_AFTER) is not None
+        built = 0
         for _ in range(5):
             marker = store.turn_end()
             every = agent.source.turns()
@@ -398,8 +399,16 @@ def worker(directory: str) -> int:
                 return 0
             except levels.SummaryFailed:
                 pass  # recorded (Summaries.ensure) unless it was no failure of its own; left for a later round
+            built += build.built + summaries.built
             if build.built == 0 and summaries.built == 0 and store.turn_end() == marker:
                 break
+    # Done: say so on the status line now, once the worker lock is released (its holder reads as "building"),
+    # rather than at the harness's next status refresh.
+    if built:
+        try:
+            status(agent, emit=lambda event: None)
+        except (OSError, ValueError, KeyError, CompactionError):  # the status line is best effort
+            pass
     return 0
 
 

@@ -255,6 +255,30 @@ class TranscriptTest(Fixture):
         self.assertEqual(len(source.turns()), 7)
         self.assertEqual(len(Store(self.agent_dir).installed()), 1)
 
+    def test_claudes_own_boundary_is_never_read_as_one_of_ours_however_its_summary_is_stored(self):
+        """claude-support, with multiverse#40: Claude 2.1.319 stored attachment rows between its boundary and its
+        summary, and a boundary not followed at once by the summary read as an install of ours with no record, to be
+        matched with an older payload or logged as a mismatch at every read. And a later compaction's summary must
+        never make one of ours read as Claude's."""
+        r = Rows()
+        r.user('Task 0', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'did task 0'}, 5)
+        r.boundary()  # Claude's own, as 2.1.319 stored it
+        for kind in ('instructions', 'session_context', 'date'):
+            r.add('attachment', attachment={'type': kind})
+        r.user('This session is being continued...', 'px', isCompactSummary=True)
+        r.user('Task 1', 'p1')
+        r.assistant('m1', {'type': 'text', 'text': 'did task 1'}, 5)
+        ours = r.boundary()
+        r.add('attachment', attachment={'type': 'deferred_tools_delta', 'addedNames': ['X']})
+        built = r.user('Task 0', 'p2', origin=None)
+        copy = r.assistant('m1', {'type': 'text', 'text': 'did task 1'}, 0)
+        r.boundary()  # a later Claude compaction, its summary straight under it
+        r.user('This session is being continued...', 'px', isCompactSummary=True)
+        found = transcript.unrecorded_boundaries(r.rows, set())
+        self.assertEqual([item['boundary']['uuid'] for item in found], [ours['uuid']])
+        self.assertEqual([row['uuid'] for row in found[0]['after']][:2], [built['uuid'], copy['uuid']])
+
     def test_a_turn_is_completed_only_once_claude_has_stored_its_end(self):
         """COMPACTION-3: a turn counts as completed only once Claude has stored its end (mv2's Turn.finished: its
         turn_duration row, or a later turn); otherwise it is counted, and built, by its tool call alone ("trees

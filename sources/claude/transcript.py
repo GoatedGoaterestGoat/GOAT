@@ -396,17 +396,40 @@ def turns(rows, summary=None, kinds=None) -> list[Turn]:
     return [turn for turn in lead + result if turn.prompt is not None or turn.leaves or turn.omitted or turn.dropped]
 
 
+def _claudes_own(path: list[dict], index: int, rows: dict) -> bool:
+    """Whether the boundary at path[index] is Claude's own: its summary is the first isCompactSummary row whose
+    parent chain reaches the boundary through attachment rows only (mv2's rule; Claude 2.1.319 stored instructions,
+    session_context and date attachments between them), never through a user, assistant or system row. A later
+    boundary ends the search, so a later compaction's summary is never taken for this one."""
+    boundary = path[index]['uuid']
+    for later in path[index + 1:]:
+        if is_boundary(later):
+            return False
+        if not later.get('isCompactSummary'):
+            continue
+        parent, seen = later.get('parentUuid'), set()
+        while parent and parent != boundary and parent not in seen:
+            seen.add(parent)
+            row = rows.get(parent)
+            if row is None or row.get('type') != 'attachment':
+                break
+            parent = row.get('parentUuid')
+        if parent == boundary:
+            return True
+    return False
+
+
 def unrecorded_boundaries(path: list[dict], recorded: set[str]) -> list[dict]:
     """Our compaction boundaries with no install record, each with the user and assistant rows after it.
 
-    `path` is the history as stored rows, in history order. Claude's own boundaries are followed by its summary
-    (or record kept rows).
+    `path` is the history as stored rows, in history order. Claude's own boundaries are followed by its summary,
+    perhaps after attachment rows (_claudes_own), or record kept rows.
     """
     found = []
+    rows = {row.get('uuid'): row for row in path if row.get('uuid')}
     for index, row in enumerate(path):
         if is_boundary(row) and row['uuid'] not in recorded:
-            following = path[index + 1] if index + 1 < len(path) else {}
-            if not following.get('isCompactSummary') and not (row.get('compactMetadata') or {}).get('preservedMessages'):
+            if not _claudes_own(path, index, rows) and not (row.get('compactMetadata') or {}).get('preservedMessages'):
                 # Each installed message is stored as one user or assistant row; Claude may put
                 # attachment and system rows between them.
                 after = [later for later in path[index + 1:] if later.get('type') in ('user', 'assistant')]

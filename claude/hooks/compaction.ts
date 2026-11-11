@@ -14,9 +14,9 @@ import type { EngineInterface, On, SessionCompactResult, SessionMessage } from '
 //   compacted conversation. Progress, retries and errors show in the status
 //   line, as transcript notices and as toasts while it runs. The hook answers
 //   with those messages, or skips with the reason: while tree compaction is on
-//   it hands the compaction to Claude's own summarizer only when install says
-//   the transcript does not cover the live session (the launch's PreCompact
-//   hook refuses it otherwise). Once it is off for this session (the plugin
+//   it never hands the compaction to Claude's own summarizer, a transcript that
+//   does not cover the live session included (the launch's PreCompact hook
+//   refuses Claude's too). Once it is off for this session (the plugin
 //   turned off, missing or broken, the harness turned off, settings it cannot
 //   use), Claude compacts at once, without a restart. A subagent's own
 //   compaction is left to Claude.
@@ -208,8 +208,8 @@ async function install($: EngineInterface, trigger: string, instructions: string
   if (!python || !directory) return failed($, "MV2_PYTHON or MV2_AGENT_DIR is missing from this session")
   const offered = new Map<string, SessionMessage>()
   for (const message of messages) if (message.handle !== undefined) offered.set(message.handle, message)
-  // The session Claude runs now, which its PreCompact guard sees: after an in-pane /resume it is not the one mv2
-  // recorded, and install hands the compaction over naming this one.
+  // The session Claude runs now: after an in-pane /resume it is not the one mv2 recorded, and install then fails
+  // the compaction naming this one.
   let session: string | null = null
   try {
     session = await $.session.id()

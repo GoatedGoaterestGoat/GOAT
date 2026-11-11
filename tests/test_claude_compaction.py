@@ -648,7 +648,7 @@ class MergeTest(Fixture):
             found = source.turns(offered)
         self.assertNotIn('ONLY HISTORICAL CONTEXT', json.dumps([t.prompt.content for t in found if t.prompt]))
         with self.assertRaises(pipeline.Uncovered):  # one history, before the compaction: the live messages it lacks
-            source.verify(offered)                  # hand this compaction over, never render it without the summary
+            source.verify(offered)                  # fail this compaction, never render it without the summary
         found = source.turns(offered)  # read again, it is the history after the compaction, summary first
         source.verify(offered)
         payload = source.render(found, {turn.id: list(turn.leaves) for turn in found}, offered, set())
@@ -1536,8 +1536,9 @@ class InstallTest(Fixture):
                     self.assertEqual(len(self.calls()), calls)  # nothing merged
 
     def test_after_claudes_own_compaction_a_gap_behind_it_no_longer_matters(self):
-        """Claude's compaction is how a broken transcript recovers, and its summary is then the only record of what
-        came before (COMPACTION-8, COMPACTION-10): dropping it loses that, and misreading it hands over every time.
+        """Claude's own compaction (run while tree compaction was off) is how a broken transcript recovers, and its
+        summary is then the only record of what came before (COMPACTION-8, COMPACTION-10): dropping it loses that,
+        and misreading it fails every later compaction.
         Claude stores it after a typed /compact too, which the history keeps, so the summary joins that command."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         for typed in (False, True):

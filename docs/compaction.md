@@ -358,7 +358,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   and from launch: the launch brings the guard and its note says "Compaction
   fails until this is fixed: …", and the `compaction` capability and
   `mv2 doctor` say it too. `mv2 plugins settings --set` refuses to write such a
-  model but can change any other setting meanwhile.
+  model, and any other change to that harness's builder settings while it is
+  there, but can change every setting outside them meanwhile (its `enabled`,
+  its schedule and the other harnesses').
 - **An unusable settings file** (invalid in itself, as a key in the wrong
   place) never stops a launch or resume: mv2 leaves a plugin whose settings it
   can't read out of a new launch, so that session starts as if compaction were

@@ -1167,7 +1167,8 @@ class EntryPointTest(AgentTest):
             finally:
                 release.set()
                 failing.join(5)
-                clearing.join(5)
+                if clearing.ident is not None:  # a failure before it started must show, not a join error
+                    clearing.join(5)
         self.assertFalse(failing.is_alive() or clearing.is_alive())
 
     def test_a_builder_step_started_before_the_plugin_went_off_stops_quietly(self):

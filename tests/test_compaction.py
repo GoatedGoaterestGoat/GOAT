@@ -1104,6 +1104,41 @@ class EntryPointTest(AgentTest):
         item = self.directory / 'status-items' / 'compaction.txt'
         self.assertEqual(item.read_text() if item.exists() else '', '')
 
+    def test_a_status_of_settings_that_cannot_run_never_restores_an_item_cleared_after_compaction_went_off(self):
+        """The reviewer's probe on 840216f: a status for settings that can't run a compaction learned its counts before
+        the item lock and wrote them without checking the switches again, so compaction turned off (harness or
+        plugin) during its read had its cleared item come back, "/compact failed" shown while off."""
+        from multiverse.plugins import config as switches
+        item = self.directory / 'status-items' / 'compaction.txt'
+        for setting in ('none', 'harness', 'plugin'):
+            with self.subTest(turned_off=setting):
+                switches.set_enabled(self.root, 'compaction', True)
+                configure(self.root, {'harnesses': {'fake': {'enabled': True}}})
+                saved = Store(self.directory)
+                saved.set_counts({'trees': 1, 'turns': 2, 'missing': 1})
+                saved.set_compact_failed(True)
+                read, turned = Store.status, []
+
+                def read_then_turn_off(store):
+                    known = read(store)
+                    if setting != 'none' and not turned:
+                        turned.append(True)
+                        if setting == 'harness':
+                            configure(self.root, {'harnesses': {'fake': {'enabled': False}}})
+                        else:
+                            switches.set_enabled(self.root, 'compaction', False)
+                        compaction('support').MV.statusline.write(self.directory, 'compaction', '')  # the off clear
+                    return known
+                with patch.object(entry, '_agent', side_effect=config.Unusable('builder model not allowed')), \
+                        patch.object(Store, 'status', read_then_turn_off), patch('sys.stdout', new=io.StringIO()) as out:
+                    self.assertEqual(entry.main(['status', '--agent-dir', str(self.directory)]), 0)
+                printed = json.loads(out.getvalue().strip().splitlines()[-1])
+                shown = item.read_text() if item.exists() else ''
+                if setting == 'none':  # still on: the failure shows, with the last count
+                    self.assertEqual((shown.strip(), printed['enabled']), ('trees 1/2 · /compact failed', True))
+                else:  # off meanwhile: the item stays cleared and the status says off
+                    self.assertEqual((shown, printed['enabled']), ('', False))
+
     def test_a_builder_step_started_before_the_plugin_went_off_stops_quietly(self):
         """qa-compaction: a settle that ran after the plugin was turned off logged mv2's refusal ("compaction has no
         access here; reading transcript turns needs observe") as an error; turned off, it has nothing to do."""

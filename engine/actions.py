@@ -267,10 +267,11 @@ def _cannot_run(directory, error, emit=None, compact_failed=None) -> int:
     emit = emit or json_lines()
     store = Store(directory)
     facts = {'event': 'status', 'enabled': False}
+    harness = _harness_of(directory)  # before the lock: the API's agent lookup can read session records and usage
     try:
         with store.item_lock():  # what it writes is learned under the lock, as show() does, and the switches read
             known = store.status()  # last: turned off meanwhile, the item stays as the off turn end left it ('')
-            if _still_on(directory):
+            if harness is not None and _still_on(directory, harness):
                 failed = bool(known.get('compact_failed')) if compact_failed is None else compact_failed
                 stored = known.get('counts') or {}
                 facts = {'event': 'status', 'enabled': True, 'problem': str(error),
@@ -287,17 +288,28 @@ def _cannot_run(directory, error, emit=None, compact_failed=None) -> int:
     return 0
 
 
-def _still_on(directory) -> bool:
-    """For _cannot_run, under the item lock: whether tree compaction is still on for the agent, read afresh. Off
-    when the plugin is off in its universe (no access level) or its harness is off in the settings; settings that
-    still cannot be read count as on, since that is the failure shown. Anything it cannot tell counts as off: an
-    empty item costs nothing the next status does not write again."""
+def _harness_of(directory) -> str | None:
+    """The agent's harness name, for _still_on, or None when it can't be had (the plugin off there included). Asked
+    before the item lock: the API's agent lookup lists the agent with its session and usage, which can read
+    transcripts, and an off turn end must never wait behind that."""
+    directory = Path(directory).resolve()
+    try:
+        return support.MV.universe(directory.parents[2]).agent(directory.name).harness
+    except Exception:
+        return None
+
+
+def _still_on(directory, harness) -> bool:
+    """For _cannot_run, under the item lock: whether tree compaction is still on for the agent, read afresh, and
+    only from the two switches (cheap reads, never a transcript). Off when the plugin is off in its universe (no
+    access level) or the harness is off in the settings; settings that still cannot be read count as on, since that
+    is the failure shown. Anything it cannot tell counts as off: an empty item costs nothing the next status does
+    not write again."""
     directory = Path(directory).resolve()
     try:
         root = directory.parents[2]
         if support.MV.access(root) is None:
             return False
-        harness = support.MV.universe(root).agent(directory.name).harness
     except Exception:
         return False
     try:

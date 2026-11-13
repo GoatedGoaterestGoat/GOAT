@@ -1139,6 +1139,37 @@ class EntryPointTest(AgentTest):
                 else:  # off meanwhile: the item stays cleared and the status says off
                     self.assertEqual((shown, printed['enabled']), ('', False))
 
+    def test_a_status_of_settings_that_cannot_run_reads_no_transcript_under_the_item_lock(self):
+        """The reviewer's probe on 24eaec4: finding the agent's harness through the API lists the agent with its usage
+        (which can read transcripts) and ran under the item lock, so an off turn end, which needs that lock to clear
+        the item, waited behind it."""
+        from multiverse.runtime import lifecycle
+        configure(self.root, {'harnesses': {'fake': {'enabled': True}}})
+        Store(self.directory).set_counts({'trees': 1, 'turns': 2, 'missing': 1})
+        with self.patched(FakeSource(), enabled=False) as mocked:
+            off = mocked.return_value
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_usage(*args, **kwargs):
+            entered.set()
+            release.wait(10)
+            return {}
+        failing = threading.Thread(target=entry._cannot_run,
+                                   args=(str(self.directory), config.Unusable('model not allowed'), lambda event: None))
+        clearing = threading.Thread(target=entry.show, args=(off, {'enabled': False}, False))
+        with patch.object(lifecycle, 'row_usage', side_effect=slow_usage):
+            failing.start()
+            try:
+                self.assertTrue(entered.wait(3), 'the agent lookup never read usage')
+                clearing.start()
+                clearing.join(1)
+                self.assertFalse(clearing.is_alive(), 'the off turn end waited behind a usage read under the item lock')
+            finally:
+                release.set()
+                failing.join(5)
+                clearing.join(5)
+        self.assertFalse(failing.is_alive() or clearing.is_alive())
+
     def test_a_builder_step_started_before_the_plugin_went_off_stops_quietly(self):
         """qa-compaction: a settle that ran after the plugin was turned off logged mv2's refusal ("compaction has no
         access here; reading transcript turns needs observe") as an error; turned off, it has nothing to do."""

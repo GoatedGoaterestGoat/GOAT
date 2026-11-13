@@ -1639,6 +1639,31 @@ class InstallTest(Fixture):
                 self.assertEqual(events[-1]['event'], 'result', events)
                 self.assertNotIn(boundary['uuid'], [event.get('message', {}).get('keep') for event in events])
 
+    def test_right_after_claudes_own_compaction_kept_its_last_turn_a_tree_compaction_still_reads_it_all(self):
+        """Seen live (2026-11-13, Claude 2.1.323): an idle compaction keeps the last turn (preservedSegment), whose rows
+        come after Claude's summary in the live session but keep their old parents on disk. Until a new message, the
+        newest live message is a kept row; read back from it, the history skipped the boundary and the summary, and
+        every tree compaction of the session failed with a live message "missing"."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(3)
+        kept = r.rows[-4:]  # the last turn, kept verbatim
+        before = r.parent
+        summary_id = str(uuid4())
+        r.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=before,
+              compactMetadata={'trigger': 'auto', 'preservedSegment': {
+                  'headUuid': kept[0]['uuid'], 'anchorUuid': summary_id, 'tailUuid': kept[-1]['uuid']},
+                  'preservedMessages': {'anchorUuid': summary_id, 'uuids': [row['uuid'] for row in kept],
+                                        'allUuids': [row['uuid'] for row in kept]}})
+        summary = r.add('user', 'px', uuid=summary_id, isCompactSummary=True,
+                        message={'role': 'user', 'content': 'This session is being continued: tasks 0 to 1.'})
+        r.add('system', subtype='informational', content='Compacted while idle, before the prompt cache expired')
+        self.write_transcript(r.rows)
+        # The live session: Claude's summary, then the kept turn, whose last message is the newest one.
+        live = [summary] + [row for row in kept if row['type'] in ('user', 'assistant')]
+        code, events = self.install([{'handle': row['uuid'], 'role': row['type']} for row in live])
+        self.assertEqual(code, 0, events)
+        self.assertEqual(events[-1]['event'], 'result', events)
+
     def test_a_documented_failure_is_reported_without_unexpected_error(self):
         """The skip message is what the person reads; "unexpected error" sends them to look for a bug."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})

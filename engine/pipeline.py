@@ -61,10 +61,11 @@ def open_agent(root, directory, harness, source: CompactionSource) -> Agent:
     checks the builder settings.
     """
     settings = settings_file.load(root).for_harness(harness, source.builder_defaults)
-    try:
-        source.check_builder(settings.builder)
-    except ValueError as error:
-        raise settings_file.Unusable(f'{settings_file.path(root)}: harnesses.{harness}.builder: {error}') from error
+    if settings.enabled:  # off for the harness, its builder is never used: an off choice is never refused for it
+        try:
+            source.check_builder(settings.builder)
+        except ValueError as error:
+            raise settings_file.Unusable(f'{settings_file.path(root)}: harnesses.{harness}.builder: {error}') from error
     return Agent(root, directory, harness, settings, source)
 
 

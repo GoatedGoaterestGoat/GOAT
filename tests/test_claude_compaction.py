@@ -935,6 +935,15 @@ class AdapterTest(Fixture):
         self.assertIn('not allowed', events[-1]['message'])
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}), patch('sys.stderr', new=io.StringIO()):
             self.assertEqual(entry.guard(json.dumps({'trigger': 'auto'})), 2)
+        # Turning compaction off for the harness stays the way out (the reviewer's probe): Claude compacts, its model
+        # never checked; a check of it first would keep refusing an explicit off choice.
+        plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.enabled': False})
+        events = []
+        self.assertEqual(entry.install(str(self.agent_dir), {'trigger': 'auto'}, events.append), 0)
+        self.assertEqual([event['event'] for event in events], ['unavailable'], events)
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}), patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(entry.guard(json.dumps({'trigger': 'auto'})), 0)
+        plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.enabled': True})
         # --set can change other settings, never write a model the harness won't run, and can fix this one.
         before = file.read_bytes()
         with self.assertRaisesRegex(ValueError, 'not allowed'):

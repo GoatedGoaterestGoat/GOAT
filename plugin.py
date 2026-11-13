@@ -224,9 +224,9 @@ def doctor(mv, universe):
         return [str(error)]
     found = []
     for name, family in _families(mv, root).items():
-        problem = state(root, name, family)[1]
-        if problem:
-            found.append(problem)
+        settings, problem = state(root, name, family)
+        if problem and settings is None:  # a model or effort the harness won't run is a settings note (mv2 lists
+            found.append(problem)         # those itself), and none while compaction is off for the harness
     return found
 
 
@@ -243,6 +243,9 @@ def check_settings(mv, settings, root):
         problem = support.refusal(root, name, family, loaded, notes)  # a model the file already holds is let through
         if problem:
             raise ValueError(problem)
+        settings, standing = state(root, name, family, loaded)
+        if standing and settings is not None and settings.enabled:  # mv2 shows it in info, settings and doctor
+            notes.append(support.standing_note(root, name, standing))
     unknown = support.unknown(loaded, families)
     added = sorted(set(unknown) - set(support.unknown(config.written(support.on_disk(root)), families)))
     if added:

@@ -920,14 +920,20 @@ class AdapterTest(Fixture):
         # The model itself not allowed: never left out of launches; the launch brings the guard and says why.
         value['settings']['models'] = {'claude-haiku-5-5': {}}
         write(harness_json, value)
-        self.assertIsNone(plugins.settings_of(self.root, 'compaction')[1])
+        _, problem, _, notes = plugins.settings_of(self.root, 'compaction')
+        self.assertIsNone(problem)
+        # mv2 plugins info, settings and the Plugins screen show it (qa-compaction): what happens, then mv2's reason,
+        # its paths written from the universe so the cut at 200 characters keeps them.
+        self.assertTrue(any(note.startswith('harnesses.claude.builder: compactions fail until this is fixed: ')
+                            and 'harnesses/claude/harness.json' in note and str(self.root) not in note
+                            for note in notes), notes)
         command = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertIn('MV2_COMPACTION', command.environment)
         self.assertIn('PreCompact', self.settings(command)['hooks'])
         self.assertTrue(command.plugins['plugins']['compaction']['problem'].startswith(
             'Compaction fails until this is fixed: '))
-        self.assertTrue(any(problem.startswith('Plugin compaction: ') and 'not allowed' in problem
-                            for problem in doctor.run(self.root)['problems']))
+        self.assertEqual(sum(problem.startswith('Plugin compaction: ') and 'not allowed' in problem
+                             for problem in doctor.run(self.root)['problems']), 1)  # once: GOAT's check doesn't repeat it
         # A compaction fails with the reason, and the guard refuses Claude's.
         events = []
         self.assertEqual(entry.install(str(self.agent_dir), {'trigger': 'auto'}, events.append), 1)
@@ -935,6 +941,20 @@ class AdapterTest(Fixture):
         self.assertIn('not allowed', events[-1]['message'])
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}), patch('sys.stderr', new=io.StringIO()):
             self.assertEqual(entry.guard(json.dumps({'trigger': 'auto'})), 2)
+        # The status line says "/compact failed" at once and keeps it (qa-compaction): a turn end and the hook's status
+        # print the reason, where exit 1 with nothing printed reads to the hook as the plugin being off, dropping it.
+        item = self.agent_dir / 'status-items' / 'compaction.txt'
+        self.assertIn('/compact failed', item.read_text())
+        for action in ('background', 'status'):
+            with self.subTest(action=action), patch('sys.stdout', new=io.StringIO()) as out:
+                self.assertEqual(entry.main([action, '--agent-dir', str(self.agent_dir)]), 0)
+                printed = json.loads(out.getvalue().strip().splitlines()[-1])
+                self.assertEqual((printed['event'], printed['enabled']), ('status', True))
+                self.assertIn('not allowed', printed['problem'])
+                self.assertIn('/compact failed', item.read_text())
+        shown = compaction('command').run(self.root, agent='worker')  # mv2 compaction AGENT says why, exit 1
+        self.assertEqual(shown['ok'], False)
+        self.assertIn('not allowed', shown['problem'])
         # Turning compaction off for the harness stays the way out (the reviewer's probe): Claude compacts, its model
         # never checked; a check of it first would keep refusing an explicit off choice.
         plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.enabled': False})
@@ -943,6 +963,9 @@ class AdapterTest(Fixture):
         self.assertEqual([event['event'] for event in events], ['unavailable'], events)
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}), patch('sys.stderr', new=io.StringIO()):
             self.assertEqual(entry.guard(json.dumps({'trigger': 'auto'})), 0)
+        # Off for the harness, nothing names its model: no note, and mv2 doctor is quiet about it.
+        self.assertEqual(plugins.settings_of(self.root, 'compaction')[3], ())
+        self.assertFalse(any(problem.startswith('Plugin compaction: ') for problem in doctor.run(self.root)['problems']))
         plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.enabled': True})
         # --set can change other settings, never write a model the harness won't run, and can fix this one.
         before = file.read_bytes()

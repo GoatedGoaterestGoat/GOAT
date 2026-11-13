@@ -101,8 +101,23 @@ def state(root, harness, family, loaded=None, notes=None):
     except ValueError as error:
         return settings, f'{where}: {error}'
     if notes is not None:
-        notes.extend(f'harnesses.{harness}.builder: {note}' for note in found)
+        notes.extend(relative(root, f'harnesses.{harness}.builder: {note}') for note in found)
     return settings, None
+
+
+def relative(root, text) -> str:
+    """`text` with the universe's own paths written from it (harnesses/claude/harness.json): a settings note is cut
+    at 200 characters, and an absolute path would take most of them."""
+    for prefix in {f'{root}/', f'{Path(root).resolve()}/'}:
+        text = text.replace(prefix, '')
+    return text
+
+
+def standing_note(root, harness, problem) -> str:
+    """The settings note for a model or effort the harness won't run while compaction is on for it: what happens
+    first, then mv2's reason, so the cut at 200 characters leaves the part that matters."""
+    reason = problem.split(f'harnesses.{harness}.builder: ', 1)[-1]
+    return relative(root, f'harnesses.{harness}.builder: compactions fail until this is fixed: {reason}')
 
 
 def on_disk(root):

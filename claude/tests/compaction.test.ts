@@ -122,6 +122,22 @@ describe('session.compact', () => {
     expect(w.toasts.at(-1)).toBe('mv2 compaction: Could not build 1 summary tree(s): turn abc: refused')
   })
 
+  test('an automatic compaction failing the same way again within 10 minutes is not announced again', async ($, on) => {
+    // qa-compaction: Claude retried a failing automatic compaction eight times in one long turn, eight notices.
+    const reason = "mv2 compaction: harnesses.claude.builder: model 'sonnet': not allowed"
+    const w = world(on, [{ event: 'failed', message: reason }], { exit: 1 })
+    const announced = () => w.logs.filter((line) => line === reason).length
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(await $.session.compact({ trigger: 'auto', messages: offered })).toEqual({ skip: reason })
+    }
+    expect(announced()).toBe(1)
+    await $.session.compact({ trigger: 'manual', messages: offered })  // a typed /compact is always answered
+    expect(announced()).toBe(2)
+    await w.clock.advance(10 * 60 * 1000)
+    await $.session.compact({ trigger: 'auto', messages: offered })
+    expect(announced()).toBe(3)
+  })
+
   test('an install that is unavailable (settings not converted yet) hands this compaction to Claude', async ($, on) => {
     const reason = 'compaction.json has not been converted: run mv2 plugins migrate'
     const w = world(on, [{ event: 'unavailable', message: reason }])

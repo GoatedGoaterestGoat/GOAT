@@ -122,7 +122,9 @@ def _install(directory: str, request: dict, emit) -> int:
     except settings_file.NotConverted as error:  # not converted yet: it acts as off
         return unavailable(str(error))
     except settings_file.Unusable as error:  # on, but its settings can't run a compaction now: fail, never hand over
-        return fail(f'{error}; fix it, or turn tree compaction off for this harness to let it compact on its own')
+        code = fail(f'{error}; fix it, or turn tree compaction off for this harness to let it compact on its own')
+        _quietly(_cannot_run, directory, error, lambda event: None, True)  # the status line says so at once
+        return code
     except (OSError, ValueError, KeyError, CompactionError) as error:
         return fail(str(error))
     if not agent.settings.enabled:
@@ -255,6 +257,29 @@ def line(facts: dict, compact_failed: bool = False) -> str:
     if compact_failed:
         parts.append('/compact failed')
     return ' · '.join(parts)
+
+
+def _cannot_run(directory, error, emit=None, compact_failed=None) -> int:
+    """Compaction is on, but its settings can't run a compaction now (Unusable, not NotConverted): the status says
+    so, with the reason, and the status-line item keeps the last counts learned with "/compact failed" once a
+    compaction has (`compact_failed` None: as stored). It prints a status, so the harness's hook never takes it for
+    the plugin being off (a helper that prints nothing), which would drop the item."""
+    emit = emit or json_lines()
+    store = Store(directory)
+    known = store.status()
+    failed = bool(known.get('compact_failed')) if compact_failed is None else compact_failed
+    stored = known.get('counts') or {}
+    facts = {'event': 'status', 'enabled': True, 'problem': str(error),
+             **{key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored}}
+    if not store.gone:
+        try:
+            with store.item_lock():
+                text = line(facts, failed) if stored.get('turns') is not None else ('/compact failed' if failed else '')
+                support.MV.statusline.write(Path(directory), 'compaction', text)
+        except Exception:  # the status line is best effort
+            pass
+    emit(facts)
+    return 0
 
 
 def show(agent, facts: dict, compact_failed: bool | None = None):
@@ -531,6 +556,11 @@ def main(argv=None) -> int:
         except Exception:  # the status line is best effort
             pass
         return 0
+    except settings_file.Unusable as error:  # on, but its settings can't run a compaction now
+        if args.action in ('background', 'status'):
+            return _cannot_run(args.agent_dir, error)
+        print(f'mv2 compaction {args.action}: {error}', file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, CompactionError) as error:
         print(f'mv2 compaction {args.action}: {error}', file=sys.stderr)
         return 1

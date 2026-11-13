@@ -195,17 +195,28 @@ export function oneOff(stats: Record<string, unknown>): string {
   return ` (this time: ${settings.join(", ")})`
 }
 
-function failed($: EngineInterface, reason: string): SessionCompactResult {
+// The last failure notice shown. Claude retries an automatic compaction while the conversation stays over its
+// limit, so an identical automatic failure is not shown again for 10 minutes (one long turn would fill the screen
+// with it); each still fails, and the status line keeps saying so.
+const lastFailure: { text?: string; at: number } = { at: 0 }
+const REPEAT_MS = 10 * 60 * 1000
+
+async function failed($: EngineInterface, trigger: string, reason: string): Promise<SessionCompactResult> {
   const text = reason.startsWith("mv2 compaction") ? reason : `mv2 compaction: ${reason}`
-  $.ui.log(text)
-  $.ui.toast(text, { timeoutMs: 10000 })
+  const now = await $.clock.now()
+  if (trigger !== "auto" || lastFailure.text !== text || now - lastFailure.at >= REPEAT_MS) {
+    $.ui.log(text)
+    $.ui.toast(text, { timeoutMs: 10000 })
+    lastFailure.text = text
+    lastFailure.at = now
+  }
   return { skip: text }
 }
 
 async function install($: EngineInterface, trigger: string, instructions: string | undefined,
                        messages: readonly SessionMessage[]): Promise<SessionCompactResult | typeof NATIVE> {
   const { python, directory, env } = await config($)
-  if (!python || !directory) return failed($, "MV2_PYTHON or MV2_AGENT_DIR is missing from this session")
+  if (!python || !directory) return failed($, trigger, "MV2_PYTHON or MV2_AGENT_DIR is missing from this session")
   const offered = new Map<string, SessionMessage>()
   for (const message of messages) if (message.handle !== undefined) offered.set(message.handle, message)
   // The session Claude runs now: after an in-pane /resume it is not the one mv2 recorded, and install then fails
@@ -283,21 +294,21 @@ async function install($: EngineInterface, trigger: string, instructions: string
     await clearItem($, directory)
     return NATIVE
   }
-  if (failure !== undefined) return failed($, failure)
+  if (failure !== undefined) return failed($, trigger, failure)
   if (result === undefined || exit.code !== 0) {
     const how = exit.signal ?? `exit ${exit.code}`
     const said = stderr.trim().split("\n").slice(-3).join(" ")
-    return failed($, `the compaction process stopped (${how})${said ? `: ${said}` : ""}`)
+    return failed($, trigger, `the compaction process stopped (${how})${said ? `: ${said}` : ""}`)
   }
   const count = number(result.count)
   if (returned.length !== count || count === 0) {
-    return failed($, `expected ${count} messages from the compaction, received ${returned.length}`)
+    return failed($, trigger, `expected ${count} messages from the compaction, received ${returned.length}`)
   }
   const answer: SessionMessage[] = []
   for (const message of returned) {
     if ("keep" in message) {
       const kept = offered.get(message.keep)
-      if (kept === undefined) return failed($, `the compaction kept a row Claude did not offer (${message.keep})`)
+      if (kept === undefined) return failed($, trigger, `the compaction kept a row Claude did not offer (${message.keep})`)
       answer.push(kept)
     } else {
       answer.push(message as unknown as SessionMessage)
@@ -346,7 +357,7 @@ export function registerCompaction(on: On) {
     try {
       answer = await install($, e.trigger, e.instructions, e.messages)
     } catch (error) {
-      answer = failed($, `unexpected error: ${error instanceof Error ? error.message : String(error)}`)
+      answer = await failed($, e.trigger, `unexpected error: ${error instanceof Error ? error.message : String(error)}`)
     } finally {
       showProgress($, undefined)
     }

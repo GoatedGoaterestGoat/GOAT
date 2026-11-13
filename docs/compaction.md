@@ -356,8 +356,16 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   compaction off for this harness to let it compact on its own"), automatic and
   idle ones included, and the guard refuses Claude's own, in running sessions
   and from launch: the launch brings the guard and its note says "Compaction
-  fails until this is fixed: …", and the `compaction` capability and
-  `mv2 doctor` say it too. `mv2 plugins settings --set` refuses to write such a
+  fails until this is fixed: …", and the `compaction` capability says it
+  too. So do the settings' notes (`mv2 plugins info`, `mv2 plugins
+  settings`, the Plugins screen and `mv2 doctor`: "harnesses.claude.builder:
+  compactions fail until this is fixed: …"), and `mv2 compaction AGENT`,
+  which exits 1. The status line keeps the last count with "/compact
+  failed" once one has. Claude retries an automatic compaction while the
+  conversation stays over its limit, so an identical automatic failure is
+  announced once in 10 minutes (each still fails). With compaction off for
+  the harness its builder is never checked: Claude compacts, and nothing
+  names the model. `mv2 plugins settings --set` refuses to write such a
   model, and any other change to that harness's builder settings while it is
   there, but can change every setting outside them meanwhile (its `enabled`,
   its schedule and the other harnesses').

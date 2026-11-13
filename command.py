@@ -65,7 +65,12 @@ def find_agent(root, agent):
 def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=None, recency_half_life=None,
         image_mode=None, use_default=False, plan=False, build=False):
     root = support.MV.universe(root).path
-    target = find_agent(root, agent)
+    try:
+        target = find_agent(root, agent)
+    except settings_file.NotConverted:
+        raise
+    except settings_file.Unusable as error:  # on, but its settings can't run a compaction now: say why, exit 1
+        return {'ok': False, 'agent': agent, 'enabled': True, 'problem': str(error)}
     changing = any(value is not None for value in (scheduler, budget, k, recency_ratio, recency_half_life, image_mode))
     if use_default and changing:
         raise ValueError('Use either --use-default or scheduler options, not both')

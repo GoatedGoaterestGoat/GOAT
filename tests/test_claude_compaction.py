@@ -905,11 +905,16 @@ class AdapterTest(Fixture):
         support = compaction('support')
         harness_json = self.root / 'harnesses/claude/harness.json'
         value = read(harness_json)
-        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         file = self.root / 'plugin-settings' / 'compaction.json'
-        # The fallback not allowed: on, building with the model; the settings' notes say the fallback isn't used.
         value['settings']['models'] = {'claude-sonnet-5-5': {}, 'claude-haiku-5-5': {}}
         write(harness_json, value)
+        # GOAT's defaults need no model a listed harness may leave out (the user, 2026-11-13: no fallback by default),
+        # so a fresh universe like Silicon23's starts with no note, and mv2 doctor clean.
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        self.assertEqual(plugins.settings_of(self.root, 'compaction')[3], ())
+        # A fallback set but not allowed: on, building with the model; the settings' notes say the fallback isn't used.
+        configure(self.root, {'harnesses': {'claude': {'enabled': True,
+                                                       'builder': {'fallback_model': 'claude-sonnet-4-6'}}}})
         self.assertIsNone(support.state(self.root, 'claude', 'claude')[1])
         _, problem, _, notes = plugins.settings_of(self.root, 'compaction')
         self.assertIsNone(problem)
@@ -1048,7 +1053,8 @@ class AdapterTest(Fixture):
             self.assertIn("model 'claude-mythos-5': claude-mythos-5 isn't offered on",
                           support.state(self.root, 'claude', 'claude')[1] or '')
             # An effort the fallback doesn't offer only notes that the fallback isn't used (sonnet takes none here).
-            configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}})
+            configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {
+                'effort': 'extreme', 'fallback_model': 'claude-sonnet-4-6'}}}})
             notes = []
             self.assertIsNone(support.state(self.root, 'claude', 'claude', notes=notes)[1])
             self.assertIn("fallback_model 'claude-sonnet-4-6' is not used", ' '.join(notes))

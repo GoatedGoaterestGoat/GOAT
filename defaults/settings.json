@@ -10,7 +10,7 @@
     "claude": {
       "builder": {
         "model": "sonnet",
-        "fallback_model": "claude-sonnet-4-6",
+        "fallback_model": null,
         "effort": "medium",
         "claude_max_retries": 3,
         "background": true,

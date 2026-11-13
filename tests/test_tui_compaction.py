@@ -33,7 +33,7 @@ def overview(file, problem=None, agents=()):
             "enabled": bool(file.get("enabled")), "default": {"scheduler": "last_k_raw", "budget": 0, "k": 2},
             "harnesses": [{"name": "claude", "supported": True, "enabled": False,
                            "default": {"scheduler": "last_k_raw", "budget": 0, "k": 2}, "builder": {},
-                           "defaults": {"model": "sonnet", "fallback_model": "claude-sonnet-4-6", "effort": "medium",
+                           "defaults": {"model": "sonnet", "fallback_model": None, "effort": "medium",
                                         "claude_max_retries": 3},
                            "options": ["claude_max_retries"], "problem": None}],
             "agents": list(agents), "schedulers": SCHEDULERS, "image_modes": ["budget_fit", "keep_all", "drop_all"]}

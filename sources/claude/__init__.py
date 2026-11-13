@@ -52,7 +52,7 @@ READS = 3
 # takes over a turn Sonnet 5.5 still refuses. claude_max_retries (the builder's
 # transport_retries, stored under Claude's own name so an older GOAT reads it
 # too) is Claude Code's quick retries inside each call (CLAUDE_CODE_MAX_RETRIES).
-BUILDER_DEFAULTS = {'model': 'sonnet', 'fallback_model': 'claude-sonnet-4-6', 'effort': 'medium',
+BUILDER_DEFAULTS = {'model': 'sonnet', 'fallback_model': None, 'effort': 'medium',
                     'claude_max_retries': 3}
 
 

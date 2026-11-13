@@ -7,7 +7,7 @@ universe or subverse, and `plugin-settings/compaction.json` configures it:
      "default": {"scheduler": "last_k_raw", "k": 2, "budget": 0, "image_mode": "budget_fit"},
      "harnesses": {
        "claude": {
-         "builder": {"model": "sonnet", "fallback_model": "claude-sonnet-4-6", "effort": "medium",
+         "builder": {"model": "sonnet", "fallback_model": null, "effort": "medium",
                      "claude_max_retries": 3,
                      "background": true, "concurrency": 1, "turn_retries": 3,
                      "rate_limit": {"retries": 10, "wait_seconds": {"first": 20, "multiplier": 2, "max": 300}}}}}}

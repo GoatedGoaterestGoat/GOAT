@@ -40,21 +40,26 @@ ACTIONS = actions.ACTIONS
 def launch(info):
     """A bridged Claude launch: MV2_COMPACTION and the guard while compaction is on, or why it is not.
 
-    Unusable settings, or a compaction.json not converted yet, never stop a
-    launch: it runs without compaction, without the guard, and says why. A
-    plain launch has no mod.
+    Settings never stop a launch. While compaction is on for the harness, the
+    launch brings the guard even when the harness won't run the builder's model
+    now: each compaction then fails with the reason, and Claude's own never runs
+    in its place. A file that can't be used, or a compaction.json not converted
+    yet, launches without compaction and says why (mv2 leaves a plugin whose
+    settings check refuses its file out of the launch before this runs). A plain
+    launch has no mod.
     """
     if info.universe is None or not info.bridge:
         return None
     settings, problem = state(info.universe, info.harness, info.family)
-    if problem:
+    if problem and settings is None:
         _clear_item(info)
         return api.Contribution(problem=f'Launched without compaction: {problem}', mode='without compaction')
     if settings is None or not settings.enabled:
         _clear_item(info)
         return None
     return api.Contribution(environment={'MV2_COMPACTION': '1'},
-                            claude_settings={'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': GUARD}]}]}})
+                            claude_settings={'hooks': {'PreCompact': [{'hooks': [{'type': 'command', 'command': GUARD}]}]}},
+                            problem=f'Compaction fails until this is fixed: {problem}' if problem else None)
 
 
 def _clear_item(info):
@@ -73,8 +78,11 @@ def capability(mv, info):
     if not mv.harness_info(info.universe, info.harness).bridge:
         return api.Capability('unavailable', 'Needs the multiverse mod: remove "inbox_bridge": false from harness.json')
     settings, problem = state(info.universe, info.harness, info.family)
-    if problem:
+    if problem and settings is None:
         return api.Capability('error', f'{problem}; launches run without compaction')
+    if problem and settings.enabled:
+        return api.Capability('error', f"{problem}; compaction fails until this is fixed, and Claude's own "
+                                       "compaction does not run in its place")
     if not settings.enabled:
         return api.Capability('unavailable', f'Off for {info.harness} in {config.path(info.universe).relative_to(info.universe)}')
     if info.state == 'running':
@@ -230,26 +238,17 @@ def check_settings(mv, settings, root):
     loaded = config.parse(settings)
     if loaded.schema != 2:
         raise ValueError('plugin-settings/compaction.json is "schema": 2')
-    families = _families(mv, root)
+    families, notes = _families(mv, root), []
     for name, family in families.items():
-        problem = state(root, name, family, loaded)[1]
+        problem = support.refusal(root, name, family, loaded, notes)  # a model the file already holds is let through
         if problem:
             raise ValueError(problem)
     unknown = support.unknown(loaded, families)
-    added = sorted(set(unknown) - set(support.unknown(config.written(_on_disk(root)), families)))
+    added = sorted(set(unknown) - set(support.unknown(config.written(support.on_disk(root)), families)))
     if added:
         raise ValueError(f'compaction has no setting {", ".join(added)} (check its name)')
-    return [support.unknown_note(path) for path in unknown]  # the settings' notes (plugin API 1.15)
-
-
-def _on_disk(root):
-    """The settings the universe has now, which new settings are judged against: its file as written, or the
-    defaults without one (an unreadable file holds no key to keep)."""
-    file = config.path(root)
-    try:
-        return json.loads((file if file.exists() else Path(__file__).parent / 'defaults' / 'settings.json').read_text())
-    except (OSError, ValueError):
-        return {}
+    # The settings' notes (plugin API 1.15): each ignored key, and a fallback model the harness won't run.
+    return [support.unknown_note(path) for path in unknown] + notes
 
 
 def migrate(data, source):

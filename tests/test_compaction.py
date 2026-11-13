@@ -880,15 +880,22 @@ class EntryPointTest(AgentTest):
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.directory)}), patch('sys.stderr', new=io.StringIO()) as err:
             return entry.guard(stdin), err.getvalue()
 
-    def test_compaction_off_unusable_or_unconverted_while_an_agent_runs_hands_its_compaction_to_the_harness(self):
-        """COMPACTION-1: off, unusable or unconverted settings make /compact the harness's own at once (install says
-        unavailable, the guard allows) while on the guard refuses; a wrong answer leaves the agent unable to compact,
-        or lets Claude's compaction run over ours."""
+    def test_compaction_off_or_unconverted_hands_its_compaction_to_the_harness_and_unusable_settings_fail_it(self):
+        """COMPACTION-1: off or unconverted settings make /compact the harness's own at once (install says unavailable,
+        the guard allows), while on, settings it can't run a compaction with included, the compaction fails and the
+        guard refuses (the user's rule, 2026-11-13: never the harness's own compaction while compaction is on); a wrong
+        answer leaves the agent unable to compact, or lets Claude's compaction run over ours."""
+        events = Events()
+        with patch.object(entry, '_agent', side_effect=config.Unusable("model 'sonnet': not allowed")):
+            self.assertEqual(entry.install(str(self.directory), {'trigger': 'auto'}, events), 1)
+            self.assertEqual([event['event'] for event in events.items], ['failed'])
+            self.assertIn("model 'sonnet': not allowed", events.items[0]['message'])
+            code, err = self.guard(json.dumps({'trigger': 'auto'}))
+            self.assertEqual(code, 2)
+            self.assertIn("model 'sonnet': not allowed", err)
         unconverted = config.NotConverted(config.NOT_CONVERTED)
         cases = [('off', self.patched(FakeSource([turn('t0', 3)]), enabled=False),
                   'compaction is off for the fake harness in this universe'),
-                 ('unusable', patch.object(entry, '_agent', side_effect=config.Unusable('k must be a whole number')),
-                  'k must be a whole number'),
                  ('unconverted', patch.object(entry, '_agent', side_effect=unconverted), config.NOT_CONVERTED)]
         for name, patched, reason in cases:
             with self.subTest(name):

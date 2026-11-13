@@ -826,14 +826,13 @@ class AdapterTest(Fixture):
         self.assertNotIn('MV2_COMPACTION', launch().environment)
         self.assertFalse(item.exists())
 
-    def test_unusable_or_unconverted_settings_never_stop_a_launch_and_never_bring_the_guard(self):
-        """The launch runs without compaction (no guard, so Claude compacts on its own) and its note and mv2 doctor say
-        why; a guard here would block every /compact, and silence would hide that compaction is off."""
+    def test_settings_that_cannot_be_read_or_are_unconverted_never_stop_a_launch(self):
+        """A file GOAT can't use, or a compaction.json not converted yet, launches without compaction and its note and
+        mv2 doctor say why (mv2 leaves a plugin out whose settings check refuses its file); silence would hide that
+        compaction is off. A file the harness merely won't run a model of keeps compaction on (the test after)."""
         from multiverse.plugins import config as plugins_config
         from multiverse.tools import doctor
         cases = [({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
-                 ({'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}},
-                  'does not take effort extreme'),  # checked against the models Claude takes (harness.check)
                  # written by hand (mv2 plugins settings --set): a GOAT before 469dd94 refuses the neutral name
                  ({'harnesses': {'claude': {'enabled': True, 'builder': {'transport_retries': 4}}}},
                   'transport_retries: this harness stores it as claude_max_retries'),
@@ -895,6 +894,55 @@ class AdapterTest(Fixture):
         self.assertNotIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
         plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.concurrency': 1})
         self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
+
+    def test_a_model_the_harness_stops_allowing_keeps_compaction_on_and_failing_never_claudes(self):
+        """Seen live (2026-11-13): harness.json's models stopped allowing GOAT's fallback model, the settings check
+        refused the whole file, and three agents' automatic compactions went to Claude's own. A fallback the harness
+        won't run is only noted; a model it won't run keeps compaction on, so each compaction fails with the reason
+        and the guard refuses Claude's, launches included."""
+        from multiverse import plugins
+        from multiverse.tools import doctor
+        support = compaction('support')
+        harness_json = self.root / 'harnesses/claude/harness.json'
+        value = read(harness_json)
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        file = self.root / 'plugin-settings' / 'compaction.json'
+        # The fallback not allowed: on, building with the model; the settings' notes say the fallback isn't used.
+        value['settings']['models'] = {'claude-sonnet-5-5': {}, 'claude-haiku-5-5': {}}
+        write(harness_json, value)
+        self.assertIsNone(support.state(self.root, 'claude', 'claude')[1])
+        _, problem, _, notes = plugins.settings_of(self.root, 'compaction')
+        self.assertIsNone(problem)
+        self.assertTrue(any("fallback_model 'claude-sonnet-4-6' is not used" in note for note in notes), notes)
+        command = self.adapter.spawn(LaunchContext('spawn', self.values()))
+        self.assertIn('MV2_COMPACTION', command.environment)
+        self.assertNotIn('problem', command.plugins['plugins']['compaction'])
+        # The model itself not allowed: never left out of launches; the launch brings the guard and says why.
+        value['settings']['models'] = {'claude-haiku-5-5': {}}
+        write(harness_json, value)
+        self.assertIsNone(plugins.settings_of(self.root, 'compaction')[1])
+        command = self.adapter.spawn(LaunchContext('spawn', self.values()))
+        self.assertIn('MV2_COMPACTION', command.environment)
+        self.assertIn('PreCompact', self.settings(command)['hooks'])
+        self.assertTrue(command.plugins['plugins']['compaction']['problem'].startswith(
+            'Compaction fails until this is fixed: '))
+        self.assertTrue(any(problem.startswith('Plugin compaction: ') and 'not allowed' in problem
+                            for problem in doctor.run(self.root)['problems']))
+        # A compaction fails with the reason, and the guard refuses Claude's.
+        events = []
+        self.assertEqual(entry.install(str(self.agent_dir), {'trigger': 'auto'}, events.append), 1)
+        self.assertEqual([event['event'] for event in events if event['event'] in ('failed', 'unavailable')], ['failed'])
+        self.assertIn('not allowed', events[-1]['message'])
+        with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}), patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(entry.guard(json.dumps({'trigger': 'auto'})), 2)
+        # --set can change other settings, never write a model the harness won't run, and can fix this one.
+        before = file.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'not allowed'):
+            plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.model': 'claude-opus-5-5'})
+        self.assertEqual(file.read_bytes(), before)
+        plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.default.budget': 50000})
+        plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.model': 'claude-haiku-5-5'})
+        self.assertIsNone(support.state(self.root, 'claude', 'claude')[1])
 
     def test_the_default_builder_builds_on_every_claude_provider_without_an_effort_where_the_model_takes_none(self):
         """On Bedrock, Vertex and Foundry `sonnet` is claude-sonnet-4-5, which takes no effort: checked at the default
@@ -963,13 +1011,16 @@ class AdapterTest(Fixture):
         self.assertIsNone(effort_for(Harness(()), 'm', 'medium'))
         with self.assertRaises(NotTaken):
             effort_for(Harness(('low', 'high')), 'm', 'medium')
-        off = [({'effort': 'extreme'}, "fallback_model 'claude-sonnet-4-6': claude-sonnet-4-6 does not take effort extreme"),
-               ({'model': 'claude-mythos-5'}, "model 'claude-mythos-5': claude-mythos-5 isn't offered on")]
         with patch.dict(os.environ, {'CLAUDE_CODE_USE_BEDROCK': '1'}):
-            for builder, reason in off:
-                with self.subTest(reason=reason):
-                    configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': builder}}})
-                    self.assertIn(reason, support.state(self.root, 'claude', 'claude')[1] or '')
+            configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'model': 'claude-mythos-5'}}}})
+            self.assertIn("model 'claude-mythos-5': claude-mythos-5 isn't offered on",
+                          support.state(self.root, 'claude', 'claude')[1] or '')
+            # An effort the fallback doesn't offer only notes that the fallback isn't used (sonnet takes none here).
+            configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'effort': 'extreme'}}}})
+            notes = []
+            self.assertIsNone(support.state(self.root, 'claude', 'claude', notes=notes)[1])
+            self.assertIn("fallback_model 'claude-sonnet-4-6' is not used", ' '.join(notes))
+            self.assertIn('claude-sonnet-4-6 does not take effort extreme', ' '.join(notes))
 
     def test_the_compaction_capability_says_whether_this_session_compacts(self):
         """Judged by the launch's own plugins entry (6bf44a3, b5d2d89) and by the bridge it needs; "supported" for a

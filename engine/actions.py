@@ -119,8 +119,10 @@ def _install(directory: str, request: dict, emit) -> int:
 
     try:
         agent = _agent(directory)
-    except settings_file.Unusable as error:  # not converted yet, or settings it cannot use: it acts as off
+    except settings_file.NotConverted as error:  # not converted yet: it acts as off
         return unavailable(str(error))
+    except settings_file.Unusable as error:  # on, but its settings can't run a compaction now: fail, never hand over
+        return fail(f'{error}; fix it, or turn tree compaction off for this harness to let it compact on its own')
     except (OSError, ValueError, KeyError, CompactionError) as error:
         return fail(str(error))
     if not agent.settings.enabled:
@@ -450,9 +452,9 @@ def worker(directory: str) -> int:
 
 def guard(stdin_text: str) -> int:
     """Claude-style PreCompact hook: allow a subagent's own compaction; refuse the session's while tree
-    compaction is on for it, whatever install made of it (a failed one included), and allow it once compaction is
-    off there (the harness or the universe's settings turned it off, or they cannot be used), as the
-    session.compact hook then does."""
+    compaction is on for it, whatever install made of it (a failed one included, and settings it can't run a
+    compaction with now), and allow it once compaction is off there (the harness or the universe's settings turned
+    it off, or a compaction.json is not converted yet), as the session.compact hook then does."""
     try:
         event = json.loads(stdin_text or '{}')
     except ValueError:
@@ -469,8 +471,11 @@ def guard(stdin_text: str) -> int:
         try:
             agent = _agent(where)
             off, reason = not agent.settings.enabled, off_reason(agent.harness)
-        except settings_file.Unusable as error:
+        except settings_file.NotConverted as error:
             off, reason = True, str(error)
+        except settings_file.Unusable as error:  # on, but its settings can't run a compaction now: refuse, with why
+            print(f"mv2 compaction: {error}; the harness's own compaction does not run in its place.", file=sys.stderr)
+            return 2
         except (OSError, ValueError, KeyError, CompactionError):  # on, but the session cannot be read: refuse
             off, reason = False, ''
         if off:

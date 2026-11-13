@@ -90,23 +90,31 @@ def effort_for(harness, model, effort):
     raise NotTaken(found.reason)
 
 
-def check_builder(builder, harness=None):
+def check_builder(builder, harness=None, notes=None):
     """Raise ValueError naming the field when Claude cannot build trees with these settings. With `harness` (the
-    universe's api.Harness) the model, fallback model and effort are checked against the models Claude takes; without
-    one (or when it can't tell), only what needs no harness. It runs in capability checks and launches, so it starts
-    nothing: transport_retries is checked against Claude's own range, and the run checks it again before a merge."""
+    universe's api.Harness) the model and effort are checked against the models Claude takes; without one (or when it
+    can't tell), only what needs no harness. A fallback model the harness won't run never stops compaction (the model
+    builds every tree it doesn't refuse): it is added to `notes`, and a turn the model still refuses then fails. It runs
+    in capability checks and launches, so it starts nothing: transport_retries is checked against Claude's own range,
+    and the run checks it again before a merge."""
     if not builder.model:
         raise ValueError('model must name a Claude model')
     if builder.options:
         raise ValueError(f'unknown Claude settings: {", ".join(sorted(builder.options))}')
     if harness is not None:
         try:
-            for field, model in (('model', builder.model), ('fallback_model', builder.fallback_model)):
-                if model:
-                    try:
-                        effort_for(harness, model, builder.effort)
-                    except NotTaken as error:
-                        raise ValueError(f'{field} {model!r}: {error}') from None
+            try:
+                effort_for(harness, builder.model, builder.effort)
+            except NotTaken as error:
+                raise ValueError(f'model {builder.model!r}: {error}') from None
+            fallback = builder.fallback_model
+            if fallback and fallback != builder.model:
+                try:
+                    effort_for(harness, fallback, builder.effort)
+                except NotTaken as error:
+                    if notes is not None:
+                        notes.append(f'fallback_model {fallback!r} is not used, so a turn {builder.model} refuses '
+                                     f'fails instead: {error}')
         except (api.AccessDenied, api.ModelsUnavailable):
             pass  # compaction is off here, or the models can't be read now: what can be told was
     low, high = TRANSPORT_RETRIES

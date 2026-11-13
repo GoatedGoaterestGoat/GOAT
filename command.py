@@ -273,7 +273,7 @@ def save_settings(root=None, value=None):
     if loaded.schema != 2:
         raise ValueError(f'{path} holds schema 2 settings')
     for name, family in _harnesses(root).items():
-        problem = support.state(root, name, family, loaded)[1]
+        problem = support.refusal(root, name, family, loaded)
         if problem:
             raise ValueError(problem)
     files.write_json(path, value)

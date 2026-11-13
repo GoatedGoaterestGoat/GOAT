@@ -6,6 +6,9 @@ reaches a harness through here. The sources are imported here, at module level:
 a process that reloads the plugin (mv2's loader.reset) then never mixes one
 copy's engine with another copy's source.
 """
+import json
+from pathlib import Path
+
 from multiverse.plugins import api
 from .engine import config, pipeline
 from .sources import claude
@@ -58,13 +61,18 @@ def unknown_lines(root, paths) -> list[str]:
     return [f'{config.path(root)}: {unknown_note(path)}' for path in paths]
 
 
-def state(root, harness, family, loaded=None):
-    """(settings, None) for a harness in the universe at `root`, or (None, why its settings cannot be used).
+def state(root, harness, family, loaded=None, notes=None):
+    """(settings, None) for a harness in the universe at `root`; (None, why) when the file can't be used for it; or
+    (settings, why) when the file is fine but the harness won't run its builder's model or effort now (a model the
+    harness doesn't allow, an effort the model doesn't take, as after harness.json's models changed). Compaction stays
+    on there: each compaction fails with `why` until it is fixed, and the harness's own compaction never runs in its
+    place.
 
     `loaded` checks parsed settings (config.Config) before they are written
-    instead of the file on disk. A family without a compaction source gives
-    (None, None). Launches, capabilities and `mv2 doctor` use it; `mv2
-    compaction` refuses loudly instead.
+    instead of the file on disk. `notes` collects what the harness won't run
+    but compaction doesn't need (a fallback model). A family without a
+    compaction source gives (None, None). Launches, capabilities and `mv2
+    doctor` use it; `mv2 compaction` refuses loudly instead.
     """
     support = builder_support(family)
     if support is None:
@@ -82,11 +90,45 @@ def state(root, harness, family, loaded=None):
         if name in defaults and field in written:
             return None, (f'{config.path(root)}: harnesses.{harness}.builder: {field}: this harness stores it as {name} '
                           '(an older GOAT reads only that name)')
+    where = f'{config.path(root)}: harnesses.{harness}.builder'
     try:
-        check(settings.builder, _harness(root, harness))
+        check(settings.builder)  # what the file alone says
     except ValueError as error:
-        return None, f'{config.path(root)}: harnesses.{harness}.builder: {error}'
+        return None, f'{where}: {error}'
+    found = []
+    try:
+        check(settings.builder, _harness(root, harness), found)
+    except ValueError as error:
+        return settings, f'{where}: {error}'
+    if notes is not None:
+        notes.extend(f'harnesses.{harness}.builder: {note}' for note in found)
     return settings, None
+
+
+def on_disk(root):
+    """The settings the universe has now, which new settings are judged against: its file as written, or the
+    defaults without one (an unreadable file holds no key to keep)."""
+    file = config.path(root)
+    try:
+        return json.loads((file if file.exists() else Path(__file__).parent / 'defaults' / 'settings.json').read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def refusal(root, harness, family, loaded, notes=None):
+    """Why settings about to be written (`loaded`) must be refused for a harness, or None. A model or effort the
+    harness won't run is refused only when this write changes the builder: when the file already holds it (the
+    harness's models changed under it), refusing would keep every other setting from being changed, and to mv2 a
+    settings check that refuses the file on disk leaves the plugin out of launches, guard and all, so Claude would
+    compact on its own."""
+    settings, problem = state(root, harness, family, loaded, notes)
+    if not problem or settings is None:
+        return problem
+    try:
+        current = config.parse(on_disk(root)).for_harness(harness, builder_support(family)[0]).builder
+    except ValueError:
+        return problem
+    return problem if current != settings.builder else None
 
 
 def source(harness, session, agent=None):

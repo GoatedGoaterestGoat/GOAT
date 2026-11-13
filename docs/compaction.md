@@ -147,7 +147,7 @@ model, effort and own options, and checks them.
 | `harnesses.<name>.enabled` | `false` keeps this harness's sessions on their own compaction while the plugin is on. Turning it (or the plugin) off takes effect at once, in running agents too: their next `/compact` is the harness's own. Turning it on reaches an agent at its next launch; one launched with compaction on and turned off meanwhile gets it back at once. |
 | `default` | The scheduler of every agent that has none of its own, its budget and `image_mode`. |
 | `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). A model that takes no effort builds without one: on Bedrock, Vertex and Foundry `sonnet` is `claude-sonnet-4-5`. |
-| `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead. Claude: default `claude-sonnet-4-6`. Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
+| `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead, and so does a fallback the harness won't run (one `harness.json`'s `models` leaves out): compaction stays on and builds with `model`, and the settings' notes (`mv2 plugins info`, `mv2 doctor`, the Plugins screen) say the fallback isn't used. Claude: default `claude-sonnet-4-6`. Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
 | `builder.claude_max_retries` | Claude: how often its run retries a failed request itself before GOAT's own retries (Claude Code's `CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). It is the builder's `transport_retries`, which a later harness may store under that name; for Claude it keeps this name, which a GOAT before 469dd94 also reads, so going back to an older GOAT keeps compaction on. `transport_retries` is refused for Claude (by `mv2 plugins settings --set`, launches and `mv2 doctor`), naming the key to use; the neutral name becomes Claude's once those GOATs are gone. |
 | `builder.background` | Build each turn's tree as soon as the turn ends. |
 | `builder.concurrency` | How many turns are built at once (each turn's merges run one after another). |
@@ -334,7 +334,7 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   the hook ran out of time), the `PreCompact` hook refuses Claude's own
   compaction with a message. Both follow the switch as it is now, not as it was
   at launch: once compaction is off for a running session (the plugin turned
-  off, missing or broken, the harness turned off, settings it cannot use), its
+  off, missing or broken, the harness turned off), its
   next `/compact` is Claude's own, at once and without a restart, with one
   notice saying why ("tree compaction is not on here …; Claude compacts this
   time"). Turn ends then say nothing, and the status line drops the item. A
@@ -349,9 +349,20 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   tree compaction then, building any trees still missing. `"idleCompaction":
   false` in Claude's settings, or its row in `/config`, turns it off; the plugin
   leaves it as Claude's settings have it.
-- **An unusable settings file** (invalid, or builder settings Claude rejects)
-  never stops a launch or resume: the session starts as if compaction were off,
-  so Claude's own `/compact` works until the file is fixed and the agent
+- **A model Claude won't run** (one `harness.json`'s `models` leaves out, an
+  effort the model doesn't take, as after those models changed) keeps compaction
+  on: each compaction fails with the reason ("harnesses.claude.builder: model
+  'sonnet': Model 'claude-sonnet-5-5' is not allowed by …; fix it, or turn tree
+  compaction off for this harness to let it compact on its own"), automatic and
+  idle ones included, and the guard refuses Claude's own, in running sessions
+  and from launch: the launch brings the guard and its note says "Compaction
+  fails until this is fixed: …", and the `compaction` capability and
+  `mv2 doctor` say it too. `mv2 plugins settings --set` refuses to write such a
+  model but can change any other setting meanwhile.
+- **An unusable settings file** (invalid in itself, as a key in the wrong
+  place) never stops a launch or resume: mv2 leaves a plugin whose settings it
+  can't read out of a new launch, so that session starts as if compaction were
+  off, and Claude's own `/compact` works until the file is fixed and the agent
   restarted. mv2 leaves the plugin out of that launch: `mv2 spawn` says
   "(Claude, bridge)", and `mv2 inspect` shows the reason as a note, "Note:
   plugin compaction was left out: its settings cannot be used: <the problem>".
@@ -360,7 +371,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   converted yet is the plugin's own case: the launch says "bridge without
   compaction", with the note "Launched without compaction: compaction.json has
   not been converted: run mv2 plugins migrate".) Settings that become unusable
-  while an agent runs turn compaction off for it at once, as above.
+  while an agent runs fail its compactions with the reason and the guard keeps
+  refusing Claude's: it was launched with compaction on, so Claude's own
+  compaction never runs in its place.
 - **Background building.** The mod's `Stop` hook starts the builder with the time
   the turn ended, so the turn that just finished gets its tree at once. A turn
   end can be lost (a turn that ends in an error runs no `Stop` hook; a restart
@@ -418,7 +431,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   against those Claude takes (`harness.check`) before any run, the model and
   the fallback model each on its own: one mv2's catalog lists with no efforts
   builds without one (`build.log` says so once per build), while a model Claude can't use there, or an effort a model
-  offers others of, turns compaction off with mv2's reason. A refused merge
+  offers others of, fails each compaction with mv2's reason (above); for the fallback model it is only noted, and a
+  turn the model still refuses then fails instead. A refused merge
   is retried like any other failure (`turn_retries`), unchanged. Nothing of a
   run stays: mv2 removes its folders under `~/.multiverse/runs/` afterwards.
   Earlier versions ran

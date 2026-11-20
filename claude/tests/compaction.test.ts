@@ -5,7 +5,7 @@
 // it runs, and the status line, notices and toasts it shows.
 import type { On, SessionMessage } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { interrupted, oneOff, parseStatus, refused } from '../hooks/compaction'
+import { oneOff, parseStatus, refused, stopped } from '../hooks/compaction'
 
 type Spawned = { argv: readonly string[]; input?: string; env?: Record<string, string> }
 
@@ -391,13 +391,17 @@ describe('the helpers run the mv2 that launched the agent', () => {
   })
 })
 
-describe('an interrupted compaction', () => {
-  test('is a cancel the person chose only when the dispatch was interrupted', () => {
-    // qa-compaction: an Esc during a compaction showed "unexpected error: ... aborted" and "/compact failed".
-    const stop = new AbortController()
-    expect(interrupted(stop.signal)).toBe(false)
-    expect(interrupted(undefined)).toBe(false)
-    stop.abort()
-    expect(interrupted(stop.signal)).toBe(true)
+describe('a compaction Claude stops', () => {
+  test('is told apart only as far as Claude says why: out of its budget, or abandoned', () => {
+    // qa-compaction: an Esc showed "unexpected error: ... aborted"; the reviewer: an aborted signal alone is not an
+    // Esc (a hook above settling first, or the budget running out, abort it too).
+    const running = new AbortController(), aborted = new AbortController()
+    aborted.abort()
+    const unmetered = { ms: 0, remainingMs: Infinity }
+    expect(stopped({ signal: running.signal, budget: unmetered })).toBeUndefined()
+    expect(stopped({ signal: undefined })).toBeUndefined()
+    expect(stopped({ signal: aborted.signal, budget: unmetered })).toBe('abandoned')
+    expect(stopped({ signal: aborted.signal, budget: { ms: 60000, remainingMs: 1200 } })).toBe('abandoned')
+    expect(stopped({ signal: aborted.signal, budget: { ms: 60000, remainingMs: 0 } })).toBe('out of time')
   })
 })

@@ -201,10 +201,15 @@ export function oneOff(stats: Record<string, unknown>): string {
 const lastFailure: { text?: string; at: number } = { at: 0 }
 const REPEAT_MS = 10 * 60 * 1000
 
-// The person interrupted the compaction (Esc), so its dispatch's signal aborted and the helper it spawned was
-// stopped: a cancel they chose, never "unexpected error" nor a failed /compact.
-export function interrupted(signal: { readonly aborted: boolean } | undefined): boolean {
-  return signal?.aborted === true
+// Why Claude stopped this hook, as far as its contract says: next.signal aborts when the person interrupted, a
+// hook above settled first, or the hook ran out of its budget, and only the budget is told apart (a metered one
+// with nothing left). undefined: not stopped, so an error is the compaction's own.
+export function stopped(next: { readonly signal?: { readonly aborted: boolean };
+                                readonly budget?: { readonly ms: number; readonly remainingMs: number } }):
+    "out of time" | "abandoned" | undefined {
+  if (next.signal?.aborted !== true) return undefined
+  const budget = next.budget
+  return budget !== undefined && budget.ms > 0 && budget.remainingMs <= 0 ? "out of time" : "abandoned"
 }
 
 async function failed($: EngineInterface, trigger: string, reason: string): Promise<SessionCompactResult> {
@@ -363,9 +368,14 @@ export function registerCompaction(on: On) {
     try {
       answer = await install($, e.trigger, e.instructions, e.messages)
     } catch (error) {
-      if (interrupted(next.signal)) {
-        $.ui.log("mv2 compaction: cancelled")
-        answer = { skip: "mv2 compaction: cancelled" }
+      const why = stopped(next)
+      if (why === "abandoned") {  // its helper was stopped with it (install records a cancel, not a failure)
+        const text = "mv2 compaction: stopped before it finished (interrupted, or another hook answered first)"
+        $.ui.log(text)
+        answer = { skip: text }
+      } else if (why === "out of time") {
+        answer = await failed($, e.trigger, `the compaction ran past the ${Math.round(next.budget.ms / 1000)} s ` +
+                                            "Claude gives its hook")
       } else {
         answer = await failed($, e.trigger, `unexpected error: ${error instanceof Error ? error.message : String(error)}`)
       }

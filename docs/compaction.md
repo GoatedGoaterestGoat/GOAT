@@ -498,8 +498,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   happens often. A compaction (`/compact`, automatic or idle), the background
   builder and `mv2 compaction AGENT` read again, waiting a little longer each
   time (up to 2 s between tries), for up to 60 s, and fail with the reason
-  only if mv2 still refuses then; a cancelled compaction (Esc) stops waiting
-  at once and says "cancelled": a cancel is no failed `/compact`.
+  only if mv2 still refuses then. A compaction Claude stops (Esc, or another
+  hook answering first) stops waiting at once and is no failed `/compact`;
+  one stopped because its hook ran out of time is.
   A status refresh (after a compaction, or the hook's own) and the dashboard's
   compaction screen read once instead, and never wait for a status that is
   waiting out a busy moment; a refused or skipped refresh keeps the last counts

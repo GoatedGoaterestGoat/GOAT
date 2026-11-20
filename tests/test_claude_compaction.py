@@ -2021,6 +2021,55 @@ class InstallTest(Fixture):
                                        emit), 0, nested)
         self.assertEqual((store.status().get('attempt'), store.status().get('compact_failed')), (10, True))
 
+    def test_an_older_failure_never_repaints_the_status_line_after_a_newer_success(self):
+        """The reviewer: a failure passed "/compact failed" to its own status-line write even when a newer attempt
+        had succeeded in between, so the item said failed while the stored outcome said it worked. Both a failure
+        (bad arguments, before the lock) and one of settings that can't run a compaction."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        rows = self.tasks(2).rows
+        self.write_transcript(rows)
+        offered = [{'handle': row['uuid'], 'role': row['type']} for row in rows]
+        store, item = Store(self.agent_dir), self.agent_dir / 'status-items' / 'compaction.txt'
+        real_status, real_agent = entry.status, entry._agent
+        newer = lambda: entry.install(str(self.agent_dir), {'trigger': 'manual', 'attempt': 10, 'offered': offered},
+                                      lambda event: None)
+        for case in ('a failure', 'settings that cannot run'):
+            with self.subTest(case):
+                store.note_attempt(0)
+                started, ran = [], []
+
+                def run_newer():  # marked started first: the newer install runs through these same patches
+                    started.append(True)
+                    ran.append(newer())
+
+                def status(agent, *args, **options):  # attempt 10 succeeds between 9's flag and its item write
+                    if not started and store.status().get('compact_failed'):
+                        run_newer()
+                    return real_status(agent, *args, **options)
+
+                def open_agent(directory):
+                    if not started:  # attempt 9 finds its settings unusable; attempt 10 doesn't
+                        raise entry.settings_file.Unusable('stand-in refusal')
+                    return real_agent(directory)
+
+                def emit(event):
+                    if case == 'settings that cannot run' and event['event'] == 'failed' and not started:
+                        run_newer()
+                request = {'trigger': 'manual', 'attempt': 9, 'offered': offered}
+                if case == 'a failure':
+                    with patch.object(entry, 'status', side_effect=status):
+                        code = entry.install(str(self.agent_dir), {**request, 'instructions': '--unknown-argument'},
+                                             emit)
+                else:
+                    with patch.object(entry, '_agent', side_effect=open_agent):
+                        code = entry.install(str(self.agent_dir), request, emit)
+                self.assertEqual((code, ran), (1, [0]))
+                self.assertEqual((store.status().get('attempt'), store.status().get('compact_failed')), (10, False))
+                self.assertNotIn('/compact failed', item.read_text())
+                Store(self.agent_dir).set_compact_failed(False)
+                with store._status() as stored:  # the next case starts its attempts over
+                    stored.pop('attempt', None)
+
     def test_claudes_own_compaction_once_tree_compaction_is_off_clears_compact_failed(self):
         """With tree compaction turned off after a failed /compact, Claude's compaction succeeded, yet "/compact
         failed" stayed on the status line: the line said the agent could not compact when it just had."""

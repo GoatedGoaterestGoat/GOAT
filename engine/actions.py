@@ -97,29 +97,47 @@ def install(directory: str, request: dict, emit) -> int:
         return 1
 
 
-def _outcome(store, attempt, failed: bool) -> bool:
+def _outcome(store, attempt, failed: bool) -> str:
     """Record a compaction's outcome ("/compact failed" or not) for the harness's `attempt` number: ignored once a
     newer attempt has started, whose outcome stands (a success's tail can finish after a newer attempt failed).
-    True when it is the newest outcome, or when that can't be told (no number; a folder that can't be written)."""
+    'stored' (it is the newest outcome now; no number: as before), 'obsolete' (a newer attempt has started), or
+    'unwritten' (the store could not take it: its folder can't be written)."""
     try:
         if not isinstance(attempt, int) or isinstance(attempt, bool):
             store.set_compact_failed(failed)
-            return True
-        return store.mark_failed(attempt) if failed else store.clear_failed(attempt)
+            return 'stored'
+        return 'stored' if (store.mark_failed(attempt) if failed else store.clear_failed(attempt)) else 'obsolete'
     except Exception:  # bookkeeping never turns a compaction into a crash
-        return True
+        return 'unwritten'
+
+
+def _shown_failed(store, attempt, outcome: str):
+    """What a failure's status-line write passes as `compact_failed`: None, the stored flag read when the item is
+    written (the newest attempt's outcome, which an older attempt never repaints), unless its own outcome could not
+    be stored; then True, so the item still says so, unless a newer attempt is on record."""
+    if outcome != 'unwritten':
+        return None
+    try:
+        latest = store.status().get('attempt')
+    except Exception:
+        latest = None
+    if isinstance(attempt, int) and not isinstance(attempt, bool) and isinstance(latest, int) and attempt < latest:
+        return None
+    return True
 
 
 def _install(directory: str, request: dict, emit) -> int:
     agent = None
     attempt = request.get('attempt')  # the harness's number for this attempt: see Store.mark_failed
 
-    def fail(message):
+    def fail(message, settings_error=None):
         emit({'event': 'failed', 'message': message})
         _quietly(Store(directory).log, f'compaction failed: {message}')
-        newest = _outcome(Store(directory), attempt, True)
-        if agent is not None:  # even when its flag could not be stored (its folder can't be written)
-            _quietly(status, agent, lambda event: None, False, None, None, True if newest else None)
+        shown = _shown_failed(Store(directory), attempt, _outcome(Store(directory), attempt, True))
+        if settings_error is not None:  # its settings can't run a compaction: the status line says so at once
+            _quietly(_cannot_run, directory, settings_error, lambda event: None, shown)
+        elif agent is not None:  # even when its flag could not be stored (its folder can't be written)
+            _quietly(status, agent, lambda event: None, False, None, None, shown)
         return 1
 
     def unavailable(message):
@@ -136,9 +154,8 @@ def _install(directory: str, request: dict, emit) -> int:
     except settings_file.NotConverted as error:  # not converted yet: it acts as off
         return unavailable(str(error))
     except settings_file.Unusable as error:  # on, but its settings can't run a compaction now: fail, never hand over
-        code = fail(f'{error}; fix it, or turn tree compaction off for this harness to let it compact on its own')
-        _quietly(_cannot_run, directory, error, lambda event: None, True)  # the status line says so at once
-        return code
+        return fail(f'{error}; fix it, or turn tree compaction off for this harness to let it compact on its own',
+                    settings_error=error)
     except (OSError, ValueError, KeyError, CompactionError) as error:
         return fail(str(error))
     _quietly(agent.store.note_attempt, attempt)  # before the lock: one waiting on it is already the newest

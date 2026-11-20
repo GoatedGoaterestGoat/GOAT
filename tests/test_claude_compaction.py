@@ -763,6 +763,74 @@ class MergeTest(Fixture):
                     self.assertLessEqual(clock[0], module.BUSY_SECONDS)  # one wait, not one per read
                 self.assertEqual(item.read_text(), 'trees 4/5 · /compact failed\n')
 
+    def test_a_refresh_someone_waits_on_never_waits_for_a_status_waiting_out_a_busy_transcript(self):
+        """The reviewer's recheck: a patient status (settle, the worker) holds the publishing lock while it waits out
+        a busy transcript for up to 60 s, so install's failure refresh, or the hook's under its 15 s limit, waited
+        for that lock instead of reading once. It now answers with the last counts at once."""
+        from contextlib import nullcontext
+        from threading import Event, Thread
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        directory = str(self.agent_dir)
+        agent = entry._agent(directory)
+        patient_read, release, failed, finished = (Event() for _ in range(4))
+        result = []
+
+        def counts(agent, marker=None, patient=False):
+            if patient:
+                patient_read.set()
+                release.wait(5)
+            return {'trees': 1, 'turns': 1, 'missing': 0}
+
+        def install():
+            try:
+                result.append(entry.install(directory, {'trigger': 'manual'},
+                                            lambda event: event['event'] == 'failed' and failed.set()))
+            finally:
+                finished.set()
+        background = Thread(target=lambda: entry.status(agent, emit=lambda event: None, patient=True))
+        foreground = Thread(target=install)
+        with patch.object(entry, 'counts', side_effect=counts), \
+                patch.object(entry, '_signals', return_value=nullcontext()), \
+                patch.object(entry, 'compact', side_effect=pipeline.CompactionError('offline failure')):
+            background.start()
+            try:
+                self.assertTrue(patient_read.wait(2), 'the patient status never reached its read')
+                foreground.start()
+                self.assertTrue(failed.wait(2), 'the install never reported its failure')
+                answered_while_held = finished.wait(1)
+            finally:
+                release.set()
+                background.join(5)
+                if foreground.ident is not None:
+                    foreground.join(5)
+        self.assertFalse(background.is_alive() or foreground.is_alive())
+        self.assertEqual(result, [1])
+        self.assertTrue(answered_while_held, "the install waited for the patient status's publishing lock")
+
+    def test_a_cancel_during_the_workers_read_ends_it_quietly(self):
+        """The reviewer's recheck: the worker's read now waits out a busy transcript and a cancel stops it, but that
+        read sat outside the worker's cancellation handling, so a cancel there raised out of the helper."""
+        from contextlib import contextmanager
+        from multiverse.plugins import api
+        import signal
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        module = compaction('sources.claude')
+        stop = []
+
+        @contextmanager
+        def signals(handler):
+            stop.append(handler)
+            yield
+
+        def wait(event, seconds):
+            stop.pop()(signal.SIGINT, None)
+            return event.is_set()
+        busy = api.TranscriptUnavailable('Native conversation ownership is updating; retry shortly', retry=True)
+        with patch.object(api.Agent, 'transcript_turns', side_effect=busy), \
+                patch.object(module, '_wait', side_effect=wait, create=True), \
+                patch.object(entry, '_signals', side_effect=signals):
+            self.assertEqual(entry.worker(str(self.agent_dir)), 0)
+
     def test_a_response_of_parallel_tool_calls_merges_as_claude_replays_it(self):
         """COMPACTION-9: Claude stores one response of parallel calls as one row per call, their results interleaved as
         they streamed in and the links forked; passed in that order the run refused the turn, so it could never be

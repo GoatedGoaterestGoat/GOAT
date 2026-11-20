@@ -394,6 +394,16 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     """
     emit = emit or json_lines()
     store = agent.store
+    publishing = None
+    if not cached and not patient:  # never wait for a status that is waiting out a busy transcript
+        try:
+            publishing = store.publishing(wait=False)
+            if not publishing.__enter__():
+                publishing, cached = None, True  # the last counts learned; that status writes the fresh ones
+        except AgentGone:
+            raise
+        except OSError:  # its folder cannot be written: show what is known anyway, as below
+            publishing = None
     if cached:
         facts = {'event': 'status', 'enabled': agent.settings.enabled,
                  'building': building or store.worker_holder() is not None,
@@ -405,13 +415,14 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
             show(agent, facts, compact_failed)  # off: '' clears an item left from while it was on
         emit(facts)
         return True
-    try:
-        publishing = store.publishing()
-        publishing.__enter__()
-    except AgentGone:
-        raise
-    except OSError:  # its folder cannot be written (EACCES, a full disk): show what is known anyway
-        publishing = None
+    if publishing is None and patient:
+        try:
+            publishing = store.publishing()
+            publishing.__enter__()
+        except AgentGone:
+            raise
+        except OSError:  # its folder cannot be written (EACCES, a full disk): show what is known anyway
+            publishing = None
     try:
         if only_for is not None and store.turn_end() not in (None, only_for):
             return False
@@ -495,11 +506,11 @@ def worker(directory: str) -> int:
         built = 0
         for _ in range(5):
             marker = store.turn_end()
-            every = agent.source.turns()
-            turns = conversation(agent.source.completed(every, marker))  # trees: only turns stored in full
-            build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
-            summaries = levels.Summaries(build)
-            try:
+            try:  # the read waits out a busy transcript, and a cancel stops it as it stops a build
+                every = agent.source.turns()
+                turns = conversation(agent.source.completed(every, marker))  # trees: only turns stored in full
+                build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
+                summaries = levels.Summaries(build)
                 build.turns(turns, wait=False, skip=recent)
                 # Then the span summaries that have become usable (levels.py), oldest first, over the turns and
                 # count a compaction uses (ended_count), or the two would reject each other's. One that fails is

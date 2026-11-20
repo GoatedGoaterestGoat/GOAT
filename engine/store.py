@@ -12,6 +12,7 @@
       installed.jsonl          the rows each install added, as the harness recorded them
 """
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -347,22 +348,37 @@ class Store:
             status['errors'] = [*status.get('errors', []), {**entry, 'at': now()}][-RECENT_ERRORS:]
 
     @contextmanager
-    def publishing(self):
-        """Held while the status is learned and written (status line item, counts), so writers never interleave."""
+    def publishing(self, wait=True):
+        """Held while the status is learned and written (status line item, counts), so writers never interleave.
+        Yields True once held; with `wait` False it yields False at once while another status holds it (one
+        waiting out a busy transcript can hold it for a minute), for a refresh that someone waits on."""
         if self.gone:
-            yield
+            yield True
             return
         try:
             ensure(self.directory)
-            held = lock(self.directory / '.publish.lock')
-            held.__enter__()
+            if wait:
+                held = lock(self.directory / '.publish.lock')
+                held.__enter__()
+            else:  # the same flock files.lock takes, tried without waiting (the API's lock always waits)
+                held = (self.directory / '.publish.lock').open('a')
+                try:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held.close()
+                    yield False
+                    return
         except AgentGone:  # gone meanwhile: what is written skips itself
-            yield
+            yield True
             return
         try:
-            yield
+            yield True
         finally:
-            held.__exit__(None, None, None)
+            if wait:
+                held.__exit__(None, None, None)
+            else:
+                fcntl.flock(held, fcntl.LOCK_UN)
+                held.close()
 
     @contextmanager
     def item_lock(self):

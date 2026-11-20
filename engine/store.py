@@ -408,6 +408,27 @@ class Store:
         with self._status() as status:
             status['compact_failed'] = bool(failed)
 
+    def note_attempt(self, attempt):
+        """The newest compaction attempt the harness has started (its own increasing number), so a failure it reports
+        later for an older attempt never overwrites a newer outcome (mark_failed)."""
+        if not isinstance(attempt, int) or isinstance(attempt, bool):
+            return
+        with self._status() as status:
+            latest = status.get('attempt')
+            if not isinstance(latest, int) or attempt > latest:
+                status['attempt'] = attempt
+
+    def mark_failed(self, attempt: int) -> bool:
+        """A failure the harness saw for `attempt` (its hook ran out of time, its helper stopped): "/compact failed"
+        unless a newer attempt has started since (its outcome stands); False when it was older."""
+        with self._status() as status:
+            latest = status.get('attempt')
+            if isinstance(latest, int) and attempt < latest:
+                return False
+            status['attempt'] = attempt
+            status['compact_failed'] = True
+            return True
+
     def set_failure(self, turn_id: str, reason: str | None):
         with self._status() as status:
             failures = status.setdefault('failures', {})

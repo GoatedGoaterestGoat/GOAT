@@ -145,6 +145,7 @@ def _install(directory: str, request: dict, emit) -> int:
     if held is None:
         return fail('another compaction of this session is already running')
     cancel = threading.Event()
+    _quietly(store.note_attempt, request.get('attempt'))  # the harness's number for it: see Store.mark_failed
 
     def stop(signum, frame):
         cancel.set()
@@ -157,8 +158,8 @@ def _install(directory: str, request: dict, emit) -> int:
             payload, stats = compact(agent, request.get('offered'), reporter, cancel, changes,
                                      session=request.get('session'))
             install_id, path = store.save_install({**payload, 'stats': stats, 'trigger': request.get('trigger')})
-        except Cancelled:  # the person stopped it: no failed /compact, and one that failed before still shows
-            emit({'event': 'failed', 'message': 'cancelled'})
+        except Cancelled:  # stopped: no failed /compact (one that failed before still shows); an event of its own,
+            emit({'event': 'cancelled'})  # so the harness, which knows why it stopped it, decides (out of time: failed)
             _quietly(store.log, 'compaction cancelled')
             _quietly(status, agent, lambda event: None)
             return 1
@@ -593,9 +594,10 @@ def main(argv=None) -> int:
                                              'turn ended')
     parser.add_argument('--compacted', action='store_true',
                         help="status: the harness's own compaction just succeeded, so no /compact has failed since")
-    parser.add_argument('--compact-failed', action='store_true',
-                        help='status: the harness saw this compaction fail (its hook ran out of time, its helper '
-                             'stopped), which the helper may not have recorded')
+    parser.add_argument('--compact-failed', type=int, metavar='ATTEMPT',
+                        help='status: the harness saw its compaction attempt ATTEMPT fail (its hook ran out of time, '
+                             'its helper stopped), which the helper may not have recorded; ignored once a newer '
+                             'attempt has started')
     args = parser.parse_args(argv)
     if args.action == 'guard':
         return guard(sys.stdin.read())
@@ -618,10 +620,9 @@ def main(argv=None) -> int:
             agent = _agent(args.agent_dir)
             if args.compacted:  # the harness's own compaction just succeeded (tree compaction is off for it)
                 _quietly(agent.store.set_compact_failed, False)
-            elif args.compact_failed:  # a failure only the harness saw: the helper was stopped as a cancel
-                _quietly(agent.store.set_compact_failed, True)
-            status(agent, marker=args.turn_ended,
-                   compact_failed=False if args.compacted else True if args.compact_failed else None)
+            elif args.compact_failed is not None:  # a failure only the harness saw, unless a newer attempt started
+                _quietly(agent.store.mark_failed, args.compact_failed)
+            status(agent, marker=args.turn_ended, compact_failed=False if args.compacted else None)
             return 0
         if args.action == 'settle':
             return settle(args.agent_dir, args.turn_ended)

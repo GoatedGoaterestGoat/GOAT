@@ -763,7 +763,7 @@ class MergeTest(Fixture):
                     code = entry.install(str(self.agent_dir), {'trigger': 'manual'}, events.append)
                 self.assertEqual(code, 1)
                 if cancel:
-                    self.assertEqual(events[-1]['message'], 'cancelled')
+                    self.assertEqual(events[-1], {'event': 'cancelled'})  # its own event: the hook decides
                     self.assertLess(clock[0], 3)
                 else:
                     self.assertIn('updating; retry shortly', events[-1]['message'])
@@ -2015,11 +2015,16 @@ class InstallTest(Fixture):
             self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir), '--compacted']), 0)
         self.assertNotIn('/compact failed', item.read_text())
         self.assertFalse(Store(self.agent_dir).status().get('compact_failed'))
-        # The hook saw a failure the helper didn't record (it ran out of time; its stopped helper recorded a cancel).
-        with patch('sys.stdout', new=io.StringIO()):
-            self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir), '--compact-failed']), 0)
-        self.assertIn('/compact failed', item.read_text())
-        self.assertTrue(Store(self.agent_dir).status().get('compact_failed'))
+        # The hook saw a failure the helper didn't record (it ran out of time; its stopped helper recorded a cancel):
+        # it counts unless a newer attempt has started (the reviewer: a late mark undid a newer success).
+        store = Store(self.agent_dir)
+        store.note_attempt(9)  # attempt 9 started, and succeeded
+        for attempt, failed in ((8, False), (10, True)):
+            with patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir),
+                                             '--compact-failed', str(attempt)]), 0)
+            self.assertEqual(('/compact failed' in item.read_text(), store.status().get('compact_failed')),
+                             (failed, failed), attempt)
 
 
 if __name__ == '__main__':

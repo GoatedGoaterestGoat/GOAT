@@ -501,7 +501,8 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   only if mv2 still refuses then. A compaction Claude stops (Esc, or another
   hook answering first) stops waiting at once and is no failed `/compact`;
   one stopped because its hook ran out of time is, on the status line too
-  (the hook records any failure it answers, as the helper records its own).
+  (the hook records any failure it answers, as the helper records its own,
+  for that attempt only: a newer compaction's outcome is never overwritten).
   A status refresh (after a compaction, or the hook's own) and the dashboard's
   compaction screen read once instead, and never wait for a status that is
   waiting out a busy moment; a refused or skipped refresh keeps the last counts

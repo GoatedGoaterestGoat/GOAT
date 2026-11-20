@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import threading
+import time
 
 from multiverse.plugins import api
 
@@ -46,6 +47,12 @@ class TranscriptError(CompactionError, ValueError):
 TURNS_PER_PAGE, ROWS_PER_PAGE, PAGE_BYTES = 500, 2000, 16 << 20
 # Times one transcript read starts over when the history itself changed under it, before it fails.
 READS = 3
+# How long a read mv2 refuses for a moment (TranscriptUnavailable.retry: another agent's session record being written;
+# its reader never waits for that lock) is tried again. With many agents at work such moments are frequent; a
+# compaction can wait, so GOAT is patient.
+BUSY_SECONDS = 60.0
+BUSY_FIRST_WAIT, BUSY_LONGEST_WAIT = 0.1, 2.0
+_sleep, _clock = time.sleep, time.monotonic
 
 # Claude's builder settings where the settings file gives none. Sonnet 5.5 builds;
 # Sonnet 4.6 (which refused nothing in testing but builds nearly flat trees)
@@ -222,7 +229,8 @@ class ClaudeCompaction:
         if self.agent is None:
             raise TranscriptError('This agent has no transcript reader')
         state = lambda page: (page.generation, page.tip, page.gap, getattr(page, 'summary', None))
-        for attempt in range(1, READS + 1):
+        changed, deadline, wait = 0, None, BUSY_FIRST_WAIT
+        while True:
             try:
                 found, pages, after, pinned = [], [], None, {'tip': tip}
                 while True:
@@ -246,11 +254,20 @@ class ClaudeCompaction:
                     after = page.next
                 if len({state(page) for page in pages}) == 1:
                     return first, found, rows
+                changed += 1
             except api.TranscriptChanged:
-                pass
+                changed += 1
             except api.TranscriptUnavailable as error:
-                raise TranscriptError(f"Claude's transcript can't be read: {error}") from None
-        raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
+                # mv2 says when trying again soon may work; anything else stays until something is fixed
+                now = _clock()
+                deadline = now + BUSY_SECONDS if deadline is None else deadline
+                if not getattr(error, 'retry', False) or now >= deadline:
+                    raise TranscriptError(f"Claude's transcript can't be read: {error}") from None
+                _sleep(min(wait, deadline - now))
+                wait = min(wait * 2, BUSY_LONGEST_WAIT)
+                continue
+            if changed >= READS:
+                raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
 
     def turns(self, live=None):
         """The conversation's turns from mv2's history read: from the live session's newest message (the last

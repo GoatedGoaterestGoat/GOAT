@@ -665,6 +665,52 @@ class MergeTest(Fixture):
         with patch.object(source.agent, 'transcript_turns', side_effect=working):
             self.assertTrue(source.turns())  # never "kept changing": both reads are of the history the first page fixed
 
+    def test_a_read_mv2_refuses_for_a_moment_is_tried_again_and_a_lasting_refusal_fails_at_once(self):
+        """Found live: mv2 refuses a transcript read while any agent's session record is being written (its reader
+        never waits for that lock) and says so (TranscriptUnavailable.retry); GOAT failed idle and automatic
+        compactions on that first refusal. A refusal mv2 calls temporary is read again for a few seconds; one it
+        doesn't, or one that outlasts them, fails with mv2's reason."""
+        from multiverse.plugins import api
+        r = Rows()
+        r.user('Task', 'p1')
+        r.assistant('m1', {'type': 'text', 'text': 'done'}, 5)
+        self.write_transcript(r.rows)
+        module = compaction('sources.claude')
+        busy = lambda: api.TranscriptUnavailable('Native conversation ownership is updating; retry shortly', retry=True)
+        lasting = lambda: api.TranscriptUnavailable('Native session records cannot be read reliably', retry=False)
+        for name, call, refusals, error in (
+                ('turn list busy once', 'transcript_turns', [busy()], None),
+                ('rows busy twice', 'transcript_rows', [busy(), busy()], None),
+                ('busy throughout', 'transcript_turns', [busy()] * 1000, 'updating; retry shortly'),
+                ('lasting refusal', 'transcript_turns', [lasting()], 'cannot be read reliably')):
+            with self.subTest(name):
+                source = self.source()
+                real, left, clock, waits = getattr(source.agent, call), list(refusals), [0.0], []
+
+                def read(*args, **options):
+                    if left:
+                        raise left.pop(0)
+                    return real(*args, **options)
+
+                def sleep(seconds):
+                    waits.append(seconds)
+                    clock[0] += seconds
+                with patch.object(source.agent, call, side_effect=read), \
+                        patch.object(module, '_sleep', side_effect=sleep, create=True), \
+                        patch.object(module, '_clock', side_effect=lambda: clock[0], create=True):
+                    if error is None:
+                        self.assertIn('Task', json.dumps([t.prompt.content for t in source.turns()]))
+                        self.assertEqual(len(waits), len(refusals))
+                    else:
+                        with self.assertRaises(TranscriptError) as caught:
+                            source.turns()
+                        self.assertIn(error, str(caught.exception))
+                        if name == 'lasting refusal':
+                            self.assertEqual(waits, [])  # nothing to wait for
+                        else:
+                            self.assertLessEqual(sum(waits), module.BUSY_SECONDS)
+                            self.assertGreater(sum(waits), 1)
+
     def test_a_response_of_parallel_tool_calls_merges_as_claude_replays_it(self):
         """COMPACTION-9: Claude stores one response of parallel calls as one row per call, their results interleaved as
         they streamed in and the links forked; passed in that order the run refused the turn, so it could never be

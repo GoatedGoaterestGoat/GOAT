@@ -492,6 +492,12 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   it can't be read, say), the read fails and so does that compaction, with
   mv2's reason ("Claude's transcript can't be read: ..."); a row too large for
   mv2 to read (over 16 MiB) stops it too, since its turn can't be told whole.
+  A refusal mv2 calls temporary is different: its reader never waits while
+  any agent's session record is being written ("Native conversation
+  ownership is updating; retry shortly"), and with many agents at work that
+  happens often. GOAT reads again, waiting a little longer each time (up to
+  2 s between tries), for up to 60 s, and fails with the reason only if mv2
+  still refuses then. The background builder's reads do the same.
 
 ### Limits
 

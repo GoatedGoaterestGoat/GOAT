@@ -502,7 +502,7 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   A status refresh (after a compaction, or the hook's own) and the dashboard's
   compaction screen read once instead, and never wait for a status that is
   waiting out a busy moment; a refused or skipped refresh keeps the last counts
-  on the status line.
+  on the status line, with "/compact failed" when one just failed.
 
 ### Limits
 

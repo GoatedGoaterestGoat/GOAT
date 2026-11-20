@@ -20,6 +20,11 @@ from multiverse.store import read, write
 
 
 entry, config, pipeline = (compaction(f'engine.{name}') for name in ('actions', 'config', 'pipeline'))
+
+
+def threading_name():
+    import threading
+    return threading.current_thread().name
 Leaf, Node = compaction('engine.model').Leaf, compaction('engine.model').Node
 MergeError = compaction('engine.protocol').MergeError
 Store = compaction('engine.store').Store
@@ -806,6 +811,46 @@ class MergeTest(Fixture):
         self.assertFalse(background.is_alive() or foreground.is_alive())
         self.assertEqual(result, [1])
         self.assertTrue(answered_while_held, "the install waited for the patient status's publishing lock")
+
+    def test_a_failed_compaction_shows_on_the_status_line_whenever_a_waiting_status_writes_its_item(self):
+        """The reviewer's recheck: a refresh that finds the publishing lock held answered with the last counts and
+        wrote no item, so a /compact that failed while a background status held the lock, after that status had
+        written its item, left the old item without "/compact failed" until some later refresh."""
+        from threading import Event, Thread
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        item = self.agent_dir / 'status-items' / 'compaction.txt'
+        for pause in ('before it writes the item', 'after it writes the item'):
+            with self.subTest(pause):
+                agent = entry._agent(str(self.agent_dir))
+                Store(self.agent_dir).set_compact_failed(False)
+                held, release = Event(), Event()
+                real_show, real_set = entry.show, Store.set_counts
+
+                def show(*args, **options):
+                    real_show(*args, **options)
+                    if pause == 'after it writes the item' and threading_name() == 'holder':
+                        held.set()
+                        release.wait(3)
+
+                def set_counts(store, counts):
+                    if pause == 'before it writes the item' and threading_name() == 'holder':
+                        held.set()
+                        release.wait(3)
+                    return real_set(store, counts)
+                holder = Thread(target=lambda: entry.status(agent, emit=lambda event: None, patient=True), name='holder')
+                with patch.object(entry, 'show', side_effect=show), patch.object(Store, 'set_counts', set_counts), \
+                        patch.object(entry, 'counts', return_value={'trees': 4, 'turns': 5, 'missing': 1}):
+                    holder.start()
+                    try:
+                        self.assertTrue(held.wait(2), 'the background status never got there')
+                        agent.store.set_compact_failed(True)  # a /compact fails now: its refresh, then the hook's
+                        entry.status(agent, emit=lambda event: None, compact_failed=True)
+                        entry.status(agent, emit=lambda event: None)
+                    finally:
+                        release.set()
+                        holder.join(3)
+                self.assertFalse(holder.is_alive())
+                self.assertEqual(item.read_text(), 'trees 4/5 · /compact failed\n')
 
     def test_a_cancel_during_the_workers_read_ends_it_quietly(self):
         """The reviewer's recheck: the worker's read now waits out a busy transcript and a cancel stops it, but that

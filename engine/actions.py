@@ -320,12 +320,20 @@ def _still_on(directory, harness) -> bool:
         return True
 
 
-def show(agent, facts: dict, compact_failed: bool | None = None):
+def show(agent, facts: dict, compact_failed: bool | None = None, stored_counts: bool = False):
     """Write the agent's `compaction` status-line item (state/agents/<id>/status-items/compaction.txt).
-    `compact_failed` None: as the status file says."""
+    `compact_failed` None: as the status file says. `stored_counts`: with the counts stored now, read under the
+    item lock as the flag is (a status stores its counts before it writes the item), so a refresh that didn't
+    learn them never writes older counts over a newer item, and the last writer has the newest flag."""
     if agent.store.gone:  # never recreate the folder of an agent that is gone
         return
     with agent.store.item_lock():
+        if stored_counts:
+            try:
+                stored = agent.store.status().get('counts') or {}
+            except (OSError, ValueError):
+                stored = {}
+            facts = {**facts, **{key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored}}
         if facts.get('enabled') and not _on_now(agent):
             # Turned off since this status was learned: write what the turn end writes while off (nothing), or an
             # older status read while it was on would put back an item the off turn end cleared.
@@ -394,12 +402,12 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     """
     emit = emit or json_lines()
     store = agent.store
-    publishing = None
+    publishing, contended = None, False
     if not cached and not patient:  # never wait for a status that is waiting out a busy transcript
         try:
             publishing = store.publishing(wait=False)
             if not publishing.__enter__():
-                publishing, cached = None, True  # the last counts learned; that status writes the fresh ones
+                publishing, cached, contended = None, True, True  # the last counts learned, below
         except AgentGone:
             raise
         except OSError:  # its folder cannot be written: show what is known anyway, as below
@@ -411,6 +419,8 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
         if agent.settings.enabled:
             stored = store.status().get('counts') or {}
             facts.update({key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored})
+            if contended:  # a refresh, perhaps of a failed /compact: the item with the counts and flag stored now,
+                show(agent, facts, compact_failed, stored_counts=True)  # whichever of it and the holder writes last
         else:
             show(agent, facts, compact_failed)  # off: '' clears an item left from while it was on
         emit(facts)
@@ -440,12 +450,12 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
                     facts.update({key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored})
                 except (OSError, ValueError):
                     pass
-        show(agent, facts, compact_failed)
-        if 'turns' in facts and learned:
+        if 'turns' in facts and learned:  # stored before the item is written: see show(stored_counts)
             try:
                 store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
             except (OSError, ValueError):  # what the settings screen shows; best effort
                 pass
+        show(agent, facts, compact_failed)
     finally:
         if publishing is not None:
             publishing.__exit__(None, None, None)

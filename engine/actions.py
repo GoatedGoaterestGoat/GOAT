@@ -111,19 +111,39 @@ def _outcome(store, attempt, failed: bool) -> str:
         return 'unwritten'
 
 
+class Unstored:
+    """A failure of `attempt` whose outcome could not be stored: the item says "/compact failed" unless a newer
+    attempt is on record when it is written, under the item lock (then its stored outcome stands)."""
+
+    def __init__(self, attempt):
+        self.attempt = attempt
+
+    def resolve(self, known: dict) -> bool:
+        latest = known.get('attempt')
+        if (isinstance(self.attempt, int) and not isinstance(self.attempt, bool) and isinstance(latest, int)
+                and self.attempt < latest):
+            return bool(known.get('compact_failed'))
+        return True
+
+
+def _failed_now(store, compact_failed, known=None):
+    """`compact_failed` as the item shows it, decided under the item lock: an Unstored failure against the stored
+    status read now; anything else as given."""
+    if not isinstance(compact_failed, Unstored):
+        return compact_failed
+    if known is None:
+        try:
+            known = store.status()
+        except Exception:
+            known = {}
+    return compact_failed.resolve(known)
+
+
 def _shown_failed(store, attempt, outcome: str):
     """What a failure's status-line write passes as `compact_failed`: None, the stored flag read when the item is
     written (the newest attempt's outcome, which an older attempt never repaints), unless its own outcome could not
-    be stored; then True, so the item still says so, unless a newer attempt is on record."""
-    if outcome != 'unwritten':
-        return None
-    try:
-        latest = store.status().get('attempt')
-    except Exception:
-        latest = None
-    if isinstance(attempt, int) and not isinstance(attempt, bool) and isinstance(latest, int) and attempt < latest:
-        return None
-    return True
+    be stored; then Unstored, so the item still says so unless a newer attempt is on record when it is written."""
+    return Unstored(attempt) if outcome == 'unwritten' else None
 
 
 def _install(directory: str, request: dict, emit) -> int:
@@ -307,7 +327,7 @@ def _cannot_run(directory, error, emit=None, compact_failed=None) -> int:
         with store.item_lock():  # what it writes is learned under the lock, as show() does, and the switches read
             known = store.status()  # last: turned off meanwhile, the item stays as the off turn end left it ('')
             if harness is not None and _still_on(directory, harness):
-                failed = bool(known.get('compact_failed')) if compact_failed is None else compact_failed
+                failed = bool(known.get('compact_failed')) if compact_failed is None else _failed_now(store, compact_failed, known)
                 stored = known.get('counts') or {}
                 facts = {'event': 'status', 'enabled': True, 'problem': str(error),
                          **{key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored}}
@@ -373,6 +393,7 @@ def show(agent, facts: dict, compact_failed: bool | None = None, stored_counts: 
             # Turned off since this status was learned: write what the turn end writes while off (nothing), or an
             # older status read while it was on would put back an item the off turn end cleared.
             facts = {**facts, 'enabled': False}
+        compact_failed = _failed_now(agent.store, compact_failed)  # an Unstored failure, against the status now
         if compact_failed is None:
             compact_failed = agent.store.status().get('compact_failed', False)
             if not compact_failed and not _writable(agent.store.directory):

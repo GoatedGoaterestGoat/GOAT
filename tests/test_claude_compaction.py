@@ -2024,7 +2024,8 @@ class InstallTest(Fixture):
     def test_an_older_failure_never_repaints_the_status_line_after_a_newer_success(self):
         """The reviewer: a failure passed "/compact failed" to its own status-line write even when a newer attempt
         had succeeded in between, so the item said failed while the stored outcome said it worked. Both a failure
-        (bad arguments, before the lock) and one of settings that can't run a compaction."""
+        (bad arguments, before the lock) and one of settings that can't run a compaction; and a failure whose flag
+        could not be stored, which shows it anyway, unless a newer attempt is on record when the item is written."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         rows = self.tasks(2).rows
         self.write_transcript(rows)
@@ -2033,7 +2034,13 @@ class InstallTest(Fixture):
         real_status, real_agent = entry.status, entry._agent
         newer = lambda: entry.install(str(self.agent_dir), {'trigger': 'manual', 'attempt': 10, 'offered': offered},
                                       lambda event: None)
-        for case in ('a failure', 'settings that cannot run'):
+        real_mark = Store.mark_failed
+
+        def mark_failed(instance, attempt):  # attempt 9's flag can't be stored, for the third case
+            if attempt == 9:
+                raise OSError('stand-in: the old failure could not be written')
+            return real_mark(instance, attempt)
+        for case in ('a failure', 'settings that cannot run', 'a failure that could not be stored'):
             with self.subTest(case):
                 store.note_attempt(0)
                 started, ran = [], []
@@ -2043,7 +2050,8 @@ class InstallTest(Fixture):
                     ran.append(newer())
 
                 def status(agent, *args, **options):  # attempt 10 succeeds between 9's flag and its item write
-                    if not started and store.status().get('compact_failed'):
+                    unstored = case == 'a failure that could not be stored' and store.status().get('attempt') == 9
+                    if not started and (store.status().get('compact_failed') or unstored):
                         run_newer()
                     return real_status(agent, *args, **options)
 
@@ -2058,6 +2066,10 @@ class InstallTest(Fixture):
                 request = {'trigger': 'manual', 'attempt': 9, 'offered': offered}
                 if case == 'a failure':
                     with patch.object(entry, 'status', side_effect=status):
+                        code = entry.install(str(self.agent_dir), {**request, 'instructions': '--unknown-argument'},
+                                             emit)
+                elif case == 'a failure that could not be stored':
+                    with patch.object(entry, 'status', side_effect=status), patch.object(Store, 'mark_failed', new=mark_failed):
                         code = entry.install(str(self.agent_dir), {**request, 'instructions': '--unknown-argument'},
                                              emit)
                 else:

@@ -443,8 +443,10 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     turn-end marker: write only while it is still the newest recorded (a
     turn end's `settle` that finishes after a newer one's never puts back its
     older count); returns False, writing nothing, when it is not.
-    `compact_failed`: the status line's "/compact failed" as the caller knows
-    it (a failed install whose flag could not be stored); None: as stored. When
+    `compact_failed`: None, or an Unstored failure (a failed install whose flag
+    could not be stored). What the item shows is decided as it is written, under
+    the item lock, from the newest stored attempt's outcome: never a flag a
+    caller captured earlier, so an attempt that isn't the newest never paints. When
     the agent's compaction folder cannot be written, the status is still learned
     and shown, without the publishing lock. `cached`, for the turn-end call, which
     a harness waits for under a time limit: the counts the last full status stored,
@@ -674,7 +676,7 @@ def main(argv=None) -> int:
                 _quietly(agent.store.set_compact_failed, False)
             elif args.compact_failed is not None:  # a failure only the harness saw, unless a newer attempt started
                 _quietly(agent.store.mark_failed, args.compact_failed)
-            status(agent, marker=args.turn_ended, compact_failed=False if args.compacted else None)
+            status(agent, marker=args.turn_ended)  # what the item shows is read under its lock, never captured
             return 0
         if args.action == 'settle':
             return settle(args.agent_dir, args.turn_ended)

@@ -5,7 +5,7 @@
 // it runs, and the status line, notices and toasts it shows.
 import type { On, SessionMessage } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { oneOff, parseStatus, refused, stopped } from '../hooks/compaction'
+import { oneOff, parseStatus, refused, registerCompaction, stopped } from '../hooks/compaction'
 
 type Spawned = { argv: readonly string[]; input?: string; env?: Record<string, string> }
 
@@ -437,5 +437,68 @@ describe('a compaction Claude stops', () => {
     expect(stopped({ signal: aborted.signal, budget: unmetered })).toBe('abandoned')
     expect(stopped({ signal: aborted.signal, budget: { ms: 60000, remainingMs: 1200 } })).toBe('abandoned')
     expect(stopped({ signal: aborted.signal, budget: { ms: 60000, remainingMs: 0 } })).toBe('out of time')
+  })
+})
+
+describe('a dispatch\'s fallback catch', () => {
+  test('marks only its own attempt, and nothing when it never got one', async () => {
+    // The reviewer: the catch took the module's newest attempt, so an older dispatch's catch, run after a newer
+    // compaction worked, marked that newer attempt failed. A stand-in engine, as the hook test kit can't time out.
+    type Handler = (...args: unknown[]) => Promise<unknown>
+    const handlers = new Map<string, Handler>(), catches = new Map<string, Handler>()
+    const fakeOn = (event: string, ...args: unknown[]) => {
+      handlers.set(event, args[args.length - 1] as Handler)
+      return { catch(fn: Handler) { catches.set(event, fn) } }
+    }
+    registerCompaction(fakeOn as unknown as On)
+    const marks: number[] = [], attempts: number[] = [], timers: (() => void)[] = []
+    let release = () => {}
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const helpers: { events: object[]; code: number; ready?: Promise<void> }[] = [
+      { events: [{ event: 'cancelled' }], code: 1, ready: held },
+      { events: [{ event: 'message', message: built }, { event: 'result', count: 1, stats: {} }], code: 0 },
+    ]
+    const engine = {
+      env: { get: async (key: string) => ({ MV2_COMPACTION: '1', MV2_PYTHON: '/python', MV2_AGENT_DIR: '/agent' } as Record<string, string>)[key] },
+      session: { id: async () => 'live-session' },
+      process: {
+        spawn({ input }: { input: string }) {
+          attempts.push(JSON.parse(input).attempt)
+          const helper = helpers.shift()!
+          return {
+            async *[Symbol.asyncIterator]() {
+              await helper.ready
+              for (const event of helper.events) yield { stream: 'stdout', text: JSON.stringify(event) + '\n' }
+            },
+            result: Promise.resolve({ code: helper.code, signal: null }),
+          }
+        },
+        async run(argv: string[]) {
+          const at = argv.indexOf('--compact-failed')
+          if (at >= 0) marks.push(Number(argv[at + 1]))
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+      ui: { log() {}, toast() {}, status() {} },
+      fs: { exists: async () => false, write: async () => undefined },
+      clock: { now: async () => 1200, after(ms: number, fn: () => void) { timers.push(fn) } },
+    }
+    const live = (aborted: boolean) => Object.assign(async () => undefined,
+                                                      { signal: { aborted }, budget: { ms: 60000, remainingMs: 50000 } })
+    const compact = handlers.get('session.compact')!
+    const oldEvent = { trigger: 'manual', messages: offered }
+    const old = compact(engine, oldEvent, live(true))
+    for (let i = 0; i < 200 && attempts.length < 1; i++) await Promise.resolve()  // until its helper started
+    await compact(engine, { trigger: 'manual', messages: offered }, live(false))
+    const oldAttempt = attempts[0]!, newAttempt = attempts[1]!
+    expect(newAttempt).toBeGreaterThan(oldAttempt)
+    // The old dispatch times out now, after the newer one worked.
+    catches.get('session.compact')!(engine, oldEvent, { called: false, error: { kind: 'timeout' } })
+    catches.get('session.compact')!(engine, { trigger: 'manual', messages: [] }, { called: false, error: { kind: 'timeout' } })
+    release()
+    await old
+    while (timers.length) timers.shift()!()
+    for (let i = 0; i < 200; i++) await Promise.resolve()  // the refreshes' runs
+    expect(marks).toEqual([oldAttempt])  // its own, which the store ignores as older; none for the event without one
   })
 })

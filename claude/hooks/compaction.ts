@@ -222,6 +222,8 @@ const failures = new WeakSet<object>()
 // Each compaction attempt's number, increasing (its start time, never repeated): the install request carries it,
 // and a failure the hook reports for it is recorded only while no newer attempt has started (Store.mark_failed).
 let lastAttempt = -1
+// Each dispatch's own attempt, for its fallback catch, which must never borrow a newer dispatch's number.
+const attemptOf = new WeakMap<object, number>()
 const CANCELLED = Symbol("cancelled")
 const STOPPED = "mv2 compaction: stopped before it finished (interrupted, or another hook answered first)"
 
@@ -385,6 +387,7 @@ export function registerCompaction(on: On) {
     if (e.trigger === "precompute") return { skip: "mv2 compaction builds the compacted conversation itself" }
     lastAttempt = Math.max(Math.floor(await $.clock.now()), lastAttempt + 1)
     const attempt = lastAttempt
+    attemptOf.set(e, attempt)
     // Stopped (its stream threw as the dispatch aborted, or its helper said it was cancelled): only an exhausted
     // budget is told apart, and it is a failure; anything else is a neutral stop.
     const onStop = async (error?: unknown): Promise<SessionCompactResult> => {
@@ -422,8 +425,9 @@ export function registerCompaction(on: On) {
     }
   }).catch(($, e, next) => {
     if (next.called) return undefined
-    const attempt = lastAttempt  // this dispatch's, unless a newer one started (then its mark is ignored)
-    $.clock.after(0, () => { refresh($, { failed: attempt }).catch(() => undefined) })  // its helper was stopped
+    // Its own dispatch's attempt (the store ignores it once a newer one started); none if it never got one.
+    const attempt = attemptOf.get(e)
+    if (attempt !== undefined) $.clock.after(0, () => { refresh($, { failed: attempt }).catch(() => undefined) })
     return { skip: `mv2 compaction: ${next.error.kind === "timeout" ? "the hook ran out of time" : next.error.message ?? "failed"}` }
   })
 

@@ -2002,6 +2002,25 @@ class InstallTest(Fixture):
                 with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
                     self.assertEqual(entry.guard(json.dumps(event)), 2)
 
+    def test_a_compactions_outcome_never_overwrites_a_newer_attempts(self):
+        """The reviewer: a success writes its outcome after releasing the install lock and emitting its result, so a
+        newer attempt can fail in between, and the older success then cleared "/compact failed" for good."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        rows = self.tasks(2).rows
+        self.write_transcript(rows)
+        offered = [{'handle': row['uuid'], 'role': row['type']} for row in rows]
+        store, nested = Store(self.agent_dir), []
+
+        def emit(event):
+            if event['event'] == 'result':  # attempt 10 starts and fails (another session) as attempt 9 finishes
+                code = entry.install(str(self.agent_dir), {'trigger': 'manual', 'attempt': 10, 'offered': offered,
+                                                           'session': str(uuid4())}, nested.append)
+                self.assertEqual((code, store.status().get('attempt'), store.status().get('compact_failed')),
+                                 (1, 10, True), nested)
+        self.assertEqual(entry.install(str(self.agent_dir), {'trigger': 'manual', 'attempt': 9, 'offered': offered},
+                                       emit), 0, nested)
+        self.assertEqual((store.status().get('attempt'), store.status().get('compact_failed')), (10, True))
+
     def test_claudes_own_compaction_once_tree_compaction_is_off_clears_compact_failed(self):
         """With tree compaction turned off after a failed /compact, Claude's compaction succeeded, yet "/compact
         failed" stayed on the status line: the line said the agent could not compact when it just had."""

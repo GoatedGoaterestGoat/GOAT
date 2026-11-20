@@ -97,15 +97,29 @@ def install(directory: str, request: dict, emit) -> int:
         return 1
 
 
+def _outcome(store, attempt, failed: bool) -> bool:
+    """Record a compaction's outcome ("/compact failed" or not) for the harness's `attempt` number: ignored once a
+    newer attempt has started, whose outcome stands (a success's tail can finish after a newer attempt failed).
+    True when it is the newest outcome, or when that can't be told (no number; a folder that can't be written)."""
+    try:
+        if not isinstance(attempt, int) or isinstance(attempt, bool):
+            store.set_compact_failed(failed)
+            return True
+        return store.mark_failed(attempt) if failed else store.clear_failed(attempt)
+    except Exception:  # bookkeeping never turns a compaction into a crash
+        return True
+
+
 def _install(directory: str, request: dict, emit) -> int:
     agent = None
+    attempt = request.get('attempt')  # the harness's number for this attempt: see Store.mark_failed
 
     def fail(message):
         emit({'event': 'failed', 'message': message})
         _quietly(Store(directory).log, f'compaction failed: {message}')
-        _quietly(Store(directory).set_compact_failed, True)
+        newest = _outcome(Store(directory), attempt, True)
         if agent is not None:  # even when its flag could not be stored (its folder can't be written)
-            _quietly(status, agent, lambda event: None, False, None, None, True)
+            _quietly(status, agent, lambda event: None, False, None, None, True if newest else None)
         return 1
 
     def unavailable(message):
@@ -127,6 +141,7 @@ def _install(directory: str, request: dict, emit) -> int:
         return code
     except (OSError, ValueError, KeyError, CompactionError) as error:
         return fail(str(error))
+    _quietly(agent.store.note_attempt, attempt)  # before the lock: one waiting on it is already the newest
     if not agent.settings.enabled:
         return unavailable(off_reason(agent.harness))
     try:
@@ -145,7 +160,6 @@ def _install(directory: str, request: dict, emit) -> int:
     if held is None:
         return fail('another compaction of this session is already running')
     cancel = threading.Event()
-    _quietly(store.note_attempt, request.get('attempt'))  # the harness's number for it: see Store.mark_failed
 
     def stop(signum, frame):
         cancel.set()
@@ -176,7 +190,7 @@ def _install(directory: str, request: dict, emit) -> int:
     emit({'event': 'result', 'path': str(path), 'install_id': install_id, 'count': payload.get('count'), 'stats': stats})
     _quietly(store.log, f'compaction rendered {payload.get("count")} rows: {stats["tokens_before"]} -> '
                         f'{stats["tokens_after"]} estimated tokens over {stats["turns"]} turns')
-    _quietly(store.set_compact_failed, False)
+    _outcome(store, attempt, False)  # unless a newer attempt started meanwhile (its outcome stands)
     try:
         status(agent, emit=lambda event: None)
     except Exception:  # the compaction is done; the status line is best effort

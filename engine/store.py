@@ -429,6 +429,17 @@ class Store:
             status['compact_failed'] = True
             return True
 
+    def clear_failed(self, attempt: int) -> bool:
+        """A compaction attempt that worked: no "/compact failed", unless a newer attempt has started since (its
+        outcome stands, failed or not); False when it was older."""
+        with self._status() as status:
+            latest = status.get('attempt')
+            if isinstance(latest, int) and attempt < latest:
+                return False
+            status['attempt'] = attempt
+            status['compact_failed'] = False
+            return True
+
     def set_failure(self, turn_id: str, reason: str | None):
         with self._status() as status:
             failures = status.setdefault('failures', {})

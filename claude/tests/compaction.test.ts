@@ -148,6 +148,23 @@ describe('session.compact', () => {
     expect(w.toasts).toEqual([])
   })
 
+  test('a failure only the hook sees is a failed /compact on the status line; a compaction that worked is not', async ($, on) => {
+    // mv2-lead-II: a hook out of time toasted the failure, but its stopped helper recorded a cancel, so the status
+    // line never said "/compact failed". Every failure the hook answers now records it through the status refresh.
+    const crashed = world(on, [], { exit: 3, stderr: 'Traceback: something broke' })
+    const result = await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(result).toEqual({ skip: 'mv2 compaction: the compaction process stopped (exit 3): Traceback: something broke' })
+    await crashed.clock.settle()
+    expect(statusRuns(crashed.runs).map((run) => run.slice(6))).toEqual([['--agent-dir', '/agent', '--compact-failed']])
+  })
+
+  test('a compaction that worked refreshes the status without marking it failed', async ($, on) => {
+    const w = world(on, success)
+    await $.session.compact({ trigger: 'manual', messages: offered })
+    await w.clock.settle()
+    expect(statusRuns(w.runs).map((run) => run.slice(6))).toEqual([['--agent-dir', '/agent']])
+  })
+
   test('Claude\'s own compaction once tree compaction is off clears "/compact failed"', async ($, on) => {
     const w = world(on, [{ event: 'unavailable', message: 'compaction is off for the claude harness in this universe' }])
     await $.session.compact({ trigger: 'manual', messages: offered })

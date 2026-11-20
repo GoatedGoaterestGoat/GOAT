@@ -593,6 +593,9 @@ def main(argv=None) -> int:
                                              'turn ended')
     parser.add_argument('--compacted', action='store_true',
                         help="status: the harness's own compaction just succeeded, so no /compact has failed since")
+    parser.add_argument('--compact-failed', action='store_true',
+                        help='status: the harness saw this compaction fail (its hook ran out of time, its helper '
+                             'stopped), which the helper may not have recorded')
     args = parser.parse_args(argv)
     if args.action == 'guard':
         return guard(sys.stdin.read())
@@ -615,7 +618,10 @@ def main(argv=None) -> int:
             agent = _agent(args.agent_dir)
             if args.compacted:  # the harness's own compaction just succeeded (tree compaction is off for it)
                 _quietly(agent.store.set_compact_failed, False)
-            status(agent, marker=args.turn_ended, compact_failed=False if args.compacted else None)
+            elif args.compact_failed:  # a failure only the harness saw: the helper was stopped as a cancel
+                _quietly(agent.store.set_compact_failed, True)
+            status(agent, marker=args.turn_ended,
+                   compact_failed=False if args.compacted else True if args.compact_failed else None)
             return 0
         if args.action == 'settle':
             return settle(args.agent_dir, args.turn_ended)

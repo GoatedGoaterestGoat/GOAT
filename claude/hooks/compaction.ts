@@ -113,12 +113,13 @@ async function config($: EngineInterface) {
 }
 
 // `compacted`: Claude's own compaction just succeeded (tree compaction is off for the session), so no /compact has
-// failed since.
-async function refresh($: EngineInterface, compacted = false) {
+// failed since; `failed`: this compaction failed, whether or not its helper could record it.
+async function refresh($: EngineInterface, outcome?: "compacted" | "failed") {
   const { enabled, python, directory, env } = await config($)
   if (!enabled || !python || !directory) return
+  const mark = outcome === "compacted" ? ["--compacted"] : outcome === "failed" ? ["--compact-failed"] : []
   const result = await $.process.run(
-    [python, ...HELPER, "status", "--agent-dir", directory, ...(compacted ? ["--compacted"] : [])],
+    [python, ...HELPER, "status", "--agent-dir", directory, ...mark],
     { timeoutMs: 15000, ...env })
   if (result.exitCode === 0) readStatus(result.stdout)
   else if (refused(result.exitCode, result.stdout)) await clearItem($, directory)
@@ -212,6 +213,11 @@ export function stopped(next: { readonly signal?: { readonly aborted: boolean };
   return budget !== undefined && budget.ms > 0 && budget.remainingMs <= 0 ? "out of time" : "abandoned"
 }
 
+// The answers failed() gave: the status refresh after them records a failed /compact. The helper records its own
+// failures; this covers the ones only the hook sees (it ran out of time, its helper stopped or answered wrongly),
+// where the stopped helper records a cancel.
+const failures = new WeakSet<object>()
+
 async function failed($: EngineInterface, trigger: string, reason: string): Promise<SessionCompactResult> {
   const text = reason.startsWith("mv2 compaction") ? reason : `mv2 compaction: ${reason}`
   const now = await $.clock.now()
@@ -221,7 +227,9 @@ async function failed($: EngineInterface, trigger: string, reason: string): Prom
     lastFailure.text = text
     lastFailure.at = now
   }
-  return { skip: text }
+  const answer = { skip: text }
+  failures.add(answer)
+  return answer
 }
 
 async function install($: EngineInterface, trigger: string, instructions: string | undefined,
@@ -383,7 +391,8 @@ export function registerCompaction(on: On) {
       showProgress($, undefined)
     }
     if (answer !== NATIVE) {
-      $.clock.after(0, () => { refresh($).catch(() => undefined) })
+      const outcome = failures.has(answer) ? "failed" : undefined
+      $.clock.after(0, () => { refresh($, outcome).catch(() => undefined) })
       return answer
     }
     let compacted = false
@@ -392,10 +401,11 @@ export function registerCompaction(on: On) {
       compacted = result !== undefined && "messages" in result
       return result
     } finally {
-      $.clock.after(0, () => { refresh($, compacted).catch(() => undefined) })
+      $.clock.after(0, () => { refresh($, compacted ? "compacted" : undefined).catch(() => undefined) })
     }
   }).catch(($, e, next) => {
     if (next.called) return undefined
+    $.clock.after(0, () => { refresh($, "failed").catch(() => undefined) })  // its helper was stopped as a cancel
     return { skip: `mv2 compaction: ${next.error.kind === "timeout" ? "the hook ran out of time" : next.error.message ?? "failed"}` }
   })
 

@@ -2015,6 +2015,11 @@ class InstallTest(Fixture):
             self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir), '--compacted']), 0)
         self.assertNotIn('/compact failed', item.read_text())
         self.assertFalse(Store(self.agent_dir).status().get('compact_failed'))
+        # The hook saw a failure the helper didn't record (it ran out of time; its stopped helper recorded a cancel).
+        with patch('sys.stdout', new=io.StringIO()):
+            self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir), '--compact-failed']), 0)
+        self.assertIn('/compact failed', item.read_text())
+        self.assertTrue(Store(self.agent_dir).status().get('compact_failed'))
 
 
 if __name__ == '__main__':

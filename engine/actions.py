@@ -239,7 +239,7 @@ def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=ti
             break
         sleep(SETTLE_POLL)
     building = agent.settings.builder.background and agent.store.worker_holder() is None
-    if not status(agent, emit=lambda event: None, building=building, marker=marker, only_for=marker):
+    if not status(agent, emit=lambda event: None, building=building, marker=marker, only_for=marker, patient=True):
         return 0  # a newer turn end's settle publishes, and builds, instead
     return worker(directory) if agent.settings.builder.background else 0
 
@@ -366,7 +366,8 @@ def _item(agent) -> str:
         return ''
 
 
-def status(agent, emit=None, building=False, marker=None, only_for=None, compact_failed=None, cached=False) -> int:
+def status(agent, emit=None, building=False, marker=None, only_for=None, compact_failed=None, cached=False,
+           patient=False) -> int:
     """One JSON line on where the agent's compaction stands, written to its status-line item too.
 
     With compaction on: `trees`, `turns` and `missing` as counts() says ("trees
@@ -386,7 +387,10 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     without reading the conversation, and without the publishing lock, which a full
     status holds while it reads; so it writes no status-line item, except to clear
     it while compaction is off (that needs no counts). The turn end's `settle`
-    writes the item from the conversation once the turn is stored.
+    writes the item from the conversation once the turn is stored. `patient`: wait
+    out a moment's refusal to read the conversation (settle, the worker); else it
+    reads once (a refresh someone waits on), and a conversation that can't be read
+    keeps the last counts learned on the status line, with the `problem`.
     """
     emit = emit or json_lines()
     store = agent.store
@@ -416,11 +420,17 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
                  'failed': len(store.status().get('failures', {}))}
         if agent.settings.enabled:
             try:
-                facts.update(counts(agent, marker))
+                facts.update(counts(agent, marker, patient))
+                learned = True
             except (OSError, ValueError, KeyError) as error:
-                facts['problem'] = str(error)
+                facts['problem'], learned = str(error), False
+                try:  # the last counts learned, as the turn-end call shows: never an empty item for a busy moment
+                    stored = store.status().get('counts') or {}
+                    facts.update({key: stored[key] for key in ('trees', 'turns', 'missing') if key in stored})
+                except (OSError, ValueError):
+                    pass
         show(agent, facts, compact_failed)
-        if 'turns' in facts:
+        if 'turns' in facts and learned:
             try:
                 store.set_counts({key: facts[key] for key in ('trees', 'turns', 'missing')})
             except (OSError, ValueError):  # what the settings screen shows; best effort
@@ -432,14 +442,14 @@ def status(agent, emit=None, building=False, marker=None, only_for=None, compact
     return True
 
 
-def counts(agent, marker=None) -> dict:
+def counts(agent, marker=None, patient=False) -> dict:
     """What "trees N/M" means everywhere (status line, mv2 compaction, the settings screen): `turns` the completed
     turns (ended by `marker`, else the last recorded turn end, and stored in full; a turn in progress never counts),
     `trees` those of them with their tree (a turn of one leaf is its own tree, one with none needs none), and
     `missing` the trees a compaction now would still build."""
     store = agent.store
     schedule, _ = agent.schedule()
-    turns = conversation(agent.source.turns())
+    turns = conversation(agent.source.turns(patient=patient))
     rows = plan(turns, schedule, store, ended_count(agent.source, turns, marker or store.turn_end()))
     ended = {turn.id for turn in agent.source.completed(turns, marker or store.turn_end())}
     completed = [row for row in rows if row['turn'] in ended]
@@ -507,7 +517,7 @@ def worker(directory: str) -> int:
     # rather than at the harness's next status refresh.
     if built:
         try:
-            status(agent, emit=lambda event: None)
+            status(agent, emit=lambda event: None, patient=True)
         except (OSError, ValueError, KeyError, CompactionError):  # the status line is best effort
             pass
     return 0

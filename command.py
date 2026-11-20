@@ -314,10 +314,10 @@ def agent_view(root=None, *, agent, scheduler=SAVED, preview=True):
     failed = status.get('failures', {})
     if not preview:
         # Numbering failed turns needs the turns; read them only when some failed.
-        result['failures'] = _failures(failed, conversation(target.source.turns()) if failed else [])
+        result['failures'] = _failures(failed, conversation(target.source.turns(patient=False)) if failed else [])
         return result
     schedule = target.effective(trying)
-    every = target.source.turns()
+    every = target.source.turns(patient=False)
     turns = conversation(every)
     result['failures'] = _failures(failed, turns)
     estimate = estimated(turns, schedule, store, ended_count(target.source, every, store.turn_end()))

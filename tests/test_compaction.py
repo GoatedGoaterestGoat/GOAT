@@ -71,7 +71,7 @@ class FakeSource:
     def session_id(self):
         return None
 
-    def turns(self, live=None):
+    def turns(self, live=None, patient=True):
         return [Turn(t.id, t.prompt, list(t.leaves), dropped=t.dropped, omitted=t.omitted) for t in self._turns]
 
     def verify(self, offered):
@@ -1022,7 +1022,7 @@ class EntryPointTest(AgentTest):
         entered, release = threading.Event(), threading.Event()
 
         class Slow(FakeSource):  # a full status's read, until released
-            def turns(self, live=None):
+            def turns(self, live=None, patient=True):
                 entered.set()
                 release.wait(10)
                 return super().turns(live)
@@ -1034,7 +1034,7 @@ class EntryPointTest(AgentTest):
             full.start()
             self.assertTrue(entered.wait(5))
             events = Events()
-            source.turns = lambda live=None: self.fail('the turn-end call read the conversation')
+            source.turns = lambda live=None, patient=True: self.fail('the turn-end call read the conversation')
             try:
                 done = threading.Thread(target=entry.background, args=(str(self.directory), '2', events))
                 done.start()
@@ -1054,7 +1054,7 @@ class EntryPointTest(AgentTest):
         entered, release = threading.Event(), threading.Event()
 
         class Slow(FakeSource):  # a full status's read, until released
-            def turns(self, live=None):
+            def turns(self, live=None, patient=True):
                 entered.set()
                 release.wait(10)
                 return super().turns(live)
@@ -1085,7 +1085,7 @@ class EntryPointTest(AgentTest):
         entered, release = threading.Event(), threading.Event()
 
         class Slow(FakeSource):  # a full status's read, until released
-            def turns(self, live=None):
+            def turns(self, live=None, patient=True):
                 entered.set()
                 release.wait(10)
                 return super().turns(live)
@@ -1178,7 +1178,7 @@ class EntryPointTest(AgentTest):
         source = FakeSource([turn('t0', 3), turn('t1', 3)])
         Store(self.directory).mark_turn_end('all')
         switches.set_enabled(self.root, 'compaction', False)
-        source.turns = lambda live=None: self.fail('read the conversation while compaction is off')
+        source.turns = lambda live=None, patient=True: self.fail('read the conversation while compaction is off')
         with self.patched(source), patch('sys.stderr', new=io.StringIO()) as err:
             self.assertEqual(entry.settle(str(self.directory), 'all', sleep=lambda seconds: None), 0)
             self.assertEqual(entry.worker(str(self.directory)), 0)

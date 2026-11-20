@@ -668,8 +668,9 @@ class MergeTest(Fixture):
     def test_a_read_mv2_refuses_for_a_moment_is_tried_again_and_a_lasting_refusal_fails_at_once(self):
         """Found live: mv2 refuses a transcript read while any agent's session record is being written (its reader
         never waits for that lock) and says so (TranscriptUnavailable.retry); GOAT failed idle and automatic
-        compactions on that first refusal. A refusal mv2 calls temporary is read again for a few seconds; one it
-        doesn't, or one that outlasts them, fails with mv2's reason."""
+        compactions on that first refusal. A refusal mv2 calls temporary is read again for up to 60 s by a patient
+        read; one it doesn't, one that outlasts that, or any for a one-shot read (a status refresh) fails with mv2's
+        reason, and a cancel stops the waiting at once."""
         from multiverse.plugins import api
         r = Rows()
         r.user('Task', 'p1')
@@ -678,11 +679,13 @@ class MergeTest(Fixture):
         module = compaction('sources.claude')
         busy = lambda: api.TranscriptUnavailable('Native conversation ownership is updating; retry shortly', retry=True)
         lasting = lambda: api.TranscriptUnavailable('Native session records cannot be read reliably', retry=False)
-        for name, call, refusals, error in (
-                ('turn list busy once', 'transcript_turns', [busy()], None),
-                ('rows busy twice', 'transcript_rows', [busy(), busy()], None),
-                ('busy throughout', 'transcript_turns', [busy()] * 1000, 'updating; retry shortly'),
-                ('lasting refusal', 'transcript_turns', [lasting()], 'cannot be read reliably')):
+        for name, call, refusals, patient, cancel, error in (
+                ('turn list busy once', 'transcript_turns', [busy()], True, False, None),
+                ('rows busy twice', 'transcript_rows', [busy(), busy()], True, False, None),
+                ('busy throughout', 'transcript_turns', [busy()] * 1000, True, False, 'updating; retry shortly'),
+                ('lasting refusal', 'transcript_turns', [lasting()], True, False, 'cannot be read reliably'),
+                ('one-shot read', 'transcript_turns', [busy()], False, False, 'updating; retry shortly'),
+                ('cancelled while waiting', 'transcript_turns', [busy()] * 1000, True, True, 'cancelled')):
             with self.subTest(name):
                 source = self.source()
                 real, left, clock, waits = getattr(source.agent, call), list(refusals), [0.0], []
@@ -692,24 +695,73 @@ class MergeTest(Fixture):
                         raise left.pop(0)
                     return real(*args, **options)
 
-                def sleep(seconds):
+                def wait(event, seconds):
                     waits.append(seconds)
                     clock[0] += seconds
+                    if cancel and len(waits) == 2:
+                        source.cancel()  # as install's Ctrl-C handler does
+                    return event.is_set()
                 with patch.object(source.agent, call, side_effect=read), \
-                        patch.object(module, '_sleep', side_effect=sleep, create=True), \
+                        patch.object(module, '_wait', side_effect=wait, create=True), \
                         patch.object(module, '_clock', side_effect=lambda: clock[0], create=True):
                     if error is None:
                         self.assertIn('Task', json.dumps([t.prompt.content for t in source.turns()]))
                         self.assertEqual(len(waits), len(refusals))
+                        continue
+                    with self.assertRaises(Exception) as caught:
+                        source.turns(patient=patient)
+                    self.assertIn(error, str(caught.exception))
+                    if cancel:
+                        self.assertIsInstance(caught.exception, compaction('engine.build').Cancelled)
+                        self.assertEqual(len(waits), 2)  # stopped at the cancel, not at the deadline
+                    elif name == 'busy throughout':
+                        self.assertIsInstance(caught.exception, TranscriptError)
+                        self.assertLessEqual(sum(waits), module.BUSY_SECONDS)
+                        self.assertGreater(sum(waits), 1)
                     else:
-                        with self.assertRaises(TranscriptError) as caught:
-                            source.turns()
-                        self.assertIn(error, str(caught.exception))
-                        if name == 'lasting refusal':
-                            self.assertEqual(waits, [])  # nothing to wait for
-                        else:
-                            self.assertLessEqual(sum(waits), module.BUSY_SECONDS)
-                            self.assertGreater(sum(waits), 1)
+                        self.assertIsInstance(caught.exception, TranscriptError)
+                        self.assertEqual(waits, [])  # nothing to wait for
+
+    def test_a_compaction_waits_out_a_busy_moment_once_and_a_cancel_ends_the_wait(self):
+        """The reviewer's probes: a compaction refused throughout waited its 60 s, then its failure's status refresh
+        waited 60 s more before Claude's hook got an answer; and a cancel (install's Ctrl-C handler) didn't stop the
+        waiting, so it ended "busy", not cancelled. The refresh reads once and keeps the last counts on the status
+        line, with "/compact failed"."""
+        from multiverse.plugins import api
+        from contextlib import contextmanager
+        import signal
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        module = compaction('sources.claude')
+        Store(self.agent_dir).set_counts({'trees': 4, 'turns': 5, 'missing': 1})
+        item = self.agent_dir / 'status-items' / 'compaction.txt'
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                clock, events, stop = [0.0], [], []
+
+                @contextmanager
+                def signals(handler):
+                    stop.append(handler)
+                    yield
+
+                def wait(event, seconds):
+                    clock[0] += seconds
+                    if cancel and stop:
+                        stop.pop()(signal.SIGINT, None)
+                    return event.is_set()
+                busy = api.TranscriptUnavailable('Native conversation ownership is updating; retry shortly', retry=True)
+                with patch.object(api.Agent, 'transcript_turns', side_effect=busy), \
+                        patch.object(module, '_wait', side_effect=wait, create=True), \
+                        patch.object(module, '_clock', side_effect=lambda: clock[0], create=True), \
+                        patch.object(entry, '_signals', side_effect=signals):
+                    code = entry.install(str(self.agent_dir), {'trigger': 'manual'}, events.append)
+                self.assertEqual(code, 1)
+                if cancel:
+                    self.assertEqual(events[-1]['message'], 'cancelled')
+                    self.assertLess(clock[0], 3)
+                else:
+                    self.assertIn('updating; retry shortly', events[-1]['message'])
+                    self.assertLessEqual(clock[0], module.BUSY_SECONDS)  # one wait, not one per read
+                self.assertEqual(item.read_text(), 'trees 4/5 · /compact failed\n')
 
     def test_a_response_of_parallel_tool_calls_merges_as_claude_replays_it(self):
         """COMPACTION-9: Claude stores one response of parallel calls as one row per call, their results interleaved as

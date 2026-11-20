@@ -495,9 +495,13 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   A refusal mv2 calls temporary is different: its reader never waits while
   any agent's session record is being written ("Native conversation
   ownership is updating; retry shortly"), and with many agents at work that
-  happens often. GOAT reads again, waiting a little longer each time (up to
-  2 s between tries), for up to 60 s, and fails with the reason only if mv2
-  still refuses then. The background builder's reads do the same.
+  happens often. A compaction (`/compact`, automatic or idle), the background
+  builder and `mv2 compaction AGENT` read again, waiting a little longer each
+  time (up to 2 s between tries), for up to 60 s, and fail with the reason
+  only if mv2 still refuses then; a cancelled compaction stops waiting at once.
+  A status refresh (after a compaction, or the hook's own) and the dashboard's
+  compaction screen read once instead, and a refused refresh keeps the last
+  counts on the status line.
 
 ### Limits
 

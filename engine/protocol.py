@@ -83,8 +83,13 @@ class CompactionSource(Protocol):
     def session_id(self) -> str | None:
         """The harness's id for the session this source reads (Claude: mv2's recorded session id), or None."""
 
-    def turns(self, live: Any = None) -> list[Turn]:
+    def turns(self, live: Any = None, patient: bool = True) -> list[Turn]:
         """The whole conversation, oldest turn first, as it was before any compaction.
+
+        `patient`: when the harness refuses the read only for a moment, wait it out
+        for a while (a compaction, the background builder); False reads once and
+        fails at once, for a best-effort read that someone waits on under a limit
+        (a status refresh, a screen).
 
         `live`, when given, is what the harness's install trigger passed in about
         the session as it is live (see verify): the conversation is then the one

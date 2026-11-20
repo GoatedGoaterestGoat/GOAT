@@ -23,6 +23,7 @@ import time
 
 from multiverse.plugins import api
 
+from ...engine.build import Cancelled
 from ...engine.pipeline import CompactionError, Uncovered
 from ...engine.protocol import MergeError
 from ...engine.store import Store, ensure
@@ -52,7 +53,12 @@ READS = 3
 # compaction can wait, so GOAT is patient.
 BUSY_SECONDS = 60.0
 BUSY_FIRST_WAIT, BUSY_LONGEST_WAIT = 0.1, 2.0
-_sleep, _clock = time.sleep, time.monotonic
+_clock = time.monotonic
+
+
+def _wait(event, seconds) -> bool:
+    """Wait between tries; True when the compaction was cancelled meanwhile."""
+    return event.wait(seconds)
 
 # Claude's builder settings where the settings file gives none. Sonnet 5.5 builds;
 # Sonnet 4.6 (which refused nothing in testing but builds nearly flat trees)
@@ -151,6 +157,7 @@ class ClaudeCompaction:
         self._runs: set[threading.Event] = set()  # each running merge's cancel event
         self._lock = threading.Lock()
         self._cancelled = False
+        self._stop = threading.Event()  # cancel(): a read waiting out a busy moment stops at once
         self._images = None
         self._noted: set = set()  # (model, effort) pairs build.log has said run without the effort
 
@@ -204,6 +211,7 @@ class ClaudeCompaction:
                 self._runs.discard(event)
 
     def cancel(self):
+        self._stop.set()
         with self._lock:
             self._cancelled = True
             for event in self._runs:
@@ -219,7 +227,7 @@ class ClaudeCompaction:
     def session_id(self):
         return self.session.native_id
 
-    def _read(self, tip):
+    def _read(self, tip, patient=True):
         """mv2's turns and history rows (api.Turn, api.Row with bodies) from `tip`, and the history page that gave the
         rows (its tip, gap and summary). Turns and rows are two reads, each in pages, and Claude may store rows
         meanwhile, its own compaction included, and without a requested tip the newest row moves with every append.
@@ -260,21 +268,23 @@ class ClaudeCompaction:
             except api.TranscriptUnavailable as error:
                 # mv2 says when trying again soon may work; anything else stays until something is fixed
                 now = _clock()
-                deadline = now + BUSY_SECONDS if deadline is None else deadline
+                deadline = now + (BUSY_SECONDS if patient else 0) if deadline is None else deadline
                 if not getattr(error, 'retry', False) or now >= deadline:
                     raise TranscriptError(f"Claude's transcript can't be read: {error}") from None
-                _sleep(min(wait, deadline - now))
+                if _wait(self._stop, min(wait, deadline - now)):
+                    raise Cancelled('cancelled') from None
                 wait = min(wait * 2, BUSY_LONGEST_WAIT)
                 continue
             if changed >= READS:
                 raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
 
-    def turns(self, live=None):
+    def turns(self, live=None, patient=True):
         """The conversation's turns from mv2's history read: from the live session's newest message (the last
-        handle session.compact offers) when given, else from the newest row."""
+        handle session.compact offers) when given, else from the newest row. `patient`: a read mv2 refuses for
+        a moment is tried again for up to BUSY_SECONDS (else it fails at once); cancel() stops the waiting."""
         handles = [entry.get('handle') for entry in live or [] if isinstance(entry, dict) and entry.get('handle')]
         tip = handles[-1] if handles else None
-        page, found, rows = self._read(tip)
+        page, found, rows = self._read(tip, patient)
         unreadable = [row.ref for row in rows if row.data is None and row.label not in ('meta', 'compaction')]
         if unreadable:  # mv2 leaves out a body over 16 MiB: the turn it belongs to can't be told whole
             raise TranscriptError(f"Claude's transcript has a row too large to read ({unreadable[0]}), so its turn "

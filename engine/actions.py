@@ -674,9 +674,11 @@ def main(argv=None) -> int:
             agent = _agent(args.agent_dir)
             if args.compacted:  # the harness's own compaction just succeeded (tree compaction is off for it)
                 _quietly(agent.store.set_compact_failed, False)
-            elif args.compact_failed is not None:  # a failure only the harness saw, unless a newer attempt started
-                _quietly(agent.store.mark_failed, args.compact_failed)
-            status(agent, marker=args.turn_ended)  # what the item shows is read under its lock, never captured
+            shown = None  # what the item shows is read under its lock, never captured
+            if args.compact_failed is not None:  # a failure only the harness saw, unless a newer attempt started;
+                outcome = _outcome(agent.store, args.compact_failed, True)  # one that can't be stored still shows
+                shown = _shown_failed(agent.store, args.compact_failed, outcome)
+            status(agent, marker=args.turn_ended, compact_failed=shown)
             return 0
         if args.action == 'settle':
             return settle(args.agent_dir, args.turn_ended)

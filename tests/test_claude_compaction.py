@@ -2105,6 +2105,19 @@ class InstallTest(Fixture):
                                              '--compact-failed', str(attempt)]), 0)
             self.assertEqual(('/compact failed' in item.read_text(), store.status().get('compact_failed')),
                              (failed, failed), attempt)
+        # qa-compaction: with the agent's compaction folder read-only the mark can't be stored, and the line kept no
+        # failure; it shows it anyway, unless a newer attempt is on record when the item is written.
+        store.clear_failed(11)
+        real_mark = Store.mark_failed
+
+        def unwritable(instance, attempt):
+            raise OSError('stand-in: the compaction folder is read-only')
+        for attempt, shown in ((10, False), (12, True)):
+            with patch('sys.stdout', new=io.StringIO()), patch.object(Store, 'mark_failed', new=unwritable):
+                self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir),
+                                             '--compact-failed', str(attempt)]), 0)
+            self.assertEqual('/compact failed' in item.read_text(), shown, attempt)
+        self.assertIs(Store.mark_failed, real_mark)
 
 
 if __name__ == '__main__':

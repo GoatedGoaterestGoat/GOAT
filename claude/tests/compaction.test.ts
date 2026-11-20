@@ -5,7 +5,7 @@
 // it runs, and the status line, notices and toasts it shows.
 import type { On, SessionMessage } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { oneOff, parseStatus, refused } from '../hooks/compaction'
+import { interrupted, oneOff, parseStatus, refused } from '../hooks/compaction'
 
 type Spawned = { argv: readonly string[]; input?: string; env?: Record<string, string> }
 
@@ -388,5 +388,16 @@ describe('the helpers run the mv2 that launched the agent', () => {
     expect(w.spawned[0]?.env).toBeUndefined()
     expect(w.runEnvs.length).toBeGreaterThan(0)
     for (const env of w.runEnvs) expect(env).toBeUndefined()
+  })
+})
+
+describe('an interrupted compaction', () => {
+  test('is a cancel the person chose only when the dispatch was interrupted', () => {
+    // qa-compaction: an Esc during a compaction showed "unexpected error: ... aborted" and "/compact failed".
+    const stop = new AbortController()
+    expect(interrupted(stop.signal)).toBe(false)
+    expect(interrupted(undefined)).toBe(false)
+    stop.abort()
+    expect(interrupted(stop.signal)).toBe(true)
   })
 })

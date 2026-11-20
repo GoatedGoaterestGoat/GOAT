@@ -731,7 +731,8 @@ class MergeTest(Fixture):
         """The reviewer's probes: a compaction refused throughout waited its 60 s, then its failure's status refresh
         waited 60 s more before Claude's hook got an answer; and a cancel (install's Ctrl-C handler) didn't stop the
         waiting, so it ended "busy", not cancelled. The refresh reads once and keeps the last counts on the status
-        line, with "/compact failed"."""
+        line, with "/compact failed" after a failure and without it after a cancel (qa-compaction: an Esc showed
+        "/compact failed")."""
         from multiverse.plugins import api
         from contextlib import contextmanager
         import signal
@@ -741,6 +742,7 @@ class MergeTest(Fixture):
         item = self.agent_dir / 'status-items' / 'compaction.txt'
         for cancel in (False, True):
             with self.subTest(cancel=cancel):
+                Store(self.agent_dir).set_compact_failed(False)
                 clock, events, stop = [0.0], [], []
 
                 @contextmanager
@@ -766,7 +768,8 @@ class MergeTest(Fixture):
                 else:
                     self.assertIn('updating; retry shortly', events[-1]['message'])
                     self.assertLessEqual(clock[0], module.BUSY_SECONDS)  # one wait, not one per read
-                self.assertEqual(item.read_text(), 'trees 4/5 · /compact failed\n')
+                # A cancel the person chose is no failed /compact; a refused read is.
+                self.assertEqual(item.read_text(), 'trees 4/5\n' if cancel else 'trees 4/5 · /compact failed\n')
 
     def test_a_refresh_someone_waits_on_never_waits_for_a_status_waiting_out_a_busy_transcript(self):
         """The reviewer's recheck: a patient status (settle, the worker) holds the publishing lock while it waits out

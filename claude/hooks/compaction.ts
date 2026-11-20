@@ -201,6 +201,12 @@ export function oneOff(stats: Record<string, unknown>): string {
 const lastFailure: { text?: string; at: number } = { at: 0 }
 const REPEAT_MS = 10 * 60 * 1000
 
+// The person interrupted the compaction (Esc), so its dispatch's signal aborted and the helper it spawned was
+// stopped: a cancel they chose, never "unexpected error" nor a failed /compact.
+export function interrupted(signal: { readonly aborted: boolean } | undefined): boolean {
+  return signal?.aborted === true
+}
+
 async function failed($: EngineInterface, trigger: string, reason: string): Promise<SessionCompactResult> {
   const text = reason.startsWith("mv2 compaction") ? reason : `mv2 compaction: ${reason}`
   const now = await $.clock.now()
@@ -357,7 +363,12 @@ export function registerCompaction(on: On) {
     try {
       answer = await install($, e.trigger, e.instructions, e.messages)
     } catch (error) {
-      answer = await failed($, e.trigger, `unexpected error: ${error instanceof Error ? error.message : String(error)}`)
+      if (interrupted(next.signal)) {
+        $.ui.log("mv2 compaction: cancelled")
+        answer = { skip: "mv2 compaction: cancelled" }
+      } else {
+        answer = await failed($, e.trigger, `unexpected error: ${error instanceof Error ? error.message : String(error)}`)
+      }
     } finally {
       showProgress($, undefined)
     }

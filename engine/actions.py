@@ -157,8 +157,11 @@ def _install(directory: str, request: dict, emit) -> int:
             payload, stats = compact(agent, request.get('offered'), reporter, cancel, changes,
                                      session=request.get('session'))
             install_id, path = store.save_install({**payload, 'stats': stats, 'trigger': request.get('trigger')})
-        except Cancelled:
-            return fail('cancelled')
+        except Cancelled:  # the person stopped it: no failed /compact, and one that failed before still shows
+            emit({'event': 'failed', 'message': 'cancelled'})
+            _quietly(store.log, 'compaction cancelled')
+            _quietly(status, agent, lambda event: None)
+            return 1
         except CompactionError as error:  # Uncovered among them: never handed to the harness's own compaction
             return fail(str(error))
         except Exception as error:  # report everything; the harness must never fall back silently

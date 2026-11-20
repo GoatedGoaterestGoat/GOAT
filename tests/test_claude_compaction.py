@@ -2118,6 +2118,14 @@ class InstallTest(Fixture):
                                              '--compact-failed', str(attempt)]), 0)
             self.assertEqual('/compact failed' in item.read_text(), shown, attempt)
         self.assertIs(Store.mark_failed, real_mark)
+        # The reviewer: Claude's own compaction's clear (--compacted) was unconditional, so an older one landing after
+        # a newer failure removed it; it carries its attempt now.
+        store.mark_failed(13)
+        for attempt, failed in ((12, True), (14, False)):
+            with patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(entry.main(['status', '--agent-dir', str(self.agent_dir), '--compacted', str(attempt)]), 0)
+            self.assertEqual(('/compact failed' in item.read_text(), store.status().get('compact_failed')),
+                             (failed, failed), attempt)
 
 
 if __name__ == '__main__':

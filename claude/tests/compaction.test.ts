@@ -187,8 +187,10 @@ describe('session.compact', () => {
     await $.session.compact({ trigger: 'manual', messages: offered })
     expect(w.core).toEqual(['manual'])
     await w.clock.settle()
-    expect(w.runs.filter((run) => run[5] === 'status')).toEqual(
-      [['/python', '-m', 'multiverse.plugins', 'run', 'compaction', 'status', '--agent-dir', '/agent', '--compacted']])
+    const attempt = JSON.parse(w.spawned[0]?.input ?? '{}').attempt  // its own attempt (the reviewer: a bare clear
+    expect(w.runs.filter((run) => run[5] === 'status')).toEqual(     // could undo a newer failure)
+      [['/python', '-m', 'multiverse.plugins', 'run', 'compaction', 'status', '--agent-dir', '/agent', '--compacted',
+        String(attempt)]])
   })
 
   test('the plugin turned off while the agent runs: this /compact is Claude\'s, at once and with one notice', async ($, on) => {

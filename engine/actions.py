@@ -646,8 +646,9 @@ def main(argv=None) -> int:
     parser.add_argument('--agent-dir', default=os.environ.get('MV2_AGENT_DIR'))
     parser.add_argument('--turn-ended', help="background, settle, status: the harness's marker for where the finished "
                                              'turn ended')
-    parser.add_argument('--compacted', action='store_true',
-                        help="status: the harness's own compaction just succeeded, so no /compact has failed since")
+    parser.add_argument('--compacted', nargs='?', type=int, const=-1, default=None, metavar='ATTEMPT',
+                        help="status: the harness's own compaction of ATTEMPT just succeeded, so no /compact has failed "
+                             'since, unless a newer attempt has started')
     parser.add_argument('--compact-failed', type=int, metavar='ATTEMPT',
                         help='status: the harness saw its compaction attempt ATTEMPT fail (its hook ran out of time, '
                              'its helper stopped), which the helper may not have recorded; ignored once a newer '
@@ -672,8 +673,9 @@ def main(argv=None) -> int:
             return background(args.agent_dir, args.turn_ended)
         if args.action == 'status':
             agent = _agent(args.agent_dir)
-            if args.compacted:  # the harness's own compaction just succeeded (tree compaction is off for it)
-                _quietly(agent.store.set_compact_failed, False)
+            if args.compacted is not None:  # the harness's own compaction of ATTEMPT just succeeded (tree
+                # compaction is off for it): cleared unless a newer attempt has started (bare: as before)
+                _outcome(agent.store, None if args.compacted == -1 else args.compacted, False)
             shown = None  # what the item shows is read under its lock, never captured
             if args.compact_failed is not None:  # a failure only the harness saw, unless a newer attempt started;
                 outcome = _outcome(agent.store, args.compact_failed, True)  # one that can't be stored still shows

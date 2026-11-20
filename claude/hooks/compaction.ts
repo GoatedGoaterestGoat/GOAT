@@ -114,11 +114,11 @@ async function config($: EngineInterface) {
 
 // `compacted`: Claude's own compaction just succeeded (tree compaction is off for the session), so no /compact has
 // failed since; `failed`: this compaction failed, whether or not its helper could record it.
-async function refresh($: EngineInterface, outcome?: "compacted" | { failed: number }) {
+async function refresh($: EngineInterface, outcome?: { compacted: number } | { failed: number }) {
   const { enabled, python, directory, env } = await config($)
   if (!enabled || !python || !directory) return
-  const mark = outcome === "compacted" ? ["--compacted"]
-    : outcome !== undefined ? ["--compact-failed", String(outcome.failed)] : []
+  const mark = outcome === undefined ? []
+    : "compacted" in outcome ? ["--compacted", String(outcome.compacted)] : ["--compact-failed", String(outcome.failed)]
   const result = await $.process.run(
     [python, ...HELPER, "status", "--agent-dir", directory, ...mark],
     { timeoutMs: 15000, ...env })
@@ -421,7 +421,7 @@ export function registerCompaction(on: On) {
       compacted = result !== undefined && "messages" in result
       return result
     } finally {
-      $.clock.after(0, () => { refresh($, compacted ? "compacted" : undefined).catch(() => undefined) })
+      $.clock.after(0, () => { refresh($, compacted ? { compacted: attempt } : undefined).catch(() => undefined) })
     }
   }).catch(($, e, next) => {
     if (next.called) return undefined

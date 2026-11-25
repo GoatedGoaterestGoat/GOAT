@@ -89,8 +89,8 @@ def _takes_none(harness, model):
 
 
 def effort_for(harness, model, effort):
-    """The effort a run of `model` uses: `effort`, or None for a model that takes no effort at all (on Bedrock, Vertex
-    and Foundry `sonnet` is claude-sonnet-4-5), which then builds without one, as it did when Claude ignored the
+    """The effort a run of `model` uses: `effort`, or None for a model that takes no effort at all (`sonnet` where a
+    provider serves it as claude-sonnet-4-5), which then builds without one, as it did when Claude ignored the
     flag. Raises NotTaken with mv2's reason for a model that can't be used, or an effort a model that takes efforts
     doesn't offer. harness.check's own errors (access denied, models unreadable) pass through."""
     found = harness.check(model, effort=effort)

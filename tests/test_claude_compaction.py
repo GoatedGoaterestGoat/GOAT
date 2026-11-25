@@ -1196,22 +1196,44 @@ class AdapterTest(Fixture):
         self.assertIsNone(support.state(self.root, 'claude', 'claude')[1])
 
     def test_the_default_builder_builds_on_every_claude_provider_without_an_effort_where_the_model_takes_none(self):
-        """On Bedrock, Vertex and Foundry `sonnet` is claude-sonnet-4-5, which takes no effort: checked at the default
-        effort, GOAT turned itself off there (Claude compacted alone) and the run refused the pair. Such a model builds
-        without an effort, the fallback keeps its own, and what Claude can't take there still turns GOAT off."""
+        """Where a provider's `sonnet` is a model that takes no effort (claude-sonnet-4-5 on Bedrock), checking it at the
+        default effort turned GOAT off there (Claude compacted alone) and the run refused the pair. Such a model builds
+        without an effort, one that takes efforts keeps its own, and what Claude can't take there still turns GOAT off.
+        Which model a provider serves changes with Claude Code, so what each row expects comes from mv2's table."""
+        from contextlib import contextmanager
         from dataclasses import replace
         support, providers = compaction('support'), ('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
                                                      'CLAUDE_CODE_USE_FOUNDRY')
         r, _ = conversation()
         self.write_transcript(r.rows[:12])
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        on = [(None, 'sonnet', 'medium')]  # the Anthropic API: unchanged
-        on += [(variable, 'sonnet', None) for variable in providers]
-        on += [('CLAUDE_CODE_USE_BEDROCK', 'claude-sonnet-4-6', 'medium')]  # the fallback model takes efforts
-        for variable, model, effort in on:
-            with self.subTest(provider=variable, model=model), patch.dict(os.environ, {variable: '1'} if variable else {}):
+
+        @contextmanager
+        def routed(variable):
+            """os.environ routed to one provider's variable (None: the Anthropic API), the others cleared."""
+            with patch.dict(os.environ, {variable: '1'} if variable else {}):
                 for other in set(providers) - {variable}:
                     os.environ.pop(other, None)
+                yield
+
+        def efforts(variable, model):
+            """The efforts mv2's table lists for what `model` is on that provider."""
+            with routed(variable):
+                harness = support.MV.universe(self.root).harness('claude')
+                found = harness.check(model)
+                self.assertTrue(found.ok, found.reason)
+                return next(entry.efforts for entry in harness.models().models if entry.id == found.model)
+
+        # A model that takes no effort on a provider, and one (from its alias) on the Anthropic API: today `sonnet` on
+        # Bedrock. Without one anywhere the table has no such case left, and this test needs another.
+        bare = next(((variable, alias) for alias in ('sonnet', 'haiku', 'opus') for variable in providers
+                     if not efforts(variable, alias) and 'low' in efforts(None, alias)), None)
+        self.assertIsNotNone(bare, "mv2's table has no alias that takes no effort on Bedrock, Vertex or Foundry")
+        on = [(variable, 'sonnet') for variable in (None, *providers)]  # the default builder everywhere
+        on += [('CLAUDE_CODE_USE_BEDROCK', 'claude-sonnet-4-6'), bare]  # a fallback that takes efforts; one that doesn't
+        for variable, model in dict.fromkeys(on):
+            effort = 'medium' if efforts(variable, model) else None
+            with self.subTest(provider=variable, model=model, effort=effort), routed(variable):
                 settings, problem = support.state(self.root, 'claude', 'claude')
                 self.assertIsNone(problem)
                 self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
@@ -1228,14 +1250,14 @@ class AdapterTest(Fixture):
                     self.assertEqual(argv[argv.index('--effort') + 1], effort)
                 if log.exists():
                     log.unlink()
-        # Decided for every run: each run reads the harness's routing again, so a "no effort" kept from Bedrock would
-        # replace the configured effort with the model's default once the routing is gone.
+        # Decided for every run: each run reads the harness's routing again, so a "no effort" kept from one provider
+        # would replace the configured effort with the model's default once the routing is gone.
         harness_json = self.root / 'harnesses/claude/harness.json'
         value = read(harness_json)
         source = self.source()
         turn = source.turns()[0]
-        builder = config.Builder(model='sonnet', effort='low')
-        for routing, expected in (({'CLAUDE_CODE_USE_BEDROCK': '1'}, None), ({}, 'low')):
+        builder = config.Builder(model=bare[1], effort='low')
+        for routing, expected in (({bare[0]: '1'}, None), ({}, 'low')):
             with self.subTest(routing=routing):
                 value['settings']['env'] = routing
                 write(harness_json, value)

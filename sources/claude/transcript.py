@@ -29,10 +29,12 @@ for mv2:
   the plain "/compact" prompt row Claude 2.1 also stores is recognized.
 - The mod's `/multiverse inbox` and `/multiverse send` runs are conversation
   (the inbox they read, the messages they sent): each is a turn of its own,
-  its command row the prompt and its recorded output the leaf. Bare
-  `/multiverse`, `/multiverse list` and `/multiverse <name>` only display the
-  catalog or confirm a prompt they submit, which is a turn of its own anyway:
-  they are left out like the other display-only commands.
+  its command row the prompt and its recorded output the leaf.
+  `/multiverse list` and `/multiverse <name>` only display the catalog or
+  confirm a prompt they submit, which is a turn of its own anyway: they are
+  left out like the other display-only commands. Claude Code 2.1.332 stores
+  every run as a bare `/multiverse`, without its arguments, so a bare run is
+  kept whenever its output reached the model: it may be the inbox read.
 - A response with several thinking blocks shares its thinking estimate among
   them by signature length; v1 charged each block the whole estimate.
 - v1 folded Multiverse v1's inter-agent messages into prompts; mv2 delivers
@@ -346,6 +348,15 @@ def _caveat(row) -> bool:
     return row.data is not None and _text_blob(row.data).lstrip().startswith(CAVEAT)
 
 
+def _unrecorded_run(found, outputs) -> bool:
+    """Whether a run of a command with conversation subcommands was stored without its arguments and its output
+    reached the model. Claude Code 2.1.332 stores "/multiverse inbox" as a bare /multiverse, so the inbox read
+    looks like the catalog; both reached the model, so both are kept. Output Claude marked display-only never did."""
+    name, args = found
+    return (name in CONVERSATION and not args.strip()
+            and any(not (row.data or {}).get('isDisplayOnly') for row in outputs))
+
+
 def _command_turn(turn_id, members) -> Turn:
     """A command's run. A /multiverse inbox or send run is a turn of its own, its command row the prompt and its
     recorded output the leaves. A display-only command (/compact, /context, ...), and any command Claude ran
@@ -364,16 +375,17 @@ def _command_turn(turn_id, members) -> Turn:
     found = _invocation(text) or ('', '')
     local = (first.kind.startswith('system') or any(_caveat(row) for row in members[:at])
              or (named is None and any(_caveat(row) for row in members)))
-    if not conversation_command(*found) and (display_only(*found) or local):
-        turn = Turn(turn_id, None, [])
-        named = found[0] if found[0] in SKIP_COMMANDS or found[0] not in CONVERSATION else ' '.join(part for part in found if part)
-        turn.dropped = f'the display-only command {named or "(unnamed)"}'
-        return turn
     # Its output, without caveats or another command's rows (Claude 2.1.287 stored a /compact typed next under the
     # same promptId, which mv2 then labels this command's output).
     outputs = [row for row in members[at + 1:] if row.label == 'command_output' and row.data is not None
                and not _text_blob(row.data).lstrip().startswith((CAVEAT, '<command-name>'))]
-    if not conversation_command(*found):  # typed, and maybe a prompt: read as one
+    conversation = conversation_command(*found) or _unrecorded_run(found, outputs)
+    if not conversation and (display_only(*found) or local):
+        turn = Turn(turn_id, None, [])
+        named = found[0] if found[0] in SKIP_COMMANDS or found[0] not in CONVERSATION else ' '.join(part for part in found if part)
+        turn.dropped = f'the display-only command {named or "(unnamed)"}'
+        return turn
+    if not conversation:  # typed, and maybe a prompt: read as one
         return _turn(turn_id, first, outputs)
     return Turn(turn_id, _command_leaf(first.data, text) if first.data is not None else None,
                 [_command_leaf(row.data, _text_blob(row.data)) for row in outputs])

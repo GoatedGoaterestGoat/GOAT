@@ -34,9 +34,13 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
   entirely: never summarized, never kept. The Claude mod's `/multiverse inbox`
   and `/multiverse send` runs are the exception: they carry the inbox it read
   and the messages it sent, so each is a turn of its own, the command as its
-  prompt and its recorded output as its leaf. Bare `/multiverse`, `/multiverse
-  list` and `/multiverse <name>` are left out; the prompt `<name>` submits is an
-  ordinary turn.
+  prompt and its recorded output as its leaf. `/multiverse list` and
+  `/multiverse <name>` are left out; the prompt `<name>` submits is an
+  ordinary turn. Claude Code 2.1.332 stores every `/multiverse` run without its
+  arguments, so an inbox read looks like a bare `/multiverse`: a run stored
+  without arguments is kept whenever its output reached the model, the catalog
+  a bare `/multiverse` lists included. Output Claude marks display-only is
+  never sent to the model, and stays out.
 - **No thinking.** Unlike v1, thinking is no part of compaction: it is not a
   leaf, the merge model never sees it, and it is never delivered. The size of
   a conversation before compaction includes its thinking; afterwards there is

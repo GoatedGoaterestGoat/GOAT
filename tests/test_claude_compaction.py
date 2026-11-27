@@ -356,6 +356,27 @@ class TranscriptTest(Fixture):
                 row('v', 'c', 'meta', caveat, isMeta=True)]
         self.assertIsNone(transcript.turns(rows, None, {'c': 'command'})[0].dropped)
 
+    def test_a_multiverse_run_claude_stored_without_its_subcommand_is_kept_when_the_model_saw_its_output(self):
+        """Claude Code 2.1.332 stores "/multiverse inbox" as a bare /multiverse (no arguments), and sends its output to
+        the model: dropping it as the catalog loses the messages the agent read, and the agent then denies them."""
+        r = Rows()
+        r.user('Reply with just: ok', 'p1')
+        r.assistant('m1', {'type': 'text', 'text': 'ok'}, 5)
+
+        def run(output, **stdout):  # as Claude Code 2.1.332 stores a mod command's run: the arguments are not kept
+            r.add('system', subtype='local_command', content='<command-name>/multiverse</command-name>\n'
+                  '            <command-message>multiverse</command-message>\n            <command-args></command-args>')
+            r.add('system', subtype='local_command', content=f'<local-command-stdout>{output}</local-command-stdout>',
+                  commandRun={'command': 'multiverse', 'args': '', 'plugin': 'multiverse'}, **stdout)
+        read = 'multiverse: 1 unread inbox-only message (now marked read):\n• user (2026-11-27 19:36:12 UTC): the review moved'
+        run(read)
+        run('the catalog, shown only', isDisplayOnly=True)  # Claude sent the model nothing: still left out
+        every = self.read(r.rows)
+        self.assertEqual([t.dropped for t in every], [None, None, 'the display-only command /multiverse'])
+        inbox = every[1]
+        self.assertIn('/multiverse</command-name>', inbox.prompt.content['text'])
+        self.assertEqual([leaf.content['text'] for leaf in inbox.leaves], [f'<local-command-stdout>{read}</local-command-stdout>'])
+
     def test_display_command_turns_are_dropped_and_every_other_turn_is_kept(self):
         """Which command turns are display-only (/compact, /context, /multiverse list or help, a command Claude ran
         locally) and which are conversation (inbox and send runs, a typed "/rename better" or "/compactly ..."), in
@@ -391,14 +412,12 @@ class TranscriptTest(Fixture):
         run('inbox', 'No unread inbox-only messages.')
         run('send worker hello there', 'Sent to worker as you (accepted).')
         run('list', 'commands/help: the catalog')
-        run('', 'commands/help: the catalog')
         run('help', 'Running help.')
         r.user('Explain this universe.', 'p2')  # the prompt /multiverse help submitted
         r.assistant('m2', {'type': 'text', 'text': 'It has a help command.'}, 5)
         every = self.read(r.rows)
         self.assertEqual([t.dropped for t in every if t.dropped],
-                         ['the display-only command /multiverse list', 'the display-only command /multiverse',
-                          'the display-only command /multiverse help'])
+                         ['the display-only command /multiverse list', 'the display-only command /multiverse help'])
         turns = [t for t in every if not t.dropped]
         self.assertEqual(len(turns), 4)
         inbox, send = turns[1], turns[2]

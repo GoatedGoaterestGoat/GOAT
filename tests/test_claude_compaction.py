@@ -1697,6 +1697,59 @@ class InstallTest(Fixture):
         entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append)
         self.assertEqual(len(self.calls()), 4)
 
+    def test_nothing_an_install_delivered_is_read_back_as_new_input_over_repeated_compactions(self):
+        """qa-compaction on Claude 2.1.332: an install delivers a kept /multiverse inbox run as its command and output
+        text, which mv2 reads as a command; read back as a turn, it was installed again at every compaction, so the
+        inbox read was delivered once more each time and the conversation grew."""
+        from datetime import datetime
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = Rows()
+        r.user('Task 0', 'p0')
+        r.assistant('m0', {'type': 'text', 'text': 'did task 0'}, 5)
+        command = ('<command-name>/multiverse</command-name>\n            <command-message>multiverse</command-message>\n'
+                   '            <command-args></command-args>')
+        read = '<local-command-stdout>multiverse: 1 unread inbox-only message (now marked read):\n• user: review Thursday</local-command-stdout>'
+        r.add('system', subtype='local_command', content=command)  # as Claude 2.1.332 stores a typed /multiverse inbox
+        r.add('system', subtype='local_command', content=read, commandRun={'command': 'multiverse', 'args': ''})
+        r.user('Task 1', 'p1')
+        r.assistant('m1', {'type': 'text', 'text': 'did task 1'}, 5)
+        live = list(r.rows)
+        delivered = []
+        for round in range(3):
+            self.write_transcript(r.rows)
+            offered = [{'handle': row['uuid'], 'role': row['type']} for row in live if row['type'] in ('user', 'assistant')]
+            events = []
+            code = entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append)
+            self.assertEqual(code, 0, events[-1])
+            messages = [event['message'] for event in events if event['event'] == 'message']
+            delivered.append(' '.join(message.get('text', '') for message in messages))
+            # Claude then stores the boundary, a row per delivered message, the typed /compact's own rows, all with
+            # the install's promptId; the boundary comes after the payload the install saved.
+            r.clock = max(r.clock, datetime.now(START.tzinfo))
+            r.boundary()
+            live = []
+            for index, message in enumerate(messages):
+                if message['role'] == 'user':
+                    live.append(r.user(message['text'], f'c{round}', origin=None))
+                else:
+                    live.append(r.assistant(f'c{round}-{index}', {'type': 'text', 'text': message['text']}, 0))
+            r.user('<local-command-caveat>Caveat</local-command-caveat>', f'c{round}', isMeta=True)
+            r.user('<command-name>/compact</command-name>', f'c{round}')
+            r.user('<local-command-stdout>Compacted</local-command-stdout>', f'c{round}')
+            live.append(r.user(f'Task {round + 2}', f'p{round + 2}'))
+            live.append(r.assistant(f'm{round + 2}', {'type': 'text', 'text': f'did task {round + 2}'}, 5))
+        self.write_transcript(r.rows)
+        every = self.source().turns()
+        kept = [turn for turn in every if not turn.dropped]
+        self.assertEqual([turn.prompt.content['text'][:20] for turn in kept],
+                         ['Task 0', command[:20], 'Task 1', 'Task 2', 'Task 3', 'Task 4'])
+        self.assertEqual([turn.dropped for turn in every if turn.dropped], ['the display-only command /compact'] * 3)
+        ours = {row['uuid'] for record in Store(self.agent_dir).installed() for row in record['rows']}
+        self.assertEqual(len(Store(self.agent_dir).installed()), 3)  # each install found and recorded
+        read_back = {ref for turn in every for part in [turn.prompt, *turn.leaves] if part is not None for ref in part.refs}
+        self.assertEqual(read_back & ours, set())  # nothing an install wrote is read as conversation
+        self.assertEqual([text.count('review Thursday') for text in delivered], [1, 1, 1])  # never delivered twice
+
     def tasks(self, count=4):
         r = Rows()
         for index in range(count):

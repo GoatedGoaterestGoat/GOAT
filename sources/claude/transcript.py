@@ -393,14 +393,18 @@ def _command_turn(turn_id, members) -> Turn:
                 [_command_leaf(row.data, _text_blob(row.data)) for row in outputs])
 
 
-def turns(rows, summary=None, kinds=None) -> list[Turn]:
+def turns(rows, summary=None, kinds=None, ours=frozenset()) -> list[Turn]:
     """The conversation's turns, oldest first, from mv2's history read (api.Row in history order), without the rows
     any compaction added. `summary` is RowPage.summary: Claude's own summary the history starts from because what
     came before it was never stored. It is then the only record of what came before, so it is a turn of its own,
     first, its text the prompt and kept verbatim, wherever mv2's grouping put the row: in the preamble, or in the
     /compact command turn whose run Claude's compaction answered (the history keeps that typed /compact, and a
     command takes the compaction rows written while it is the latest turn). The rows of no prompt after it are its
-    leaves. `kinds` maps mv2's turn IDs to their kind (prompt, command, preamble)."""
+    leaves. `kinds` maps mv2's turn IDs to their kind (prompt, command, preamble). `ours` are the rows our own
+    installs wrote, by their records: they are left out before turns are gathered, whatever mv2 labels them, so a
+    turn mv2 opened at one keeps only the rows that are not ours (Claude's own /compact rows, stored after them)."""
+    if ours:
+        rows = [row for row in rows if row.ref not in ours]
     head = next((row for row in rows if summary is not None and row.ref == summary), None)
     place = {id(row): position for position, row in enumerate(rows)}
     result, lead = [], []

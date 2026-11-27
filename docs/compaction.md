@@ -460,8 +460,11 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   newest message, so right after a rewind, before a new prompt, the branch
   rewound away is not read back, and labels every row. Rows labelled
   compaction (the boundary, Claude's summary, every row an install wrote) are
-  left out; each install's record (`installed.jsonl`) is still matched from
-  the rows after its boundary, for the dashboard's estimate. GOAT reads the
+  left out. Each install's record (`installed.jsonl`) is matched from the rows
+  after its boundary, and every row a record names is left out as well,
+  whatever mv2 labels it: a delivered command run reads as a command to mv2,
+  and read back as a turn it would be installed again at every compaction.
+  The records also give the dashboard's estimate. GOAT reads the
   turn list and the rows separately, in pages, and all of them are of one
   history, the one the first page read (its generation and tip), however much
   Claude stores meanwhile, its own compaction included. Only a change to the

@@ -299,9 +299,12 @@ class ClaudeCompaction:
         self.rows_by_uuid = {ref: row.data for ref, row in self.rows.items()}
         self.order = [row.ref for row in rows if row.ref]
         records = self.store.installed()
-        self._record_installs([row.data for row in rows if row.data is not None], records)
+        records += self._record_installs([row.data for row in rows if row.data is not None], records)
+        # What our installs wrote is never read back as conversation, whatever mv2 labels it: a delivered command
+        # run (<command-name>...) reads as a command to mv2, and would be installed again at every compaction.
+        ours = frozenset(entry.get('uuid') for record in records for entry in record.get('rows') or [])
         self.summary = page.summary
-        result = transcript.turns(rows, self.summary, {turn.id: turn.kind for turn in found})
+        result = transcript.turns(rows, self.summary, {turn.id: turn.kind for turn in found}, ours)
         self.ends = {turn.id: (turn.finished, _moment(turn.at)) for turn in found}
         self._rekey(result)
         return result

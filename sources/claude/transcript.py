@@ -31,10 +31,11 @@ for mv2:
   (the inbox they read, the messages they sent): each is a turn of its own,
   its command row the prompt and its recorded output the leaf.
   `/multiverse list` and `/multiverse <name>` only display the catalog or
-  confirm a prompt they submit, which is a turn of its own anyway: they are
-  left out like the other display-only commands. Claude Code 2.1.332 stores
-  every run as a bare `/multiverse`, without its arguments, so a bare run is
-  kept whenever its output reached the model: it may be the inbox read.
+  confirm a prompt they submit, which is a turn of its own anyway: where
+  Claude stores the arguments, they are left out like the other display-only
+  commands. Claude Code 2.1.332 stores every run as a bare `/multiverse`,
+  without its arguments, so a bare run is kept whenever its output reached the
+  model, whatever it ran: it may be the inbox read.
 - A response with several thinking blocks shares its thinking estimate among
   them by signature length; v1 charged each block the whole estimate.
 - v1 folded Multiverse v1's inter-agent messages into prompts; mv2 delivers
@@ -351,7 +352,8 @@ def _caveat(row) -> bool:
 def _unrecorded_run(found, outputs) -> bool:
     """Whether a run of a command with conversation subcommands was stored without its arguments and its output
     reached the model. Claude Code 2.1.332 stores "/multiverse inbox" as a bare /multiverse, so the inbox read
-    looks like the catalog; both reached the model, so both are kept. Output Claude marked display-only never did."""
+    looks like the catalog, a list or a <name> run; all reached the model, so all are kept. Output Claude marked
+    display-only never did."""
     name, args = found
     return (name in CONVERSATION and not args.strip()
             and any(not (row.data or {}).get('isDisplayOnly') for row in outputs))

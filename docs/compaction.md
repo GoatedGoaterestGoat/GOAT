@@ -461,7 +461,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   rewound away is not read back, and labels every row. Rows labelled
   compaction (the boundary, Claude's summary, every row an install wrote) are
   left out. Each install's record (`installed.jsonl`) is matched from the rows
-  after its boundary, and every row a record names is left out as well,
+  after its boundary, a row counting only when it is the message delivered
+  there (its role, no origin, its text); from the first that isn't, nothing
+  more is recorded. Every row a record names is left out as well,
   whatever mv2 labels it: a delivered command run reads as a command to mv2,
   and read back as a turn it would be installed again at every compaction.
   The records also give the dashboard's estimate. GOAT reads the

@@ -404,8 +404,15 @@ class ClaudeCompaction:
                 self.store.log(f'no install record matches the compaction at {boundary.get("timestamp")} '
                                f'(row {boundary["uuid"]})')
                 continue
-            entries = [{'uuid': row['uuid'], 'stands_for': source.get('stands_for')}
-                       for row, source in zip(found['after'][:payload['count']], payload.get('sources') or [])]
+            # Every row recorded here is left out of what GOAT reads, so only the messages it delivered count: from
+            # the first row that isn't one (a person's row among them, two stored as one), nothing more is recorded.
+            messages, entries = payload.get('messages') or [], []
+            for index, (row, source) in enumerate(zip(found['after'][:payload['count']], payload.get('sources') or [])):
+                if messages and not transcript.delivered(row, messages[index] if index < len(messages) else None):
+                    self.store.log(f'install {payload["install_id"]}: row {row["uuid"]} is not the message it delivered '
+                                   f'there; recorded the {index} rows before it')
+                    break
+                entries.append({'uuid': row['uuid'], 'stands_for': source.get('stands_for')})
             record = {'install': payload['install_id'], 'boundary': boundary['uuid'], 'rows': entries}
             self.store.add_installed(record)
             self.store.log(f'recorded install {payload["install_id"]}: {len(entries)} rows after boundary {boundary["uuid"]}')

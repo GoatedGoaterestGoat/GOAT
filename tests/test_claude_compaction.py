@@ -1750,6 +1750,33 @@ class InstallTest(Fixture):
         self.assertEqual(read_back & ours, set())  # nothing an install wrote is read as conversation
         self.assertEqual([text.count('review Thursday') for text in delivered], [1, 1, 1])  # never delivered twice
 
+    def test_a_row_that_is_not_what_an_install_delivered_is_never_recorded_as_ours(self):
+        """reviewer-agy: every row an install record names is left out of what GOAT reads, and a record names rows by
+        position after the boundary; a person's row stored among them would vanish from every later compaction."""
+        from datetime import datetime
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r = self.tasks(2)
+        self.write_transcript(r.rows)
+        events = []
+        offered = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
+        self.assertEqual(entry.install(str(self.agent_dir), {'trigger': 'manual', 'offered': offered}, events.append), 0)
+        messages = [event['message'] for event in events if event['event'] == 'message']
+        r.clock = max(r.clock, datetime.now(START.tzinfo))
+        r.boundary()
+        r.user(messages[0]['text'], 'c', origin=None)
+        r.user('And look at this too', 'q')  # the person's, stored among them: it carries an origin
+        for index, message in enumerate(messages[1:]):
+            if message['role'] == 'user':
+                r.user(message['text'], 'c', origin=None)
+            else:
+                r.assistant(f'c-{index}', {'type': 'text', 'text': message['text']}, 0)
+        self.write_transcript(r.rows)
+        prompts = [turn.prompt.content['text'] for turn in self.source().turns() if not turn.dropped and turn.prompt]
+        self.assertIn('And look at this too', prompts)
+        recorded = Store(self.agent_dir).installed()
+        self.assertEqual([len(record['rows']) for record in recorded], [1])  # the rows before it, and no more
+        self.assertIn('is not the message it delivered', (self.agent_dir / 'compaction/build.log').read_text())
+
     def tasks(self, count=4):
         r = Rows()
         for index in range(count):

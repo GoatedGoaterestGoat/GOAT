@@ -451,6 +451,17 @@ def _claudes_own(path: list[dict], index: int, rows: dict) -> bool:
     return False
 
 
+def delivered(row: dict, message: dict | None) -> bool:
+    """Whether a row stored after our boundary is the message the install delivered there: the same role, no origin
+    (Claude stamps one on every message a person or a peer sends), and the delivered text or part of it (mv2's mod
+    unwraps a tagged message it is handed again). Two messages stored as one hold more than either."""
+    if message is None or row.get('origin'):
+        return False
+    if (row.get('type') == 'user') != (message.get('role') == 'user'):
+        return False
+    return _text_blob(row) in (message.get('text') or '')
+
+
 def unrecorded_boundaries(path: list[dict], recorded: set[str]) -> list[dict]:
     """Our compaction boundaries with no install record, each with the user and assistant rows after it.
 

@@ -341,15 +341,29 @@ def _turn(turn_id, prompt, rest) -> Turn:
     return turn
 
 
+def _caveat(row) -> bool:
+    """Whether a row is the caveat Claude stores before a command it ran locally."""
+    return row.data is not None and _text_blob(row.data).lstrip().startswith(CAVEAT)
+
+
 def _command_turn(turn_id, members) -> Turn:
     """A command's run. A /multiverse inbox or send run is a turn of its own, its command row the prompt and its
     recorded output the leaves. A display-only command (/compact, /context, ...), and any command Claude ran
-    locally (a system row), is dropped. A command typed as a user row that is neither ("/rename better") stays a
-    turn: Claude may have taken it as a prompt."""
-    first = members[0]
+    locally (a system row, or one its caveat comes before), is dropped. A command typed as a user row that is
+    neither ("/rename better") stays a turn: Claude may have taken it as a prompt.
+
+    The command row is the first that names a command, past Claude's caveat: mv2 starts a local command's turn at
+    the caveat (from queued-turn-events), before that at the command row, with the caveat left in the turn before.
+    So only a caveat before the command row is its own: one after it is the next command's. A turn of only its
+    caveat (read before Claude stored the command row) is a local run too, never a prompt of the caveat's text."""
+    named = next((row for row in members if not _caveat(row) and row.data is not None
+                  and _invocation(_text_blob(row.data))), None)
+    first = named or next((row for row in members if not _caveat(row)), members[0])
+    at = next(index for index, row in enumerate(members) if row is first)
     text = _text_blob(first.data or {})
     found = _invocation(text) or ('', '')
-    local = first.kind.startswith('system')
+    local = (first.kind.startswith('system') or any(_caveat(row) for row in members[:at])
+             or (named is None and any(_caveat(row) for row in members)))
     if not conversation_command(*found) and (display_only(*found) or local):
         turn = Turn(turn_id, None, [])
         named = found[0] if found[0] in SKIP_COMMANDS or found[0] not in CONVERSATION else ' '.join(part for part in found if part)
@@ -357,7 +371,7 @@ def _command_turn(turn_id, members) -> Turn:
         return turn
     # Its output, without caveats or another command's rows (Claude 2.1.287 stored a /compact typed next under the
     # same promptId, which mv2 then labels this command's output).
-    outputs = [row for row in members[1:] if row.label == 'command_output' and row.data is not None
+    outputs = [row for row in members[at + 1:] if row.label == 'command_output' and row.data is not None
                and not _text_blob(row.data).lstrip().startswith((CAVEAT, '<command-name>'))]
     if not conversation_command(*found):  # typed, and maybe a prompt: read as one
         return _turn(turn_id, first, outputs)

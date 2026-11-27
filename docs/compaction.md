@@ -466,9 +466,11 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   takes its own output, and every other row joins the running prompt turn (or
   the preamble before the first). So a reply after a mid-turn command, or a
   meta message Claude answers (a task notice), belongs to the prompt turn it
-  happened in. Display-only commands (`/compact`, `/context`, a command Claude
-  ran locally) are dropped turns; `/multiverse inbox` and `send` runs, and a
-  typed command Claude may have taken as a prompt, are turns of their own. A
+  happened in. Display-only commands (`/compact`, `/context`) and commands
+  Claude ran locally (a system row, or a command after its caveat row, which
+  mv2 may make the first row of the command's turn) are dropped turns;
+  `/multiverse inbox` and `send` runs, and a typed command Claude may have
+  taken as a prompt, are turns of their own. A
   turn is keyed by its prompt row's ID (before mv2 read transcripts, by its
   `promptId`; the first read after the change moves each cached tree and
   failure to its new ID, never over one already built, and not while a builder

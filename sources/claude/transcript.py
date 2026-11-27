@@ -451,15 +451,28 @@ def _claudes_own(path: list[dict], index: int, rows: dict) -> bool:
     return False
 
 
+def _tool_ids(row: dict) -> list:
+    message = row.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    return [block.get('id') if block.get('type') == 'tool_use' else block.get('tool_use_id')
+            for block in (content if isinstance(content, list) else [])
+            if isinstance(block, dict) and block.get('type') in ('tool_use', 'tool_result')]
+
+
 def delivered(row: dict, message: dict | None) -> bool:
     """Whether a row stored after our boundary is the message the install delivered there: the same role, no origin
-    (Claude stamps one on every message a person or a peer sends), and the delivered text or part of it (mv2's mod
-    unwraps a tagged message it is handed again). Two messages stored as one hold more than either."""
+    (Claude stamps one on every message a person or a peer sends), the same tool calls or results by ID, and the
+    delivered text or part of it (mv2's mod unwraps a tagged message it is handed again); a row with no text only
+    where the message had none. Two messages stored as one hold more than either."""
     if message is None or row.get('origin'):
         return False
     if (row.get('type') == 'user') != (message.get('role') == 'user'):
         return False
-    return _text_blob(row) in (message.get('text') or '')
+    tools = (message.get('toolUses') or []) + (message.get('toolResults') or [])
+    if _tool_ids(row) != [tool.get('tool_use_id') for tool in tools if isinstance(tool, dict)]:
+        return False
+    blob, text = _text_blob(row), message.get('text') or ''
+    return blob in text if blob else not text
 
 
 def unrecorded_boundaries(path: list[dict], recorded: set[str]) -> list[dict]:

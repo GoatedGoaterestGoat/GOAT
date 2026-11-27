@@ -377,6 +377,27 @@ class TranscriptTest(Fixture):
         self.assertIn('/multiverse</command-name>', inbox.prompt.content['text'])
         self.assertEqual([leaf.content['text'] for leaf in inbox.leaves], [f'<local-command-stdout>{read}</local-command-stdout>'])
 
+    def test_a_stored_row_is_the_message_an_install_delivered_only_as_that_message(self):
+        """Which rows count as an install's, and so are left out of what GOAT reads: one wrongly counted drops a real
+        row from every later compaction."""
+        call = {'role': 'assistant', 'text': '', 'toolUses': [{'tool_use_id': 't1', 'tool': 'Bash', 'input': {}}]}
+        text = {'role': 'user', 'text': '<<MV2 steer>>Message from worker: hello<</MV2>>', 'toolUses': []}
+        user = lambda content, **fields: {'type': 'user', 'message': {'role': 'user', 'content': content}, **fields}
+        use = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}]}}
+        result = user([{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}])
+        for name, row, message, expected in (
+                ('the message itself', user(text['text']), text, True),
+                ('its text as the mod unwrapped it', user('Message from worker: hello'), text, True),
+                ('its tool call', use, call, True),
+                ('a person\'s row', user('Message from worker: hello', origin={'kind': 'human'}), text, False),
+                ('the wrong role', {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'hello'}]}}, text, False),
+                ('two messages stored as one', user(text['text'] + '\nand more'), text, False),
+                ('a tool result where the message had text', result, text, False),
+                ('another tool call', {**use, 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't2', 'name': 'Bash', 'input': {}}]}}, call, False),
+                ('nothing delivered there', user('hello'), None, False)):
+            with self.subTest(name):
+                self.assertIs(transcript.delivered(row, message), expected)
+
     def test_display_command_turns_are_dropped_and_every_other_turn_is_kept(self):
         """Which command turns are display-only (/compact, /context, /multiverse list or help, a command Claude ran
         locally) and which are conversation (inbox and send runs, a typed "/rename better" or "/compactly ..."), in
@@ -1751,8 +1772,8 @@ class InstallTest(Fixture):
         self.assertEqual([text.count('review Thursday') for text in delivered], [1, 1, 1])  # never delivered twice
 
     def test_a_row_that_is_not_what_an_install_delivered_is_never_recorded_as_ours(self):
-        """reviewer-agy: every row an install record names is left out of what GOAT reads, and a record names rows by
-        position after the boundary; a person's row stored among them would vanish from every later compaction."""
+        """Every row an install record names is left out of what GOAT reads, and a record names rows by position after
+        the boundary: a person's row stored among them would vanish from every later compaction."""
         from datetime import datetime
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         r = self.tasks(2)

@@ -35,7 +35,7 @@ While this repository has no hosted copy, the submodule's URL is a local path.
 Current Git refuses local submodule URLs by default, so initialize it with
 `git -c protocol.file.allow=always submodule update --init plugins/compaction`.
 
-It needs mv2 with plugin API 1.14 or later; mv2 refuses it with a reason otherwise.
+It needs mv2 with plugin API 1.23 or later; mv2 refuses it with a reason otherwise.
 
 ## Layout
 
@@ -53,7 +53,7 @@ The plugin reaches mv2 only through `multiverse.plugins.api` and
 
 ## Tests
 
-The tests run against mv2 (plugin API 1.14 or later, as the plugin itself needs): the
+The tests run against mv2 (plugin API 1.23 or later, as the plugin itself needs): the
 enclosing checkout when this is its submodule, else the `multiverse` package
 installed in the environment.
 

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from compaction_support import PLUGIN, BaseTest, compaction, configure, plugin_path, unswitched
 from multiverse import harnesses
-from multiverse.harnesses.types import LaunchContext, SessionHandle
+from multiverse.harnesses.types import LaunchContext, LaunchRefused, SessionHandle
 from multiverse.store import read, write
 
 
@@ -37,6 +37,9 @@ FAKE_CLAUDE = r'''#!{python}
 import json, os, re, sys
 
 argv = sys.argv[1:]
+if argv == ['--version']:  # mv2 refuses a launch when it can't tell which Claude this is
+    print('2.1.335 (Claude Code)')
+    sys.exit()
 session = argv[argv.index('--resume') + 1]
 slug = re.sub(r'[^a-zA-Z0-9]', '-', os.getcwd())
 store = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.environ['HOME'], '.claude')  # as Claude finds it
@@ -1085,9 +1088,17 @@ class AdapterTest(Fixture):
         return SessionHandle(self.agent_dir.name, 'claude', str(self.work), native_id=self.session_id,
                              session_file=str(self.agent_dir / 'session.jsonl'))
 
+    def refused(self, mode='spawn'):
+        """Why mv2 refuses to start the agent; fails when it starts."""
+        context = LaunchContext(mode, self.values())
+        with self.assertRaises(LaunchRefused) as caught:
+            self.adapter.spawn(context) if mode == 'spawn' else self.adapter.resume(self.session(), context)
+        self.assertIn('compaction', str(caught.exception))
+        return str(caught.exception)
+
     def test_a_launch_carries_compaction_only_while_it_is_on_and_otherwise_clears_its_old_item(self):
-        """On, a launch carries the guard, MV2_COMPACTION and the plugin's Claude directory; off for this launch (opted
-        out, not converted) none of them and no stale status item an earlier launch left (63cb144)."""
+        """On, a launch carries the guard, MV2_COMPACTION and the plugin's Claude directory; off for this launch
+        (opted out) none of them; off or not converted, no stale status item an earlier launch left (63cb144)."""
         item = self.agent_dir / 'status-items' / 'compaction.txt'
 
         def launch():
@@ -1122,13 +1133,21 @@ class AdapterTest(Fixture):
         self.assertFalse(item.exists())
         (self.root / 'plugin-settings' / 'compaction.json').unlink()
         write(self.root / 'compaction.json', {'harnesses': {'claude': {'enabled': True}}})  # not converted yet
-        self.assertNotIn('MV2_COMPACTION', launch().environment)
+        with self.assertRaises(LaunchRefused):  # nothing starts, and the old line goes
+            launch()
         self.assertFalse(item.exists())
 
-    def test_settings_that_cannot_be_read_or_are_unconverted_never_stop_a_launch(self):
-        """A file GOAT can't use, or a compaction.json not converted yet, launches without compaction and its note and
-        mv2 doctor say why (mv2 leaves a plugin out whose settings check refuses its file); silence would hide that
-        compaction is off. A file the harness merely won't run a model of keeps compaction on (the test after)."""
+    def test_a_broken_compaction_counts_only_for_claude_agents(self):
+        """mv2 trusts the harnesses a manifest names only from its plugin API 1.23: declaring an older one passes every
+        other test, and a compaction that fails to load then keeps Codex, Pi and Antigravity agents from starting too."""
+        from multiverse.plugins import manifest
+        mine = manifest.load(PLUGIN)
+        self.assertEqual([family for family in manifest.FAMILIES if mine.launches(family)], ['claude'])
+
+    def test_settings_that_cannot_be_read_or_are_unconverted_never_start_an_agent(self):
+        """With a file GOAT can't use, or a compaction.json not converted yet, an agent that started would run without
+        compaction, and Claude's own would summarize it unnoticed: the launch is refused, the refusal and mv2 doctor
+        say why, and turned off in plugins.json the agent starts."""
         from multiverse.plugins import config as plugins_config
         from multiverse.tools import doctor
         cases = [({'builder': {'model': 'sonnet'}}, 'belong to one harness'),
@@ -1144,21 +1163,16 @@ class AdapterTest(Fixture):
                     plugins_config.set_enabled(self.root, 'compaction', True)
                 else:
                     configure(self.root, value)
-                command = self.adapter.spawn(LaunchContext('spawn', self.values()))
-                self.assertNotIn('hooks', self.settings(command))
-                self.assertNotIn('MV2_COMPACTION', command.environment)
-                # The plugin's own entry in the launch record says why (never the harness's native_mode).
-                entry = command.plugins['plugins']['compaction']
-                self.assertIn(detail, entry.get('problem') or entry.get('reason'))
+                for mode in ('spawn', 'resume'):
+                    self.assertIn(detail, self.refused(mode))
                 self.assertTrue(any(problem.startswith('Plugin compaction: ') and detail in problem
                                     for problem in doctor.run(self.root)['problems']))
-        # Not converted: the plugin itself takes part and says so in the launch and its capability.
-        self.assertEqual((entry['state'], entry['added']), ('loaded', ['claude_plugin_dirs']))
-        self.assertTrue(entry['problem'].startswith('Launched without compaction: '))
-        self.assertEqual(entry.get('mode', 'without compaction'), 'without compaction')  # recorded from item 8
-        capability = compaction_capability(self.session())
-        self.assertEqual(capability.state, 'error')
-        self.assertIn(detail, capability.reason)
+                if value is None:  # mv2 itself answers for a plugin whose settings it can't use
+                    capability = compaction_capability(self.session())
+                    self.assertEqual(capability.state, 'error')
+                    self.assertIn(f"{detail}; agents won't start", capability.reason)
+                plugins_config.set_enabled(self.root, 'compaction', False)  # the way out the refusal names
+                self.assertNotIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
 
     def test_an_unknown_setting_keeps_compaction_on_and_is_named_but_set_adds_none(self):
         """The user's rule: a key GOAT doesn't know (a newer GOAT's, or a typo) never turns compaction off, so a downgrade
@@ -1187,10 +1201,10 @@ class AdapterTest(Fixture):
         self.assertEqual(file.read_bytes(), before)
         plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.effort': 'low'})  # a known key: fine
         self.assertEqual(json.loads(file.read_text())['harnesses']['claude']['builder'], {'colur': 'x', 'effort': 'low'})
-        # A known key with a bad value still turns it off (the table above has more), and --set can still fix it while
+        # A known key with a bad value still stops the agent (the table above has more), and --set can still fix it while
         # the file holds an unknown key: that key is judged by the file's keys as written, not refused as new.
         configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'colur': 'x', 'concurrency': 0}}}})
-        self.assertNotIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
+        self.assertIn('concurrency', self.refused())
         plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.builder.concurrency': 1})
         self.assertIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
 
@@ -1221,24 +1235,24 @@ class AdapterTest(Fixture):
         command = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertIn('MV2_COMPACTION', command.environment)
         self.assertNotIn('problem', command.plugins['plugins']['compaction'])
-        # The model itself not allowed: never left out of launches; the launch brings the guard and says why.
+        # The model itself not allowed: no agent starts (the user, 2026-12-02), and the refusal says why.
         value['settings']['models'] = {'claude-haiku-5-5': {}}
         write(harness_json, value)
         _, problem, _, notes = plugins.settings_of(self.root, 'compaction')
         self.assertIsNone(problem)
         # mv2 plugins info, settings and the Plugins screen show it (qa-compaction): what happens, then mv2's reason,
         # its paths written from the universe so the cut at 200 characters keeps them.
-        self.assertTrue(any(note.startswith('harnesses.claude.builder: compactions fail until this is fixed: ')
+        self.assertTrue(any(note.startswith("harnesses.claude.builder: agents won't start and compactions fail: ")
                             and 'harnesses/claude/harness.json' in note and str(self.root) not in note
                             for note in notes), notes)
-        command = self.adapter.spawn(LaunchContext('spawn', self.values()))
-        self.assertIn('MV2_COMPACTION', command.environment)
-        self.assertIn('PreCompact', self.settings(command)['hooks'])
-        self.assertTrue(command.plugins['plugins']['compaction']['problem'].startswith(
-            'Compaction fails until this is fixed: '))
+        for mode in ('spawn', 'resume'):
+            refused = self.refused(mode)
+            self.assertIn('Compaction fails until this is fixed: ', refused)
+            self.assertIn('not allowed', refused)
+        self.assertIn("agents won't start", compaction_capability(self.session()).reason)
         self.assertEqual(sum(problem.startswith('Plugin compaction: ') and 'not allowed' in problem
                              for problem in doctor.run(self.root)['problems']), 1)  # once: GOAT's check doesn't repeat it
-        # A compaction fails with the reason, and the guard refuses Claude's.
+        # In an agent already running, a compaction fails with the reason, and the guard refuses Claude's.
         events = []
         self.assertEqual(entry.install(str(self.agent_dir), {'trigger': 'auto'}, events.append), 1)
         self.assertEqual([event['event'] for event in events if event['event'] in ('failed', 'unavailable')], ['failed'])
@@ -1267,7 +1281,8 @@ class AdapterTest(Fixture):
         self.assertEqual([event['event'] for event in events], ['unavailable'], events)
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}), patch('sys.stderr', new=io.StringIO()):
             self.assertEqual(entry.guard(json.dumps({'trigger': 'auto'})), 0)
-        # Off for the harness, nothing names its model: no note, and mv2 doctor is quiet about it.
+        # Off for the harness, nothing names its model: the agent starts, no note, and mv2 doctor is quiet about it.
+        self.assertNotIn('MV2_COMPACTION', self.adapter.spawn(LaunchContext('spawn', self.values())).environment)
         self.assertEqual(plugins.settings_of(self.root, 'compaction')[3], ())
         self.assertFalse(any(problem.startswith('Plugin compaction: ') for problem in doctor.run(self.root)['problems']))
         plugins.edit_settings(self.root, 'compaction', {'harnesses.claude.enabled': True})
@@ -1453,8 +1468,8 @@ class AdapterTest(Fixture):
         plugins_config.set_enabled(self.root, 'compaction', True)
         source = str(Path(multiverse.__file__).resolve().parents[1])
         result = subprocess.run(['sh', '-c', guard], input='{}', text=True, capture_output=True,
-                                env={**os.environ, **plugin_path(), 'PYTHONPATH': source, 'MV2_PYTHON': sys.executable,
-                                     'MV2_UNIVERSE': str(self.root)})
+                                env={**environment, **plugin_path(), 'PYTHONPATH': source, 'MV2_PYTHON': sys.executable,
+                                     'MV2_UNIVERSE': str(self.root)})  # not an agent runner's own MV2_SOURCE: it goes first
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('blocked', result.stderr)  # the guard's refusal, not a usage error's exit 2
         # MV2_SOURCE, not the interpreter's own mv2: a run copy, worktree or non-editable install can hold another

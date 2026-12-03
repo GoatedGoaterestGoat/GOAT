@@ -40,20 +40,20 @@ ACTIONS = actions.ACTIONS
 def launch(info):
     """A bridged Claude launch: MV2_COMPACTION and the guard while compaction is on, or why it is not.
 
-    Settings never stop a launch. While compaction is on for the harness, the
-    launch brings the guard even when the harness won't run the builder's model
-    now: each compaction then fails with the reason, and Claude's own never runs
-    in its place. A file that can't be used, or a compaction.json not converted
-    yet, launches without compaction and says why (mv2 leaves a plugin whose
-    settings check refuses its file out of the launch before this runs). A plain
-    launch has no mod.
+    While compaction is on and something is wrong with it, the agent must not
+    start (the user, 2026-12-02): a `problem` here makes mv2 refuse the launch.
+    Two are GOAT's own: a compaction.json not converted yet, and a builder model
+    or effort the harness won't run. mv2 itself refuses for a settings file GOAT
+    can't use. The second still brings the guard, so an mv2 from before that rule
+    fails each compaction and never lets Claude's own run. None where compaction
+    is off for this harness: the agent starts without it.
     """
     if info.universe is None or not info.bridge:
         return None
     settings, problem = state(info.universe, info.harness, info.family)
     if problem and settings is None:
         _clear_item(info)
-        return api.Contribution(problem=f'Launched without compaction: {problem}', mode='without compaction')
+        return api.Contribution(problem=f"Compaction can't run until this is fixed: {problem}")
     if settings is None or not settings.enabled:
         _clear_item(info)
         return None
@@ -79,10 +79,10 @@ def capability(mv, info):
         return api.Capability('unavailable', 'Needs the multiverse mod: remove "inbox_bridge": false from harness.json')
     settings, problem = state(info.universe, info.harness, info.family)
     if problem and settings is None:
-        return api.Capability('error', f'{problem}; launches run without compaction')
+        return api.Capability('error', f"{problem}; agents won't start until this is fixed")
     if problem and settings.enabled:
-        return api.Capability('error', f"{problem}; compaction fails until this is fixed, and Claude's own "
-                                       "compaction does not run in its place")
+        return api.Capability('error', f"{problem}; until this is fixed, agents won't start, compaction fails, and "
+                                       "Claude's own compaction does not run in its place")
     if not settings.enabled:
         return api.Capability('unavailable', f'Off for {info.harness} in {config.path(info.universe).relative_to(info.universe)}')
     if info.state == 'running':

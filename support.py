@@ -65,8 +65,8 @@ def state(root, harness, family, loaded=None, notes=None):
     """(settings, None) for a harness in the universe at `root`; (None, why) when the file can't be used for it; or
     (settings, why) when the file is fine but the harness won't run its builder's model or effort now (a model the
     harness doesn't allow, an effort the model doesn't take, as after harness.json's models changed). Compaction stays
-    on there: each compaction fails with `why` until it is fixed, and the harness's own compaction never runs in its
-    place.
+    on there: until it is fixed no agent starts with it, a running agent's compactions fail with `why`, and the harness's
+    own compaction never runs in its place.
 
     `loaded` checks parsed settings (config.Config) before they are written
     instead of the file on disk. `notes` collects what the harness won't run
@@ -117,7 +117,7 @@ def standing_note(root, harness, problem) -> str:
     """The settings note for a model or effort the harness won't run while compaction is on for it: what happens
     first, then mv2's reason, so the cut at 200 characters leaves the part that matters."""
     reason = problem.split(f'harnesses.{harness}.builder: ', 1)[-1]
-    return relative(root, f'harnesses.{harness}.builder: compactions fail until this is fixed: {reason}')
+    return relative(root, f'harnesses.{harness}.builder: agents won\'t start and compactions fail: {reason}')
 
 
 def on_disk(root):
@@ -133,9 +133,8 @@ def on_disk(root):
 def refusal(root, harness, family, loaded, notes=None):
     """Why settings about to be written (`loaded`) must be refused for a harness, or None. A model or effort the
     harness won't run is refused only when this write changes the builder: when the file already holds it (the
-    harness's models changed under it), refusing would keep every other setting from being changed, and to mv2 a
-    settings check that refuses the file on disk leaves the plugin out of launches, guard and all, so Claude would
-    compact on its own."""
+    harness's models changed under it), refusing would keep every other setting from being changed, among them the
+    one that turns compaction off for the harness."""
     settings, problem = state(root, harness, family, loaded, notes)
     if not problem or settings is None:
         return problem

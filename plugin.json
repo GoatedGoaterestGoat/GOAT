@@ -3,7 +3,7 @@
   "name": "compaction",
   "version": "1.0.0",
   "description": "Tree compaction: per-turn summary trees in place of a harness's own summary",
-  "api": "1.14",
+  "api": "1.23",
   "module": "plugin",
   "default": "off",
   "extends": [

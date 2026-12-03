@@ -189,11 +189,12 @@ and `claude` on, a `claude-opus` harness stays off); and the
 old file goes to the universe's trash. A harness added later follows the
 plugin's switch. The plugin itself never
 reads `compaction.json`. Until it is converted (a conversion that failed, say,
-because the file is invalid), compaction fails closed in that universe: a launch
-runs without it, the guard and the `/compact` hook leave that compaction to the
-harness, saving settings is refused, and the launch, its capability and `mv2
-doctor` all say "compaction.json has not been converted: run mv2 plugins
-migrate". Its defaults never stand in for the real settings.
+because the file is invalid), agents that would use compaction don't start in that
+universe, and saving settings is refused. In an agent that is already running, the
+guard and the `/compact` hook leave that compaction to the harness. The refused
+launch, the capability and `mv2 doctor` all say "compaction.json has not been
+converted: run mv2 plugins migrate". Its defaults never stand in for the real
+settings.
 
 Each agent can have its own scheduler; without one it follows the current
 default:
@@ -359,13 +360,14 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   on: each compaction fails with the reason ("harnesses.claude.builder: model
   'sonnet': Model 'claude-sonnet-5-5' is not allowed by …; fix it, or turn tree
   compaction off for this harness to let it compact on its own"), automatic and
-  idle ones included, and the guard refuses Claude's own, in running sessions
-  and from launch: the launch brings the guard and its note says "Compaction
-  fails until this is fixed: …", and the `compaction` capability says it
-  too. So do the settings' notes (`mv2 plugins info`, `mv2 plugins
-  settings`, the Plugins screen and `mv2 doctor`: "harnesses.claude.builder:
-  compactions fail until this is fixed: …"), and `mv2 compaction AGENT`,
-  which exits 1. The status line keeps the last count with "/compact
+  idle ones included, and the guard refuses Claude's own. That is for agents
+  already running. No agent starts, resumes or wakes with such a model: mv2
+  refuses the launch with "Compaction fails until this is fixed: …", until you
+  fix the model or turn compaction off. The `compaction` capability says it too.
+  So do the settings' notes (`mv2 plugins info`, `mv2 plugins settings`, the
+  Plugins screen and `mv2 doctor`: "harnesses.claude.builder: agents won't start
+  and compactions fail: …"), and `mv2 compaction AGENT`, which exits
+  1. The status line keeps the last count with "/compact
   failed" once one has. Claude retries an automatic compaction while the
   conversation stays over its limit, so an identical automatic failure is
   announced once in 10 minutes (each still fails). With compaction off for
@@ -374,21 +376,15 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   model, and any other change to that harness's builder settings while it is
   there, but can change every setting outside them meanwhile (its `enabled`,
   its schedule and the other harnesses').
-- **An unusable settings file** (invalid in itself, as a key in the wrong
-  place) never stops a launch or resume: mv2 leaves a plugin whose settings it
-  can't read out of a new launch, so that session starts as if compaction were
-  off, and Claude's own `/compact` works until the file is fixed and the agent
-  restarted. mv2 leaves the plugin out of that launch: `mv2 spawn` says
-  "(Claude, bridge)", and `mv2 inspect` shows the reason as a note, "Note:
-  plugin compaction was left out: its settings cannot be used: <the problem>".
-  The `compaction` capability and `mv2 doctor` ("Plugin compaction: its
-  settings cannot be used: …") say it too. (A pre-plugin `compaction.json` not
-  converted yet is the plugin's own case: the launch says "bridge without
-  compaction", with the note "Launched without compaction: compaction.json has
-  not been converted: run mv2 plugins migrate".) Settings that become unusable
-  while an agent runs fail its compactions with the reason and the guard keeps
-  refusing Claude's: it was launched with compaction on, so Claude's own
-  compaction never runs in its place.
+- **An unusable settings file** (invalid in itself, as a key in the wrong place,
+  or a pre-plugin `compaction.json` not converted yet) keeps agents from
+  starting, resuming or waking. mv2 refuses the launch and says what to fix. Fix
+  the file, or run `mv2 plugins disable compaction`, and start the agent again.
+  The `compaction` capability and `mv2 doctor` ("Plugin compaction: its settings
+  cannot be used: …") say it too. Settings that become unusable while an agent
+  runs fail its compactions with the reason and the guard keeps refusing
+  Claude's: it was launched with compaction on, so Claude's own compaction never
+  runs in its place.
 - **Background building.** The mod's `Stop` hook starts the builder with the time
   the turn ended, so the turn that just finished gets its tree at once. A turn
   end can be lost (a turn that ends in an error runs no `Stop` hook; a restart

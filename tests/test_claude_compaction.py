@@ -1,5 +1,6 @@
 """Claude's compaction protocol: transcript reading across compactions, merges through a fake `claude`,
 rendering for the mod's hook, launch settings and an install end to end. No model is called."""
+import dataclasses
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -1232,6 +1233,11 @@ class AdapterTest(Fixture):
         _, problem, _, notes = plugins.settings_of(self.root, 'compaction')
         self.assertIsNone(problem)
         self.assertTrue(any("fallback_model 'claude-sonnet-4-6' is not used" in note for note in notes), notes)
+        # A build asks the same before a refused turn switches, so it never runs a model the harness won't run.
+        opened = support.open_agent(self.root, self.agent_dir.name)
+        self.assertIn('claude-sonnet-4-6', opened.source.fallback_problem(opened.settings.builder) or '')
+        allowed = dataclasses.replace(opened.settings.builder, fallback_model='claude-sonnet-5-5')
+        self.assertIsNone(opened.source.fallback_problem(allowed))
         command = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertIn('MV2_COMPACTION', command.environment)
         self.assertNotIn('problem', command.plugins['plugins']['compaction'])

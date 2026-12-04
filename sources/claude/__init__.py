@@ -170,6 +170,18 @@ class ClaudeCompaction:
     def check_builder(self, builder):
         check_builder(builder, self._harness())
 
+    def fallback_problem(self, builder):
+        harness = self._harness()
+        if harness is None or not builder.fallback_model:
+            return None
+        try:
+            effort_for(harness, builder.fallback_model, builder.effort)
+        except NotTaken as error:
+            return str(error)
+        except (api.AccessDenied, api.ModelsUnavailable):
+            pass  # can't be told now: the run judges it
+        return None
+
     def run_effort(self, model, effort):
         """The effort a run of `model` uses (effort_for), decided for every run from the routing and models that run
         sees: each run reads the harness's settings again, so an answer kept from an earlier one could apply a

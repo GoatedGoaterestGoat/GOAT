@@ -76,6 +76,11 @@ class CompactionSource(Protocol):
         """Raise ValueError naming the field when this harness cannot build trees with `builder`."""
         ...
 
+    def fallback_problem(self, builder: Any) -> str | None:
+        """Why `builder.fallback_model` won't run on this harness now, or None when it will or that can't be told.
+        Asked before a refused turn switches to it: the turn then fails with the refusal, and build.log says why."""
+        ...
+
     def unavailable(self) -> str | None:
         """Why this session cannot install a compaction (its harness integration is off), or None."""
         ...

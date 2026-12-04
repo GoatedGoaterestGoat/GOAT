@@ -25,9 +25,9 @@ installed alike.
 import hashlib
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from .build import Build, BuildFailed, Cancelled
+from .build import Build, BuildFailed, Cancelled, fallback
 from .model import Turn, estimate_tokens
 from .protocol import MergeError, Part
 
@@ -374,11 +374,10 @@ class Summaries:
                 retrying = error.kind not in ('usage_limit', 'cannot_run') and failures <= self.build.settings.turn_retries
                 self.reporter.error(span, str(error), kind=error.kind, retrying=retrying, attempt=failures,
                                     attempts=self.build.settings.turn_retries)
-                fallback = builder.fallback_model
-                if not retrying and error.kind == 'refused' and fallback and builder.model != fallback:
-                    self.reporter.info(f'{span.where}: {builder.model} refused {failures} times; '
-                                       f'continuing with {fallback}')
-                    builder, failures = replace(builder, model=fallback), 0
+                switched = (fallback(self.source, builder, failures, span.where, self.reporter)
+                            if not retrying and error.kind == 'refused' else None)
+                if switched is not None:
+                    builder, failures = switched, 0
                     continue
                 if not retrying:
                     raise SummaryFailed(span, str(error) if error.kind == 'failed' else f'{error.kind}: {error}') from error

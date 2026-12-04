@@ -60,6 +60,7 @@ class FakeSource:
         self.summary_calls = []  # (parts, instruction) of each span summary run, in order
         self.summary_failures = []  # MergeErrors summarize() raises, in order, before succeeding
         self.summaries = None
+        self.fallback_unused = None  # what fallback_problem() answers
 
     def unavailable(self):
         return None
@@ -67,6 +68,9 @@ class FakeSource:
     def check_builder(self, builder):
         if builder.options:
             raise ValueError(f'unknown fake settings: {sorted(builder.options)}')
+
+    def fallback_problem(self, builder):
+        return self.fallback_unused
 
     def session_id(self):
         return None
@@ -450,7 +454,7 @@ class BuildTest(AgentTest):
 
     def test_a_turn_still_refused_after_its_retries_continues_with_the_fallback_model(self):
         """One refused turn fails the whole compaction, so the fallback model takes over from the merges already made,
-        and a fallback of null fails the turn instead."""
+        and a fallback of null fails the turn instead, as does one the harness won't run, which is then never asked."""
         source = FakeSource([turn('t', 4)])
         original, models = source.merge, []
         refusals = iter([None, 'refused', 'refused', None, None])
@@ -465,7 +469,7 @@ class BuildTest(AgentTest):
         t = source.turns()[0]
         self.assertEqual(Build(source, self.store, builder, self.reporter).turns([t]), {})
         self.assertEqual(models, ['strong', 'strong', 'strong', 'lenient', 'lenient'])
-        self.assertIn('continuing this turn with lenient', (self.store.directory / 'build.log').read_text())
+        self.assertIn('turn t: strong refused 2 times; continuing with lenient', (self.store.directory / 'build.log').read_text())
         stored = json.loads(self.store.tree_path('t').read_text())
         self.assertEqual([merge['model'] for merge in stored['merges']], ['strong', 'lenient', 'lenient'])
         source = FakeSource([turn('u', 3)], [MergeError('refused', 'no')] * 4)
@@ -473,6 +477,14 @@ class BuildTest(AgentTest):
                          self.reporter).turns(source.turns())
         self.assertIn('refused', failures['u'])
         self.assertEqual(source.calls, 2)
+        # qa-compaction (2026-12-03): build.log said it continued with a fallback the harness then refused to run.
+        source = FakeSource([turn('v', 3)], [MergeError('refused', 'no')] * 4)
+        source.fallback_unused = "Model 'lenient' is not allowed"
+        failures = Build(source, self.store, builder, self.reporter).turns(source.turns())
+        self.assertIn('refused', failures['v'])
+        self.assertEqual(source.calls, 2)
+        log = (self.store.directory / 'build.log').read_text()
+        self.assertIn("turn v: strong refused 2 times; the fallback lenient is not used: Model 'lenient' is not allowed", log)
 
     def test_a_turn_another_builder_holds_is_waited_for_or_left(self):
         """A compaction waits for the background builder's tree instead of paying for it twice, and the background
@@ -693,6 +705,35 @@ class SpanReviewTest(AgentTest):
                 levels.Summaries(build).ensure(source.turns(), [levels.Span(1, 0)], wait=False)
         self.assertTrue(caught.exception.quiet)  # not a failure to record: the tree is on its way
         self.assertEqual(source.summary_calls, [])
+
+    def test_a_refused_summary_goes_on_with_the_fallback_only_where_the_harness_runs_it(self):
+        """Span summaries share the turns' fallback rule (build.fallback), and no test reached that path before (a
+        review of 8ade2abc): a summary still refused goes on with the fallback; one the harness won't run is never asked."""
+        for name, unused in (('a', None), ('b', "Model 'lenient' is not allowed")):
+            with self.subTest(unused=unused):
+                source = FakeSource([turn(f't{i}', 1) for i in range(100)])
+                source.fallback_unused = unused
+                source.summary_failures = [MergeError('refused', 'no')] * 2
+                models, summarize = [], source.summarize
+
+                def recording(parts, instruction, system, builder, summarize=summarize, models=models):
+                    models.append(builder.model)
+                    return summarize(parts, instruction, system, builder)
+                source.summarize = recording
+                agent = self.agent(source, name)
+                builder = config.Builder(model='strong', fallback_model='lenient', turn_retries=1, rate_limit=FAST.rate_limit)
+                summaries = levels.Summaries(Build(source, agent.store, builder, Reporter(agent.store)))
+                log = agent.store.directory / 'build.log'
+                if unused is None:
+                    summaries.ensure(source.turns(), [levels.Span(1, 0)])
+                    self.assertEqual(models, ['strong', 'strong', 'lenient'])
+                    self.assertIn('strong refused 2 times; continuing with lenient', log.read_text())
+                else:
+                    with self.assertRaises(levels.SummaryFailed) as caught:
+                        summaries.ensure(source.turns(), [levels.Span(1, 0)])
+                    self.assertIn('refused', str(caught.exception))
+                    self.assertEqual(models, ['strong', 'strong'])
+                    self.assertIn("the fallback lenient is not used: Model 'lenient' is not allowed", log.read_text())
 
     def test_a_summary_is_built_again_when_its_responses_or_its_earlier_context_change(self):
         """A turn ID names its prompt row only, and a later summary is written from the earlier ones; a summary kept

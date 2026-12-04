@@ -9,7 +9,7 @@ single root covers the turn. Two kinds of retry apply:
 - Any other failed merge (a refusal, an unusable reply, a crash) is retried at
   once, from the frontier reached so far, up to `turn_retries` times per turn.
 - A turn still refused after those retries continues with `fallback_model`
-  (when set), from the frontier reached, with its retries counted afresh.
+  (when set, and the harness runs it), from the frontier reached, with its retries counted afresh.
 
 Every error is reported, including those that a retry later recovers from.
 Turns are built by at most `concurrency` workers; each takes the turn's lock,
@@ -27,6 +27,21 @@ from .config import Builder
 from .model import Node, Turn, estimate_tokens
 from .protocol import CompactionSource, MergeError
 from .store import AgentGone, Store
+
+
+def fallback(source: CompactionSource, builder: Builder, failures: int, where: str, reporter) -> Builder | None:
+    """The builder to go on with when `builder.model` still refuses after its retries: on its fallback model, or None
+    to fail with the refusal (no fallback, or one this harness won't run, which build.log then names). Trees and span
+    summaries both ask here, so neither runs a model the harness would refuse."""
+    model = builder.fallback_model
+    if not model or model == builder.model:
+        return None
+    unused = source.fallback_problem(builder)
+    if unused is not None:
+        reporter.info(f'{where}: {builder.model} refused {failures} times; the fallback {model} is not used: {unused}')
+        return None
+    reporter.info(f'{where}: {builder.model} refused {failures} times; continuing with {model}')
+    return replace(builder, model=model)
 
 
 class BuildFailed(Exception):
@@ -153,11 +168,10 @@ class Build:
                 retrying = error.kind not in ('usage_limit', 'cannot_run') and failures <= self.settings.turn_retries
                 self.reporter.error(turn, str(error), kind=error.kind, retrying=retrying, attempt=failures,
                                     attempts=self.settings.turn_retries)
-                fallback = builder.fallback_model
-                if not retrying and error.kind == 'refused' and fallback and builder.model != fallback:
-                    self.reporter.info(f'turn {turn.id[:8]}: {builder.model} refused {failures} times; '
-                                       f'continuing this turn with {fallback}')
-                    builder, failures = replace(builder, model=fallback), 0
+                switched = (fallback(self.source, builder, failures, f'turn {turn.id[:8]}', self.reporter)
+                            if not retrying and error.kind == 'refused' else None)
+                if switched is not None:
+                    builder, failures = switched, 0
                     continue
                 if not retrying:  # "failed" says nothing the line around it does not
                     raise BuildFailed(turn.id, str(error) if error.kind == 'failed' else f'{error.kind}: {error}') from error

@@ -172,7 +172,8 @@ class SettingsTest(AgentTest):
 
     def test_the_plugins_defaults_match_its_builder_and_mv2s_base_template_leaves_it_off(self):
         """The defaults file is what a universe without settings gets and can drift silently from the builder's own
-        defaults, and a template turning compaction on would spend tokens in every new universe."""
+        defaults, a template turning compaction on would spend tokens in every new universe, and a key GOAT doesn't
+        know in mv2's base would reach every new universe as a settings note."""
         ClaudeCompaction = compaction('sources.claude').ClaudeCompaction
         from multiverse.plugins import config as plugins_config
         import multiverse
@@ -182,8 +183,14 @@ class SettingsTest(AgentTest):
         self.assertEqual(defaults['harnesses']['claude']['builder']['model'], ClaudeCompaction.builder_defaults['model'])
         self.assertFalse((base / config.LEGACY).exists())
         self.assertFalse(plugins_config.load(base).enabled.get('compaction', False))
-        if (base / config.SETTINGS).exists():  # mv2 before it stopped shipping a copy of these defaults
-            self.assertEqual(json.loads((base / config.SETTINGS).read_text()), defaults)
+        if (base / config.SETTINGS).exists():  # since 2026-12-04, only Sonnet 4.6 as Claude's fallback
+            shipped = json.loads((base / config.SETTINGS).read_text())
+            self.assertEqual(config.parse(shipped).schema, 2)
+
+            def keys(value, at=()):
+                return ({key for name, inner in value.items() for key in keys(inner, at + (name,))}
+                        if isinstance(value, dict) and value else {at})
+            self.assertLessEqual(keys(shipped), keys(defaults))
 
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
         """Layered resolution (harness defaults, the file's builder, a harness's own default replacing the shared one,

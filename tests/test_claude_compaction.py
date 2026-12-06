@@ -1272,6 +1272,14 @@ class AdapterTest(Fixture):
         same = dataclasses.replace(opened.settings.builder, fallback_model='claude-sonnet-5-5')
         self.assertEqual(opened.source.fallback_problem(same),
                          'the backup model claude-sonnet-5-5 is the same model as sonnet here')
+        # One the models leave out is "not allowed", also one that takes no effort (qa-compaction: claude-haiku-4-5 was
+        # noted as taking no effort, which hid what to fix).
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': 'claude-haiku-4-5'}}}})
+        notes = plugins.settings_of(self.root, 'compaction')[3]
+        self.assertTrue(any("fallback_model 'claude-haiku-4-5' is not used" in note and 'not allowed' in note
+                            for note in notes), notes)
+        configure(self.root, {'harnesses': {'claude': {'enabled': True,
+                                                       'builder': {'fallback_model': 'claude-sonnet-4-6'}}}})
         command = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertIn('MV2_COMPACTION', command.environment)
         self.assertNotIn('problem', command.plugins['plugins']['compaction'])

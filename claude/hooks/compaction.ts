@@ -178,8 +178,9 @@ export function progressLine(event: Event): string | undefined {
   return undefined
 }
 
-// The log line for one error event: every error is logged, retried or not. A refusal is shown only through its
-// two notices (the first refusal and the outcome, as "notice" events): its tries are in the log and build.log.
+// The log line for one error event: every error but a refusal is shown, retried or not. A refusal is shown only
+// through its two notices (the first refusal and the backup taking over, as "notice" events) or the failure that
+// says why it stopped the compaction: each try is in build.log (qa-compaction: seven lines for one refused turn).
 export function errorLine(event: Event): string {
   const where = subject(event)
   const retry = event.retrying
@@ -274,8 +275,10 @@ async function install($: EngineInterface, trigger: string, instructions: string
       if (line !== undefined) showProgress($, line)
     } else if (event.event === "error") {
       const line = errorLine(event)
-      $.ui.log(line)
-      if (event.kind !== "refused") $.ui.toast(line, { timeoutMs: 8000 })
+      if (event.kind !== "refused") {
+        $.ui.log(line)
+        $.ui.toast(line, { timeoutMs: 8000 })
+      }
       if (event.retrying && event.wait) {
         showProgress($, `compacting · ${String(event.kind)} on ${subject(event)}, retrying in ${Math.round(number(event.wait))}s`)
       }

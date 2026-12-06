@@ -43,10 +43,11 @@ def fallback(source: CompactionSource, builder: Builder, failures: int, where: s
                                            f'{source.harness}.builder.fallback_model={default}`' if default else '')
     unused = (f'the backup model {model} is the model itself' if model == builder.model
               else source.fallback_problem(builder))
+    # build.log only: the person's notice says it once (Refusals), and the failure says why it can't.
     if unused is not None:
-        reporter.info(f'{where}: {builder.model} refused {failures} times; the fallback {model} is not used: {unused}')
+        reporter.store.log(f'{where}: {builder.model} refused {_times(failures)}; the fallback {model} is not used: {unused}')
         return unused
-    reporter.info(f'{where}: {builder.model} refused {failures} times; continuing with {model}')
+    reporter.store.log(f'{where}: {builder.model} refused {_times(failures)}; continuing with {model}')
     return replace(builder, model=model)
 
 
@@ -56,9 +57,9 @@ def _times(count: int) -> str:
 
 class Refusals:
     """The person's notices for one turn's or summary's refusals: one when the model first refuses it, and one with
-    the outcome, the backup model taking over or why it can't; every try is in build.log (the user's choice,
-    2026-12-06). `named` is what was refused ("the summary of turn 1,234 of 1,903"), `title` the outcome's subject
-    ("Turn 1,234")."""
+    the outcome; every try is in build.log (the user's choice, 2026-12-06). The outcome is the backup model taking
+    over, or the reason the turn fails, which the compaction's failure then says, so it is never shown twice.
+    `named` is what was refused ("the summary of turn 1,234 of 1,903"), `title` the outcome's subject ("Turn 1,234")."""
 
     def __init__(self, build, named: str, title: str):
         self.build, self.named, self.title = build, named, title
@@ -79,18 +80,15 @@ class Refusals:
         if retrying:
             return None
         if on_backup:
-            reason = f'{self.first[0] if self.first else settings.model} and the backup {builder.model} both refused it'
-        else:
-            switched = fallback(self.build.source, builder, failures, where, reporter)
-            if not isinstance(switched, str):
-                again = f'still {verb} after {failures - 1} more {"try" if failures == 2 else "tries"}' if failures > 1 \
-                    else verb
-                reporter.notice(f'{self.title}: {again}; the backup model {switched.model} takes over (setting: '
-                                f'harnesses.{self.build.source.harness}.builder.fallback_model).')
-                return switched
-            reason = f'{verb} {_times(failures)}, and {switched}'
-        reporter.notice(f'{self.title} could not be summarized: {reason}.')
-        return reason
+            return f'{self.first[0] if self.first else settings.model} and the backup {builder.model} both refused it'
+        switched = fallback(self.build.source, builder, failures, where, reporter)
+        if isinstance(switched, str):
+            who = f"{flagged}'s safeguards" if flagged else builder.model
+            return f'{who} {verb} it {_times(failures)}, and {switched}'
+        again = f'still {verb} after {failures - 1} more {"try" if failures == 2 else "tries"}' if failures > 1 else verb
+        reporter.notice(f'{self.title}: {again}; the backup model {switched.model} takes over (setting: '
+                        f'harnesses.{self.build.source.harness}.builder.fallback_model).')
+        return switched
 
 
 class BuildFailed(Exception):

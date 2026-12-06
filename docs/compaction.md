@@ -449,15 +449,15 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   Earlier versions ran
   `claude -p` themselves and could leave an empty folder per agent under
   `~/.claude/projects/`; those hold no files and can be deleted.
-- **When a turn is refused.** During a compaction you see two notices, never
-  one per try: when the model first refuses a turn ("Sonnet 5.5's safeguards
-  flagged the summary of turn 1,234 of 1,903. Trying again (up to 3 times).")
-  and the outcome: the fallback model taking over, or why the turn could not be
-  summarized (no fallback, with the command that sets one; a fallback this
-  universe doesn't allow, with where to allow it; or both models refusing it).
-  Turns are counted as `trees N/M` counts them. Every try is in `build.log`. A
-  turn that can't be summarized stops the compaction with that reason: it is
-  never kept whole instead. In build logs of 2026-12, every refusal was the
+- **When a turn is refused.** During a compaction a refused turn shows two
+  lines, never one per try: when the model first refuses it ("Sonnet 5.5's
+  safeguards flagged the summary of turn 1,234 of 1,903. Trying again (up to 3
+  times).") and the outcome. The outcome is the fallback model taking over, or
+  the compaction failing with why the turn could not be summarized: no
+  fallback, with the command that sets one; a fallback this universe doesn't
+  allow, with where to allow it; or both models refusing it. Turns are counted
+  as `trees N/M` counts them. Every try is in `build.log`. A turn that can't be
+  summarized stops the compaction: it is never kept whole instead. In build logs of 2026-12, every refusal was the
   model's safeguards flagging the request, never the model's own refusal, and
   most turns were built on a later try with the same model.
 - **History across compactions.** Claude keeps every row in the transcript and

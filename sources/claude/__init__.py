@@ -101,7 +101,9 @@ def effort_for(harness, model, effort):
         return effort
     if effort is not None:
         plain = harness.check(model)
-        if plain.ok and plain.verified and _takes_none(harness, plain.model):
+        if not plain.ok:  # the model itself can't be used here (qa-compaction: "does not take an effort" for one
+            raise NotTaken(plain.reason)  # harness.json leaves out), which matters more than its effort
+        if plain.verified and _takes_none(harness, plain.model):
             return None
     raise NotTaken(found.reason)
 

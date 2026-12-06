@@ -131,7 +131,8 @@ describe('session.compact', () => {
     await $.session.compact({ trigger: 'manual', messages: offered })
     expect(w.toasts.slice(0, 3)).toEqual([`mv2 compaction: ${first}`, `mv2 compaction: ${outcome}`,
       'mv2 compaction: turn turn-aaa: rate_limit: HTTP 429 (retry 1/10 in 20s)'])  // other errors still show
-    expect(w.logs).toContain('mv2 compaction: turn turn-aaa: refused: API Error: flagged (retry 2/3)')  // every try logged
+    // qa-compaction: each try was a notice in the conversation too (seven lines); build.log keeps them
+    expect(w.logs.filter((line) => line.includes('flagged'))).toEqual([`mv2 compaction: ${first}`, `mv2 compaction: ${outcome}`])
   })
 
   test('a failed install skips with its reason and never falls back to Claude', async ($, on) => {

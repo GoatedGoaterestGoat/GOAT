@@ -462,7 +462,8 @@ class BuildTest(AgentTest):
     def test_a_turn_still_refused_after_its_retries_continues_with_the_fallback_model(self):
         """One refused turn fails the whole compaction, so the fallback model takes over from the merges already made,
         and no fallback fails the turn instead, as does one the harness won't run, which is then never asked. The
-        person sees two notices, the first refusal and the outcome, never one per try (the user, 2026-12-06)."""
+        person sees the first refusal and the outcome, never one per try (the user, 2026-12-06); a failure's reason is
+        the compaction's own failure, never a notice too (qa-compaction saw seven lines for one turn)."""
         source = FakeSource([turn('t', 4)])
         original, models = source.merge, []
         refusals = iter([None, 'refused', 'refused', None, None])
@@ -480,6 +481,7 @@ class BuildTest(AgentTest):
         self.assertEqual(build.turns([t]), {})
         self.assertEqual(models, ['strong', 'strong', 'strong', 'lenient', 'lenient'])
         self.assertIn('turn t: strong refused 2 times; continuing with lenient', (self.store.directory / 'build.log').read_text())
+        self.assertEqual(self.events.of('log'), [])  # build.log's lines are not the person's
         stored = json.loads(self.store.tree_path('t').read_text())
         self.assertEqual([merge['model'] for merge in stored['merges']], ['strong', 'lenient', 'lenient'])
         self.assertEqual([event['message'] for event in self.events.of('notice')], [
@@ -492,11 +494,13 @@ class BuildTest(AgentTest):
         set_one = ('no backup model is set. Set one with `mv2 plugins settings compaction --set '
                    'harnesses.fake.builder.fallback_model=lenient`')
         cases = [('none set', config.Builder(model='strong', fallback_model=None, turn_retries=1,
-                                             rate_limit=FAST.rate_limit), None, 2, f'refused 2 times, and {set_one}'),
+                                             rate_limit=FAST.rate_limit), None, 2, f'strong refused it 2 times, and {set_one}'),
                  # reviewer-agy: with one retry, a notice on every try looks the same as one on the first
                  ('retried twice', config.Builder(model='strong', fallback_model=None, turn_retries=2,
-                                                  rate_limit=FAST.rate_limit), None, 3, f'refused 3 times, and {set_one}'),
-                 ('not allowed', builder, not_allowed, 2, f'refused 2 times, and {not_allowed}'),
+                                                  rate_limit=FAST.rate_limit), None, 3, f'strong refused it 3 times, and {set_one}'),
+                 ('not allowed', builder, not_allowed, 2, f'strong refused it 2 times, and {not_allowed}'),
+                 # no retries: nothing to try again, and "1 time" (qa-compaction saw "1 times")
+                 ('no retries', replace(builder, turn_retries=0), not_allowed, 1, f'strong refused it 1 time, and {not_allowed}'),
                  ('both refuse', builder, None, 4, 'strong and the backup lenient both refused it')]
         for name, chosen, unused, calls, reason in cases:
             with self.subTest(name):
@@ -507,14 +511,15 @@ class BuildTest(AgentTest):
                 failures = Build(source, self.store, chosen, self.reporter).turns(source.turns())
                 self.assertEqual(failures['v'], reason)
                 self.assertEqual(source.calls, calls)
+                first = ([f'strong refused the summary of turn v. Trying again (up to {chosen.turn_retries} '
+                          f'time{"s" if chosen.turn_retries > 1 else ""}).'] if chosen.turn_retries else [])
                 takeover = (['Turn v: still refused after 1 more try; the backup model lenient takes over '
                              '(setting: harnesses.fake.builder.fallback_model).'] if name == 'both refuse' else [])
-                self.assertEqual([event['message'] for event in self.events.of('notice')], [
-                    f'strong refused the summary of turn v. Trying again (up to {chosen.turn_retries} '
-                    f'time{"s" if chosen.turn_retries > 1 else ""}).', *takeover,
-                    f'Turn v could not be summarized: {reason}.'])
+                self.assertEqual([event['message'] for event in self.events.of('notice')], [*first, *takeover])
+                self.assertEqual(self.events.of('log'), [])
         log = (self.store.directory / 'build.log').read_text()
         self.assertIn(f'turn v: strong refused 2 times; the fallback lenient is not used: {not_allowed}', log)
+        self.assertIn(f'turn v: strong refused 1 time; the fallback lenient is not used: {not_allowed}', log)
 
     def test_a_turn_another_builder_holds_is_waited_for_or_left(self):
         """A compaction waits for the background builder's tree instead of paying for it twice, and the background
@@ -765,12 +770,12 @@ class SpanReviewTest(AgentTest):
                 else:
                     with self.assertRaises(levels.SummaryFailed) as caught:
                         summaries.ensure(source.turns(), [levels.Span(1, 0)])
-                    self.assertIn('refused', str(caught.exception))
+                    self.assertEqual(caught.exception.reason, "strong refused it 2 times, and Model 'lenient' is not allowed")
                     self.assertEqual(models, ['strong', 'strong'])
                     self.assertIn("the fallback lenient is not used: Model 'lenient' is not allowed", log.read_text())
-                    outcome = "Turns 1–100 could not be summarized: refused 2 times, and Model 'lenient' is not allowed."
+                    outcome = None  # the compaction's failure says it
                 # A summary's notices name its turns, never as one turn (reviewer-agy).
-                self.assertEqual([event['message'] for event in events.of('notice')], [first, outcome])
+                self.assertEqual([event['message'] for event in events.of('notice')], [first, *filter(None, [outcome])])
 
     def test_a_summary_is_built_again_when_its_responses_or_its_earlier_context_change(self):
         """A turn ID names its prompt row only, and a later summary is written from the earlier ones; a summary kept
@@ -903,9 +908,9 @@ class EntryPointTest(AgentTest):
         super().setUp()
         self.directory = self.root / 'state/agents/a'
 
-    def patched(self, source, enabled=True, background=True):
+    def patched(self, source, enabled=True, background=True, builder=None):
         settings = config.Settings(enabled, config.Schedule('last_k_raw', 0, 1),
-                                   config.Builder(background=background, rate_limit=FAST.rate_limit))
+                                   builder or config.Builder(background=background, rate_limit=FAST.rate_limit))
         agent = pipeline.Agent(self.root, self.directory, 'fake', settings, source)
         return patch.object(entry, '_agent', return_value=agent)
 
@@ -1028,7 +1033,7 @@ class EntryPointTest(AgentTest):
         cases = [('a turn without its tree', FakeSource(two(), [MergeError('usage_limit', 'limit reached')]), {},
                   'Could not build 1 summary tree', 1),
                  ('a turn the model refuses', FakeSource(two(), [MergeError('refused', 'no')] * 8), {},
-                  'Could not build 1 summary tree(s): turn 1: refused 4 times, and no backup model is set', 4),
+                  'refused it 4 times, and no backup model is set', 4),
                  ('nothing to compact', FakeSource([]), {}, 'no conversation', 0),
                  ('arguments it does not understand', FakeSource(two()), {'instructions': 'keep the plan'},
                   "unknown argument 'keep'", 0),
@@ -1054,6 +1059,29 @@ class EntryPointTest(AgentTest):
                 self.assertIsNotNone(lock)  # no lock was left behind
                 lock.release()
         self.assertIn('ZeroDivisionError', (self.directory / 'compaction/build.log').read_text())
+
+    def test_a_compaction_shows_a_refused_turn_as_its_first_refusal_and_its_outcome_only(self):
+        """What a session shows of one compaction: the hook (compaction.ts) shows notices, log lines and every error but
+        a refusal, so a line added on any of them shows per try; qa-compaction saw seven lines for one refused turn in a
+        live /compact while the notice test passed. Every try stays in build.log."""
+        def shown(events):  # as compaction.ts's install() shows them
+            return [e['message'] for e in events.items if e['event'] in ('notice', 'log')
+                    or e['event'] == 'error' and e['kind'] != 'refused']
+        first = 'strong refused the summary of turn 1 of 2. Trying again (up to 3 times).'
+        cases = [('the backup takes over', 'lenient', 0, [first, 'Turn 1: still refused after 3 more tries; the backup model '
+                                                          'lenient takes over (setting: harnesses.fake.builder.fallback_model).']),
+                 ('no backup', False, 1, [first])]
+        for name, fallback, code, refusals in cases:
+            with self.subTest(name):
+                events = Events()  # each case its own turns: the first one's trees are kept
+                source = FakeSource([turn(f'{name[0]}0', 3), turn(f'{name[0]}1', 2)], [MergeError('refused', 'no')] * 4)
+                builder = config.Builder(model='strong', fallback_model=fallback, background=False, rate_limit=FAST.rate_limit)
+                with self.patched(source, builder=builder):
+                    self.assertEqual(entry.install(str(self.directory), {'trigger': 'manual'}, events), code)
+                self.assertEqual([line for line in shown(events) if 'refused' in line], refusals)
+                if code:  # the failure says why, once
+                    self.assertIn('strong refused it 4 times, and no backup model is set', events.items[-1]['message'])
+        self.assertEqual((self.directory / 'compaction/build.log').read_text().count('0: refused: no'), 8)
 
     def test_status_counts_completed_turns_with_their_tree_and_the_item_shows_it(self):
         """"trees N/M" counts completed turns and those with their tree (one leaf is its own, none needs none), the item

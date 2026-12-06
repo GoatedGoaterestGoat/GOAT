@@ -178,7 +178,8 @@ export function progressLine(event: Event): string | undefined {
   return undefined
 }
 
-// The notice for one error event: every error is shown, retried or not.
+// The log line for one error event: every error is logged, retried or not. A refusal is shown only through its
+// two notices (the first refusal and the outcome, as "notice" events): its tries are in the log and build.log.
 export function errorLine(event: Event): string {
   const where = subject(event)
   const retry = event.retrying
@@ -274,12 +275,16 @@ async function install($: EngineInterface, trigger: string, instructions: string
     } else if (event.event === "error") {
       const line = errorLine(event)
       $.ui.log(line)
-      $.ui.toast(line, { timeoutMs: 8000 })
+      if (event.kind !== "refused") $.ui.toast(line, { timeoutMs: 8000 })
       if (event.retrying && event.wait) {
         showProgress($, `compacting · ${String(event.kind)} on ${subject(event)}, retrying in ${Math.round(number(event.wait))}s`)
       }
     } else if (event.event === "log") {
       $.ui.log(`mv2 compaction: ${String(event.message)}`)
+    } else if (event.event === "notice") {  // for the person: a turn first refused, and the outcome
+      const line = `mv2 compaction: ${String(event.message)}`
+      $.ui.log(line)
+      $.ui.toast(line, { timeoutMs: 8000 })
     } else if (event.event === "message") {
       returned.push(event.message as Message)
     } else if (event.event === "result") {

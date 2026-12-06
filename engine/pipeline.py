@@ -181,6 +181,7 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
         raise CompactionError('There is no conversation to compact yet')
     store = agent.store
     build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
+    build.place(turns)
     # The oldest turns as span summaries, once enough turns have completed after them (levels.py); a summary
     # not built yet is built now, and one that cannot be built stops the compaction, as a tree does.
     spans = levels.layout(ended_count(agent.source, every, store.turn_end()))
@@ -201,7 +202,7 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
         reporter.info(f'building {len(missing)} missing summary tree(s)')
         failures = build.turns(missing)
         if failures:
-            reasons = '; '.join(f'turn {turn_id[:8]}: {reason}' for turn_id, reason in failures.items())
+            reasons = '; '.join(f'{build.name(turn_id)}: {reason}' for turn_id, reason in failures.items())
             raise CompactionError(f'Could not build {len(failures)} summary tree(s): {reasons}')
     frontiers = {turn.id: frontier_for(turn, shares[turn.id]) for turn in rest}
     payload = agent.source.render(rest, frontiers, offered, images, summaries)

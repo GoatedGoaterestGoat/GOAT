@@ -710,7 +710,15 @@ class MergeTest(Fixture):
         with self.assertRaises(MergeError) as caught:
             merge.run(Source(api.Reply(text='[reasoning_extraction]', stop='refusal')), turn, list(turn.leaves),
                       config.Builder(model='sonnet'))
-        self.assertEqual(caught.exception.kind, 'refused')
+        self.assertEqual((caught.exception.kind, caught.exception.flagged), ('refused', None))
+        # Claude Code's words when the model's safeguards flag a request, as the user saw them (2026-12-03): the
+        # notice names the safeguards instead of quoting Claude Code's advice to rephrase in a new session.
+        said = ("API Error: Sonnet 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup). This "
+                "sometimes happens with safe, normal conversations. Claude Code can't respond to this message with "
+                "Sonnet 5.5. Try rephrasing the request in a new session or change your model.")
+        with self.assertRaises(MergeError) as caught:
+            merge.run(Source(api.RunError(said, kind='refused')), turn, list(turn.leaves), config.Builder(model='sonnet'))
+        self.assertEqual((caught.exception.kind, caught.exception.flagged), ('refused', 'Sonnet 5.5'))
 
     def test_a_compaction_stored_between_the_two_reads_is_never_read_half(self):
         """The PR B reviewer's recheck: GOAT read its turn list and its rows in two reads, and took the summary from
@@ -1222,22 +1230,36 @@ class AdapterTest(Fixture):
         file = self.root / 'plugin-settings' / 'compaction.json'
         value['settings']['models'] = {'claude-sonnet-5-5': {}, 'claude-haiku-5-5': {}}
         write(harness_json, value)
-        # GOAT's defaults need no model a listed harness may leave out (the user, 2026-11-13: no fallback by default),
-        # so a fresh universe like Silicon23's starts with no note, and mv2 doctor clean.
+        # GOAT's default fallback, Sonnet 4.6, also where the file says null as GOAT's defaults file writes it (the user,
+        # 2026-12-06): a universe whose models leave it out gets no note, so a fresh one like Silicon23's starts with
+        # mv2 doctor clean, and a refused turn says how to allow it. false means none.
+        for written, fallback in (({}, 'claude-sonnet-4-6'), ({'fallback_model': None}, 'claude-sonnet-4-6'),
+                                  ({'fallback_model': False}, None)):
+            with self.subTest(written=written):
+                configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': written}}})
+                self.assertEqual(plugins.settings_of(self.root, 'compaction')[3], ())
+                opened = support.open_agent(self.root, self.agent_dir.name)
+                self.assertEqual(opened.settings.builder.fallback_model, fallback)
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
-        self.assertEqual(plugins.settings_of(self.root, 'compaction')[3], ())
-        # A fallback set but not allowed: on, building with the model; the settings' notes say the fallback isn't used.
+        opened = support.open_agent(self.root, self.agent_dir.name)
+        self.assertEqual(opened.source.fallback_problem(opened.settings.builder), "the backup model claude-sonnet-4-6 "
+                         "isn't allowed here. Add it to the models in harnesses/claude/harness.json")
+        # A fallback named but not allowed: on, building with the model; the settings' notes say the fallback isn't used.
         configure(self.root, {'harnesses': {'claude': {'enabled': True,
                                                        'builder': {'fallback_model': 'claude-sonnet-4-6'}}}})
         self.assertIsNone(support.state(self.root, 'claude', 'claude')[1])
         _, problem, _, notes = plugins.settings_of(self.root, 'compaction')
         self.assertIsNone(problem)
         self.assertTrue(any("fallback_model 'claude-sonnet-4-6' is not used" in note for note in notes), notes)
-        # A build asks the same before a refused turn switches, so it never runs a model the harness won't run.
+        # A build asks the same before a refused turn switches, so it never runs a model the harness won't run, nor
+        # the model itself again (`sonnet` is claude-sonnet-5-5 here).
         opened = support.open_agent(self.root, self.agent_dir.name)
         self.assertIn('claude-sonnet-4-6', opened.source.fallback_problem(opened.settings.builder) or '')
-        allowed = dataclasses.replace(opened.settings.builder, fallback_model='claude-sonnet-5-5')
+        allowed = dataclasses.replace(opened.settings.builder, fallback_model='claude-haiku-5-5')
         self.assertIsNone(opened.source.fallback_problem(allowed))
+        same = dataclasses.replace(opened.settings.builder, fallback_model='claude-sonnet-5-5')
+        self.assertEqual(opened.source.fallback_problem(same),
+                         'the backup model claude-sonnet-5-5 is the same model as sonnet here')
         command = self.adapter.spawn(LaunchContext('spawn', self.values()))
         self.assertIn('MV2_COMPACTION', command.environment)
         self.assertNotIn('problem', command.plugins['plugins']['compaction'])
@@ -1833,7 +1855,7 @@ class InstallTest(Fixture):
         building, and spending."""
         import signal, threading, time
         configure(self.root, {'harnesses': {'claude': {'enabled': True,
-                                                       'builder': {'fallback_model': None, 'turn_retries': 0}}}})
+                                                       'builder': {'fallback_model': False, 'turn_retries': 0}}}})
         self.write_transcript(self.tasks(3).rows)
         command = compaction('command')
         build = dict(agent=self.agent_dir.name, scheduler='last_k_raw', k=0, budget=0, build=True)
@@ -1873,7 +1895,7 @@ class InstallTest(Fixture):
         """mv2 compaction AGENT --build readies what /compact needs: without the span summaries, /compact would still
         stop to build them; --plan then shows them built and the turns they stand for."""
         import time
-        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': False}}}})
         self.write_transcript(self.tasks(3).rows)
         Store(self.agent_dir).mark_turn_end(str(int(time.time() * 1000)))  # all three turns have ended
         command, levels = compaction('command'), compaction('engine.levels')
@@ -1888,7 +1910,7 @@ class InstallTest(Fixture):
         """Recheck of ccd513e, through the real reader: a transcript row rewritten in place keeps its UUID and size,
         and a summary checked by rows and sizes alone kept describing the old text."""
         import time
-        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': False}}}})
         r = Rows()
         replies = []
         for index in range(200):
@@ -1915,7 +1937,7 @@ class InstallTest(Fixture):
         every turn. A turn mv2 never marks finished (a typed /rename) shifts every position after it, so each side
         rejected the other's summaries and they rebuilt them at every /compact, for the rest of the session."""
         import time
-        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': False}}}})
         r = Rows()
         r.user('Task 0', 'p0')
         r.assistant('m0', {'type': 'text', 'text': 'did task 0'}, 5)
@@ -1951,7 +1973,7 @@ class InstallTest(Fixture):
         follow-ups as several prompts and one reply); both were refused at every attempt, so every later /compact
         and --build failed for good."""
         import time
-        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': None}}}})
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': False}}}})
         r = Rows()
         r.user('Task 0', 'p0')
         r.user('And one more thing for task 0', 'q0')  # a follow-up queued while the agent worked: no reply of its own

@@ -53,7 +53,7 @@ def _stderr(event):
         failed = event.get('failed') or 0  # a failed turn is finished, not built
         print(f"built {event['turns_done'] - failed}/{event['turns']} turn(s)" + (f', {failed} failed' if failed else ''),
               file=sys.stderr)
-    elif event.get('event') == 'log':
+    elif event.get('event') in ('log', 'notice'):
         print(event['message'], file=sys.stderr)
 
 
@@ -100,6 +100,7 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
         cancel = threading.Event()
         with _interrupt_cancels(cancel, target.source):
             builder = Build(target.source, store, target.settings.builder, Reporter(store, _stderr), cancel)
+            builder.place(turns)
             built = 0
             try:
                 # The trees, then the span summaries a compaction now would use, so it need not wait for them; then

@@ -461,7 +461,8 @@ class BuildTest(AgentTest):
 
     def test_a_turn_still_refused_after_its_retries_continues_with_the_fallback_model(self):
         """One refused turn fails the whole compaction, so the fallback model takes over from the merges already made,
-        and a fallback of null fails the turn instead, as does one the harness won't run, which is then never asked."""
+        and no fallback fails the turn instead, as does one the harness won't run, which is then never asked. The
+        person sees two notices, the first refusal and the outcome, never one per try (the user, 2026-12-06)."""
         source = FakeSource([turn('t', 4)])
         original, models = source.merge, []
         refusals = iter([None, 'refused', 'refused', None, None])
@@ -469,29 +470,51 @@ class BuildTest(AgentTest):
         def merge(t, frontier, builder):
             models.append(builder.model)
             if next(refusals):
-                raise MergeError('refused', 'no')
+                raise MergeError('refused', 'no', flagged='Sonnet 5.5')
             return original(t, frontier, builder)
         source.merge = merge
         builder = config.Builder(model='strong', fallback_model='lenient', turn_retries=1, rate_limit=FAST.rate_limit)
         t = source.turns()[0]
-        self.assertEqual(Build(source, self.store, builder, self.reporter).turns([t]), {})
+        build = Build(source, self.store, builder, self.reporter)
+        build.place([turn('earlier', 2), t])
+        self.assertEqual(build.turns([t]), {})
         self.assertEqual(models, ['strong', 'strong', 'strong', 'lenient', 'lenient'])
         self.assertIn('turn t: strong refused 2 times; continuing with lenient', (self.store.directory / 'build.log').read_text())
         stored = json.loads(self.store.tree_path('t').read_text())
         self.assertEqual([merge['model'] for merge in stored['merges']], ['strong', 'lenient', 'lenient'])
-        source = FakeSource([turn('u', 3)], [MergeError('refused', 'no')] * 4)
-        failures = Build(source, self.store, config.Builder(fallback_model=None, turn_retries=1, rate_limit=FAST.rate_limit),
-                         self.reporter).turns(source.turns())
-        self.assertIn('refused', failures['u'])
-        self.assertEqual(source.calls, 2)
-        # qa-compaction (2026-12-03): build.log said it continued with a fallback the harness then refused to run.
-        source = FakeSource([turn('v', 3)], [MergeError('refused', 'no')] * 4)
-        source.fallback_unused = "Model 'lenient' is not allowed"
-        failures = Build(source, self.store, builder, self.reporter).turns(source.turns())
-        self.assertIn('refused', failures['v'])
-        self.assertEqual(source.calls, 2)
+        self.assertEqual([event['message'] for event in self.events.of('notice')], [
+            "Sonnet 5.5's safeguards flagged the summary of turn 2 of 2. Trying again (up to 1 time).",
+            'Turn 2: still flagged after 1 more try; the backup model lenient takes over '
+            '(setting: harnesses.fake.builder.fallback_model).'])
+        # Each way it can't go on, said once, with what to do. qa-compaction (2026-12-03): build.log said it continued
+        # with a fallback the harness then refused to run.
+        not_allowed = "the backup model lenient isn't allowed here. Add it to the models in harnesses/fake/harness.json"
+        set_one = ('no backup model is set. Set one with `mv2 plugins settings compaction --set '
+                   'harnesses.fake.builder.fallback_model=lenient`')
+        cases = [('none set', config.Builder(model='strong', fallback_model=None, turn_retries=1,
+                                             rate_limit=FAST.rate_limit), None, 2, f'refused 2 times, and {set_one}'),
+                 # reviewer-agy: with one retry, a notice on every try looks the same as one on the first
+                 ('retried twice', config.Builder(model='strong', fallback_model=None, turn_retries=2,
+                                                  rate_limit=FAST.rate_limit), None, 3, f'refused 3 times, and {set_one}'),
+                 ('not allowed', builder, not_allowed, 2, f'refused 2 times, and {not_allowed}'),
+                 ('both refuse', builder, None, 4, 'strong and the backup lenient both refused it')]
+        for name, chosen, unused, calls, reason in cases:
+            with self.subTest(name):
+                self.events.items.clear()
+                source = FakeSource([turn('v', 3)], [MergeError('refused', 'no')] * 4)
+                source.fallback_unused = unused
+                source.builder_defaults = {**source.builder_defaults, 'fallback_model': 'lenient'}
+                failures = Build(source, self.store, chosen, self.reporter).turns(source.turns())
+                self.assertEqual(failures['v'], reason)
+                self.assertEqual(source.calls, calls)
+                takeover = (['Turn v: still refused after 1 more try; the backup model lenient takes over '
+                             '(setting: harnesses.fake.builder.fallback_model).'] if name == 'both refuse' else [])
+                self.assertEqual([event['message'] for event in self.events.of('notice')], [
+                    f'strong refused the summary of turn v. Trying again (up to {chosen.turn_retries} '
+                    f'time{"s" if chosen.turn_retries > 1 else ""}).', *takeover,
+                    f'Turn v could not be summarized: {reason}.'])
         log = (self.store.directory / 'build.log').read_text()
-        self.assertIn("turn v: strong refused 2 times; the fallback lenient is not used: Model 'lenient' is not allowed", log)
+        self.assertIn(f'turn v: strong refused 2 times; the fallback lenient is not used: {not_allowed}', log)
 
     def test_a_turn_another_builder_holds_is_waited_for_or_left(self):
         """A compaction waits for the background builder's tree instead of paying for it twice, and the background
@@ -718,6 +741,7 @@ class SpanReviewTest(AgentTest):
         review of 8ade2abc): a summary still refused goes on with the fallback; one the harness won't run is never asked."""
         for name, unused in (('a', None), ('b', "Model 'lenient' is not allowed")):
             with self.subTest(unused=unused):
+                events = Events()
                 source = FakeSource([turn(f't{i}', 1) for i in range(100)])
                 source.fallback_unused = unused
                 source.summary_failures = [MergeError('refused', 'no')] * 2
@@ -729,18 +753,24 @@ class SpanReviewTest(AgentTest):
                 source.summarize = recording
                 agent = self.agent(source, name)
                 builder = config.Builder(model='strong', fallback_model='lenient', turn_retries=1, rate_limit=FAST.rate_limit)
-                summaries = levels.Summaries(Build(source, agent.store, builder, Reporter(agent.store)))
+                summaries = levels.Summaries(Build(source, agent.store, builder, Reporter(agent.store, events)))
                 log = agent.store.directory / 'build.log'
+                first = 'strong refused the summary of turns 1–100. Trying again (up to 1 time).'
                 if unused is None:
                     summaries.ensure(source.turns(), [levels.Span(1, 0)])
                     self.assertEqual(models, ['strong', 'strong', 'lenient'])
                     self.assertIn('strong refused 2 times; continuing with lenient', log.read_text())
+                    outcome = ('Turns 1–100: still refused after 1 more try; the backup model lenient takes over '
+                               '(setting: harnesses.fake.builder.fallback_model).')
                 else:
                     with self.assertRaises(levels.SummaryFailed) as caught:
                         summaries.ensure(source.turns(), [levels.Span(1, 0)])
                     self.assertIn('refused', str(caught.exception))
                     self.assertEqual(models, ['strong', 'strong'])
                     self.assertIn("the fallback lenient is not used: Model 'lenient' is not allowed", log.read_text())
+                    outcome = "Turns 1–100 could not be summarized: refused 2 times, and Model 'lenient' is not allowed."
+                # A summary's notices name its turns, never as one turn (reviewer-agy).
+                self.assertEqual([event['message'] for event in events.of('notice')], [first, outcome])
 
     def test_a_summary_is_built_again_when_its_responses_or_its_earlier_context_change(self):
         """A turn ID names its prompt row only, and a later summary is written from the earlier ones; a summary kept
@@ -987,15 +1017,18 @@ class EntryPointTest(AgentTest):
         self.assertEqual(events.items[-1]['stats']['scheduler_from'], 'universe')
 
     def test_install_fails_with_a_message_instead_of_a_partial_result(self):
-        """A compaction that cannot finish (a turn without its tree, nothing read, arguments it does not understand,
-        a crash, another compaction running) says why, installs nothing and leaves no lock; a partial install
-        replaces the live conversation with less of it."""
+        """A compaction that cannot finish (a turn without its tree, a turn the model refuses, nothing read, arguments it
+        does not understand, a crash, another compaction running) says why, installs nothing and leaves no lock; a
+        partial install replaces the live conversation with less of it, and a refused turn is never kept raw instead
+        (the user, 2026-12-06)."""
         def two():
             return [turn('t0', 3), turn('t1', 2)]
         crashing = FakeSource(two())
         crashing.render = lambda *args: 1 / 0
         cases = [('a turn without its tree', FakeSource(two(), [MergeError('usage_limit', 'limit reached')]), {},
                   'Could not build 1 summary tree', 1),
+                 ('a turn the model refuses', FakeSource(two(), [MergeError('refused', 'no')] * 8), {},
+                  'Could not build 1 summary tree(s): turn 1: refused 4 times, and no backup model is set', 4),
                  ('nothing to compact', FakeSource([]), {}, 'no conversation', 0),
                  ('arguments it does not understand', FakeSource(two()), {'instructions': 'keep the plan'},
                   "unknown argument 'keep'", 0),

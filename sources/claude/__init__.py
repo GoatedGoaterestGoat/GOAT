@@ -62,10 +62,13 @@ def _wait(event, seconds) -> bool:
 
 # Claude's builder settings where the settings file gives none. Sonnet 5.5 builds;
 # Sonnet 4.6 (which refused nothing in testing but builds nearly flat trees)
-# takes over a turn Sonnet 5.5 still refuses. claude_max_retries (the builder's
+# takes over a turn Sonnet 5.5's safeguards still flag: the default fallback, also
+# where the file says null (false: none). A universe whose models leave it out
+# skips it without a note. claude_max_retries (the builder's
 # transport_retries, stored under Claude's own name so an older GOAT reads it
 # too) is Claude Code's quick retries inside each call (CLAUDE_CODE_MAX_RETRIES).
-BUILDER_DEFAULTS = {'model': 'sonnet', 'fallback_model': None, 'effort': 'medium',
+DEFAULT_FALLBACK = 'claude-sonnet-4-6'
+BUILDER_DEFAULTS = {'model': 'sonnet', 'fallback_model': DEFAULT_FALLBACK, 'effort': 'medium',
                     'claude_max_retries': 3}
 
 
@@ -107,7 +110,8 @@ def check_builder(builder, harness=None, notes=None):
     """Raise ValueError naming the field when Claude cannot build trees with these settings. With `harness` (the
     universe's api.Harness) the model and effort are checked against the models Claude takes; without one (or when it
     can't tell), only what needs no harness. A fallback model the harness won't run never stops compaction (the model
-    builds every tree it doesn't refuse): it is added to `notes`, and a turn the model still refuses then fails. It runs
+    builds every tree it doesn't refuse): a named one is added to `notes`, the default one is skipped without a note
+    (a universe whose models leave it out), and a turn the model still refuses then fails. It runs
     in capability checks and launches, so it starts nothing: transport_retries is checked against Claude's own range,
     and the run checks it again before a merge."""
     if not builder.model:
@@ -121,7 +125,7 @@ def check_builder(builder, harness=None, notes=None):
             except NotTaken as error:
                 raise ValueError(f'model {builder.model!r}: {error}') from None
             fallback = builder.fallback_model
-            if fallback and fallback != builder.model:
+            if fallback and fallback != builder.model and builder.fallback_named:
                 try:
                     effort_for(harness, fallback, builder.effort)
                 except NotTaken as error:
@@ -172,12 +176,19 @@ class ClaudeCompaction:
 
     def fallback_problem(self, builder):
         harness = self._harness()
-        if harness is None or not builder.fallback_model:
+        fallback = builder.fallback_model
+        if harness is None or not fallback:
             return None
         try:
-            effort_for(harness, builder.fallback_model, builder.effort)
+            effort_for(harness, fallback, builder.effort)
+            found, own = harness.check(fallback), harness.check(builder.model)
+            if found.ok and own.ok and found.model and found.model == own.model:  # `sonnet` is Sonnet 4.6 on some providers
+                return f'the backup model {fallback} is the same model as {builder.model} here'
         except NotTaken as error:
-            return str(error)
+            if str(error).startswith(f'Model {fallback!r} is not allowed by'):  # mv2's words for a model harness.json leaves out
+                return (f"the backup model {fallback} isn't allowed here. Add it to the models in "
+                        f'harnesses/{self.harness}/harness.json')
+            return f"the backup model {fallback} can't run here: {error}"
         except (api.AccessDenied, api.ModelsUnavailable):
             pass  # can't be told now: the run judges it
         return None

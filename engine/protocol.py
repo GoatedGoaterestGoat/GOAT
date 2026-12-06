@@ -38,11 +38,13 @@ class MergeError(Exception):
     """
     KINDS = ('rate_limit', 'usage_limit', 'refused', 'invalid', 'cannot_run', 'cancelled', 'failed')
 
-    def __init__(self, kind: str, message: str, retry_after: float | None = None):
+    def __init__(self, kind: str, message: str, retry_after: float | None = None, flagged: str | None = None):
         if kind not in self.KINDS:
             raise ValueError(f'Unknown merge error kind: {kind}')
         super().__init__(message)
-        self.kind, self.retry_after = kind, retry_after
+        # flagged: a refusal by the model's safeguards rather than the model itself, named as the harness names them
+        # ("Sonnet 5.5"), for the notice; None for a refusal the harness doesn't say more about
+        self.kind, self.retry_after, self.flagged = kind, retry_after, flagged
 
 
 @dataclass(frozen=True)
@@ -77,8 +79,9 @@ class CompactionSource(Protocol):
         ...
 
     def fallback_problem(self, builder: Any) -> str | None:
-        """Why `builder.fallback_model` won't run on this harness now, or None when it will or that can't be told.
-        Asked before a refused turn switches to it: the turn then fails with the refusal, and build.log says why."""
+        """Why `builder.fallback_model` won't run on this harness now, as a clause for the person ("the backup model X
+        isn't allowed here. Add it to ..."), or None when it will or that can't be told. Asked before a refused turn
+        switches to it: the turn then fails with the refusal, and its notice and build.log say why."""
         ...
 
     def unavailable(self) -> str | None:

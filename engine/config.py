@@ -109,10 +109,13 @@ class Builder:
     `model`, `fallback_model` (takes over a turn that `model` still refuses
     after its retries; None fails the turn instead) and `effort` name that
     harness's own; `options` are its other settings, as written. The harness
-    supplies their defaults and checks them.
+    supplies their defaults and checks them. `fallback_named`: the settings name
+    the fallback model, so it is not the harness's default (null or no setting:
+    the default; false: none). Only a named one the harness won't run is noted.
     """
     model: str | None = None
     fallback_model: str | None = None
+    fallback_named: bool = False
     effort: str | None = None
     transport_retries: int | None = None
     options: dict = field(default_factory=dict)
@@ -145,11 +148,18 @@ class Config:
         own options are the only ones it takes: any other builder option is set aside (unknown_options)."""
         override = self.harnesses.get(name, {})
         merged = {**self.shared, **{key: override[key] for key in SHARED if key in override}}
-        merged['builder'] = _merge(_renamed(defaults or {}), _renamed(override.get('builder', {})))
+        own = _renamed(override.get('builder', {}))
+        named = isinstance(own, dict) and isinstance(own.get('fallback_model'), str) and own['fallback_model'] != 'false'
+        if isinstance(own, dict) and 'fallback_model' in own and own['fallback_model'] is None:
+            # null is the harness's default fallback: GOAT's own defaults file writes it into every universe that
+            # turned compaction on, so it can't mean "none" (the user's choice, 2026-12-06); false means none.
+            own = {key: value for key, value in own.items() if key != 'fallback_model'}
+        merged['builder'] = _merge(_renamed(defaults or {}), own)
         if defaults is not None and isinstance(merged['builder'], dict):
             unknown = set(self.unknown_options(name, defaults))
             merged['builder'] = {key: value for key, value in merged['builder'].items() if key not in unknown}
-        return _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
+        settings = _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
+        return replace(settings, builder=replace(settings.builder, fallback_named=named))
 
     def unknown_options(self, name: str, defaults: dict) -> list[str]:
         """The builder options harness `name` has written that its source doesn't have (none of its defaults)."""
@@ -352,6 +362,16 @@ def _name(value, where):
     return value
 
 
+def _fallback(value, where):
+    """The fallback model's name, or None for none: false, or "false" as the settings screen writes it. null
+    never gets here: it is the harness's default (Config.for_harness)."""
+    if value is False or value == 'false':
+        return None
+    if value is not None and (not isinstance(value, str) or not value or value.startswith('-') or '\0' in value):
+        raise ValueError(f'{where} must be a model name, null for the default, or false for none')
+    return value
+
+
 def _settings(value, where) -> Settings:
     enabled = value.get('enabled', False)
     if not isinstance(enabled, bool):
@@ -374,7 +394,7 @@ def _settings(value, where) -> Settings:
         raise ValueError(f'{where}: wait_seconds.max must be at least wait_seconds.first')
     return Settings(enabled, default, Builder(
         model=_name(builder.get('model'), f'{where}: builder.model'),
-        fallback_model=_name(builder.get('fallback_model'), f'{where}: builder.fallback_model'),
+        fallback_model=_fallback(builder.get('fallback_model'), f'{where}: builder.fallback_model'),
         effort=_name(builder.get('effort'), f'{where}: builder.effort'),
         transport_retries=(None if builder.get('transport_retries') is None else
                            _integer(builder['transport_retries'], f'{where}: builder.transport_retries')),

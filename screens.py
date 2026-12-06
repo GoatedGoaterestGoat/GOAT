@@ -96,7 +96,7 @@ def builder_fields(entry, data):
         return field(f'{name}.builder.{".".join(path)}', (*base, *path), label, kind, data,
                      lookup(defaults, path) if lookup(defaults, path) is not MISSING else '', options, group=group)
 
-    fields = [make('model', 'model', 'text'), make('fallback_model', 'fallback (null: none)', 'nullable'),
+    fields = [make('model', 'model', 'text'), make('fallback_model', 'fallback (null: default, false: none)', 'nullable'),
               make('effort', 'effort', 'text')]
     if 'transport_retries' in entry.get('defaults', {}):  # a harness that stores it under the neutral name
         fields.append(make('transport_retries', 'transport retries', 'int'))

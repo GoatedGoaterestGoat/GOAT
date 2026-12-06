@@ -578,6 +578,7 @@ def worker(directory: str) -> int:
                 every = agent.source.turns()
                 turns = conversation(agent.source.completed(every, marker))  # trees: only turns stored in full
                 build = Build(agent.source, store, agent.settings.builder, reporter, cancel)
+                build.place(turns)
                 summaries = levels.Summaries(build)
                 build.turns(turns, wait=False, skip=recent)
                 # Then the span summaries that have become usable (levels.py), oldest first, over the turns and

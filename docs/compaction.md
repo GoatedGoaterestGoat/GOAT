@@ -152,7 +152,7 @@ model, effort and own options, and checks them.
 | `harnesses.<name>.enabled` | `false` keeps this harness's sessions on their own compaction while the plugin is on. Turning it (or the plugin) off takes effect at once, in running agents too: their next `/compact` is the harness's own. Turning it on reaches an agent at its next launch; one launched with compaction on and turned off meanwhile gets it back at once. |
 | `default` | The scheduler of every agent that has none of its own, its budget and `image_mode`. |
 | `builder.model`, `builder.effort` | The harness's model that writes summaries, and its effort. Claude: default `sonnet`, efforts `low` to `max` (default `medium`). A model that takes no effort builds without one, such as `sonnet` on a provider that serves it as `claude-sonnet-4-5` (Bedrock, by mv2's table for Claude Code 2.1.332). |
-| `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made; `null` fails the turn instead, and so does a fallback the harness won't run (one `harness.json`'s `models` leaves out): compaction stays on and builds with `model`, the settings' notes (`mv2 plugins info`, `mv2 doctor`, the Plugins screen) say the fallback isn't used, and `build.log` says so at the refused turn instead of switching. Claude: default `null` (before 2026-11-13, `claude-sonnet-4-6`, which a universe whose `harness.json` lists its models may leave out; Silicon23's template allows it and names it as the fallback). Sonnet 5.5's safeguards refused some short turns when merges still showed thinking, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
+| `builder.fallback_model` | Takes over a turn that `model` still refuses after `turn_retries`, from the merges already made. `null`, or no setting, means the harness's default; `false` means none, and the turn fails instead. Claude: default `claude-sonnet-4-6`. A universe whose `harness.json` lists its models without the default skips it with no note, and the refused turn's notice says how to allow it; a fallback you name that the harness won't run (one `harness.json`'s `models` leaves out) is noted in the settings' notes (`mv2 plugins info`, `mv2 doctor`, the Plugins screen). Either way compaction stays on and builds with `model`, and a turn it still refuses fails. A fallback that is the same model as `model` on this provider (`sonnet` is Sonnet 4.6 on some) is skipped too. An older GOAT refuses `false`, so remove it before going back to one. Until 2026-12-06 `null` meant none, which GOAT's own defaults file wrote into every universe that turned compaction on. Sonnet 5.5's safeguards flag some turns, and one turn that cannot be built stops the whole compaction. Sonnet 4.6 refused nothing in testing but builds nearly flat trees (a 22-leaf turn in 2 merges, where Sonnet 5.5 made 6 nested ones), so it serves only as the fallback. |
 | `builder.claude_max_retries` | Claude: how often its run retries a failed request itself before GOAT's own retries (Claude Code's `CLAUDE_CODE_MAX_RETRIES`, 0-15, default 3). It is the builder's `transport_retries`, which a later harness may store under that name; for Claude it keeps this name, which a GOAT before 469dd94 also reads, so going back to an older GOAT keeps compaction on. `transport_retries` is refused for Claude (by `mv2 plugins settings --set`, launches and `mv2 doctor`), naming the key to use; the neutral name becomes Claude's once those GOATs are gone. |
 | `builder.background` | Build each turn's tree as soon as the turn ends. |
 | `builder.concurrency` | How many turns are built at once (each turn's merges run one after another). |
@@ -449,6 +449,17 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   Earlier versions ran
   `claude -p` themselves and could leave an empty folder per agent under
   `~/.claude/projects/`; those hold no files and can be deleted.
+- **When a turn is refused.** During a compaction you see two notices, never
+  one per try: when the model first refuses a turn ("Sonnet 5.5's safeguards
+  flagged the summary of turn 1,234 of 1,903. Trying again (up to 3 times).")
+  and the outcome: the fallback model taking over, or why the turn could not be
+  summarized (no fallback, with the command that sets one; a fallback this
+  universe doesn't allow, with where to allow it; or both models refusing it).
+  Turns are counted as `trees N/M` counts them. Every try is in `build.log`. A
+  turn that can't be summarized stops the compaction with that reason: it is
+  never kept whole instead. In build logs of 2026-12, every refusal was the
+  model's safeguards flagging the request, never the model's own refusal, and
+  most turns were built on a later try with the same model.
 - **History across compactions.** Claude keeps every row in the transcript and
   links each boundary to the conversation before it, so later compactions read
   the whole conversation as it was. GOAT reads it through mv2 (plugin API

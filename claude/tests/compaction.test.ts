@@ -114,6 +114,26 @@ describe('session.compact', () => {
     expect(w.logs.join('\n')).not.toContain('turn summary')
   })
 
+  test('a refused turn shows two notices, its first refusal and the outcome, never one per try', async ($, on) => {
+    // The user (2026-12-06): every try showed Claude Code's raw API text ("Try rephrasing the request...").
+    const refused = { turn: 'turn-aaaaaaaa', kind: 'refused', message: 'API Error: flagged', attempts: 3 }
+    const first = "Sonnet 5.5's safeguards flagged the summary of turn 2 of 2. Trying again (up to 3 times)."
+    const outcome = 'Turn 2: still flagged after 3 more tries; the backup model claude-sonnet-4-6 takes over ' +
+      '(setting: harnesses.claude.builder.fallback_model).'
+    const w = world(on, [
+      { event: 'error', ...refused, retrying: true, attempt: 1 },
+      { event: 'notice', message: first },
+      { event: 'error', ...refused, retrying: true, attempt: 2 },
+      { event: 'error', ...refused, retrying: false, attempt: 4 },
+      { event: 'notice', message: outcome },
+      ...success.slice(1),
+    ])
+    await $.session.compact({ trigger: 'manual', messages: offered })
+    expect(w.toasts.slice(0, 3)).toEqual([`mv2 compaction: ${first}`, `mv2 compaction: ${outcome}`,
+      'mv2 compaction: turn turn-aaa: rate_limit: HTTP 429 (retry 1/10 in 20s)'])  // other errors still show
+    expect(w.logs).toContain('mv2 compaction: turn turn-aaa: refused: API Error: flagged (retry 2/3)')  // every try logged
+  })
+
   test('a failed install skips with its reason and never falls back to Claude', async ($, on) => {
     const w = world(on, [{ event: 'failed', message: 'Could not build 1 summary tree(s): turn abc: refused' }], { exit: 1 })
     const result = await $.session.compact({ trigger: 'manual', messages: offered })

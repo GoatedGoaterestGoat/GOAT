@@ -11,7 +11,9 @@ single root covers the turn. Two kinds of retry apply:
 - A turn still refused after those retries continues with `fallback_model`
   (when set, and the harness runs it), from the frontier reached, with its retries counted afresh.
 
-Every error is reported, including those that a retry later recovers from.
+Every error is reported in build.log, including those that a retry later recovers
+from. A refusal gets two notices for the person (Refusals): one when the turn is
+first refused, and one with the outcome.
 Turns are built by at most `concurrency` workers; each takes the turn's lock,
 so two processes never build the same turn, and a caller that needs a turn
 another process is building can wait for it.
@@ -29,19 +31,66 @@ from .protocol import CompactionSource, MergeError
 from .store import AgentGone, Store
 
 
-def fallback(source: CompactionSource, builder: Builder, failures: int, where: str, reporter) -> Builder | None:
-    """The builder to go on with when `builder.model` still refuses after its retries: on its fallback model, or None
-    to fail with the refusal (no fallback, or one this harness won't run, which build.log then names). Trees and span
-    summaries both ask here, so neither runs a model the harness would refuse."""
+def fallback(source: CompactionSource, builder: Builder, failures: int, where: str, reporter) -> Builder | str:
+    """The builder to go on with when `builder.model` still refuses after its retries, on its fallback model; or, when
+    there is none to go on with, why not, as a clause for the notice (none set, or one this harness won't run, which
+    build.log then names). Trees and span summaries both ask here, so neither runs a model the harness would refuse."""
     model = builder.fallback_model
-    if not model or model == builder.model:
-        return None
-    unused = source.fallback_problem(builder)
+    if not model:
+        default = (getattr(source, 'builder_defaults', None) or {}).get('fallback_model')
+        # The command in backticks: the notice's full stop must not look like part of the model's name when copied.
+        return 'no backup model is set' + (f'. Set one with `mv2 plugins settings compaction --set harnesses.'
+                                           f'{source.harness}.builder.fallback_model={default}`' if default else '')
+    unused = (f'the backup model {model} is the model itself' if model == builder.model
+              else source.fallback_problem(builder))
     if unused is not None:
         reporter.info(f'{where}: {builder.model} refused {failures} times; the fallback {model} is not used: {unused}')
-        return None
+        return unused
     reporter.info(f'{where}: {builder.model} refused {failures} times; continuing with {model}')
     return replace(builder, model=model)
+
+
+def _times(count: int) -> str:
+    return f'{count} time' if count == 1 else f'{count} times'
+
+
+class Refusals:
+    """The person's notices for one turn's or summary's refusals: one when the model first refuses it, and one with
+    the outcome, the backup model taking over or why it can't; every try is in build.log (the user's choice,
+    2026-12-06). `named` is what was refused ("the summary of turn 1,234 of 1,903"), `title` the outcome's subject
+    ("Turn 1,234")."""
+
+    def __init__(self, build, named: str, title: str):
+        self.build, self.named, self.title = build, named, title
+        self.first = None  # who refused it first, and how: ("Sonnet 5.5", "flagged")
+
+    def refused(self, error: MergeError, builder: Builder, failures: int, retrying: bool, where: str):
+        """After a refused try: None to try again, a Builder to go on with, or why it fails (str)."""
+        settings, reporter = self.build.settings, self.build.reporter
+        on_backup = builder.model != settings.model
+        flagged = getattr(error, 'flagged', None)
+        verb = 'flagged' if flagged else 'refused'
+        if self.first is None and not on_backup:
+            self.first = (flagged or builder.model, verb)
+            if retrying:
+                who = f"{flagged}'s safeguards" if flagged else builder.model
+                left = settings.turn_retries - failures + 1  # an earlier failure of another kind used some
+                reporter.notice(f'{who} {verb} {self.named}. Trying again (up to {_times(left)}).')
+        if retrying:
+            return None
+        if on_backup:
+            reason = f'{self.first[0] if self.first else settings.model} and the backup {builder.model} both refused it'
+        else:
+            switched = fallback(self.build.source, builder, failures, where, reporter)
+            if not isinstance(switched, str):
+                again = f'still {verb} after {failures - 1} more {"try" if failures == 2 else "tries"}' if failures > 1 \
+                    else verb
+                reporter.notice(f'{self.title}: {again}; the backup model {switched.model} takes over (setting: '
+                                f'harnesses.{self.build.source.harness}.builder.fallback_model).')
+                return switched
+            reason = f'{verb} {_times(failures)}, and {switched}'
+        reporter.notice(f'{self.title} could not be summarized: {reason}.')
+        return reason
 
 
 class BuildFailed(Exception):
@@ -73,6 +122,11 @@ class Reporter:
     def info(self, message: str):
         self.store.log(message)
         self.emit({'event': 'log', 'message': message})
+
+    def notice(self, message: str):
+        """A line for the person, shown as it happens (Refusals); build.log has it too."""
+        self.store.log(message)
+        self.emit({'event': 'notice', 'message': message})
 
     def progress(self, **values):
         self.emit({'event': 'progress', **values})
@@ -146,12 +200,25 @@ class Build:
                 if self.cancel.wait(wait):
                     raise Cancelled() from error
 
+    def place(self, turns: list[Turn]):
+        """The conversation's turns, so notices can say "turn 1,234 of 1,903" (span summaries count the same way)."""
+        self._numbers, self._count = {turn.id: number for number, turn in enumerate(turns, 1)}, len(turns)
+
+    def name(self, turn_id: str, *, of: bool = False) -> str:
+        """How the person's notices name a turn: its place in the conversation, else its ID."""
+        number = getattr(self, '_numbers', {}).get(turn_id)
+        if number is None:
+            return f'turn {turn_id[:8]}'
+        return f'turn {number:,}' + (f' of {self._count:,}' if of else '')
+
     def tree(self, turn: Turn, position: int = 1):
         """Build one turn's tree; returns (root, merges) or raises BuildFailed/Cancelled."""
         frontier = list(turn.leaves)
         merges, next_id, failures, steps = [], 0, 0, 0
         limit = 3 * len(frontier)
         builder = self.settings
+        named = self.name(turn.id)
+        refusals = Refusals(self, f'the summary of {self.name(turn.id, of=True)}', named[0].upper() + named[1:])
         while len(frontier) > 1:
             self._check()
             if steps >= limit:
@@ -168,10 +235,12 @@ class Build:
                 retrying = error.kind not in ('usage_limit', 'cannot_run') and failures <= self.settings.turn_retries
                 self.reporter.error(turn, str(error), kind=error.kind, retrying=retrying, attempt=failures,
                                     attempts=self.settings.turn_retries)
-                switched = (fallback(self.source, builder, failures, f'turn {turn.id[:8]}', self.reporter)
-                            if not retrying and error.kind == 'refused' else None)
-                if switched is not None:
-                    builder, failures = switched, 0
+                if error.kind == 'refused':
+                    outcome = refusals.refused(error, builder, failures, retrying, f'turn {turn.id[:8]}')
+                    if isinstance(outcome, str):
+                        raise BuildFailed(turn.id, outcome) from error
+                    if outcome is not None:
+                        builder, failures = outcome, 0
                     continue
                 if not retrying:  # "failed" says nothing the line around it does not
                     raise BuildFailed(turn.id, str(error) if error.kind == 'failed' else f'{error.kind}: {error}') from error

@@ -27,7 +27,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from .build import Build, BuildFailed, Cancelled, fallback
+from .build import Build, BuildFailed, Cancelled, Refusals
 from .model import Turn, estimate_tokens
 from .protocol import MergeError, Part
 
@@ -358,6 +358,8 @@ class Summaries:
     def _summarize(self, span: Span, parts: list[Part], instruction: str) -> tuple[str, str]:
         """One summary run, with the tree builder's retries, rate-limit waits and fallback model."""
         builder, failures = self.build.settings, 0
+        refusals = Refusals(self.build, f'the summary of turns {span.first:,}–{span.last:,}',
+                            f'Turns {span.first:,}–{span.last:,}')
         while True:
             self.build._check()
             try:
@@ -374,10 +376,12 @@ class Summaries:
                 retrying = error.kind not in ('usage_limit', 'cannot_run') and failures <= self.build.settings.turn_retries
                 self.reporter.error(span, str(error), kind=error.kind, retrying=retrying, attempt=failures,
                                     attempts=self.build.settings.turn_retries)
-                switched = (fallback(self.source, builder, failures, span.where, self.reporter)
-                            if not retrying and error.kind == 'refused' else None)
-                if switched is not None:
-                    builder, failures = switched, 0
+                if error.kind == 'refused':
+                    outcome = refusals.refused(error, builder, failures, retrying, span.where)
+                    if isinstance(outcome, str):
+                        raise SummaryFailed(span, outcome) from error
+                    if outcome is not None:
+                        builder, failures = outcome, 0
                     continue
                 if not retrying:
                     raise SummaryFailed(span, str(error) if error.kind == 'failed' else f'{error.kind}: {error}') from error

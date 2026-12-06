@@ -247,6 +247,11 @@ KINDS = {'rate_limit': 'rate_limit', 'usage_limit': 'usage_limit', 'refused': 'r
          'invalid_request': 'cannot_run', 'unavailable': 'cannot_run', 'cancelled': 'cancelled'}
 
 
+# How Claude Code says the model's safeguards flagged a request ("API Error: Sonnet 5.5's safeguards flagged this
+# message ..."): only for the notice's words, so a change of wording leaves the notice saying "refused".
+SAFEGUARDS = re.compile(r"(?:API Error: )?([A-Z][\w .\-]{0,40}?)'s safeguards flagged")
+
+
 def parse(text: str) -> Merge:
     """The merge in the model's reply, or the MergeError that explains why there is none."""
     value = first_object(text)
@@ -267,7 +272,8 @@ def _run(source, messages, instruction, system, builder, what):
     except api.RunError as error:
         kind = KINDS.get(error.kind, 'failed')
         said = str(error) if kind == error.kind else f'{error.kind}: {error}'  # the run's own kind, where it says more
-        raise MergeError(kind, said, retry_after=error.retry_after) from None
+        flagged = SAFEGUARDS.search(said) if kind == 'refused' else None
+        raise MergeError(kind, said, retry_after=error.retry_after, flagged=flagged and flagged.group(1)) from None
     if reply.stop == 'refusal':
         raise MergeError('refused', f'the model refused this {what}')
     return reply.text

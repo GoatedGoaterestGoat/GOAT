@@ -1014,22 +1014,34 @@ class MergeTest(Fixture):
     def test_a_turn_holding_a_message_that_arrived_mid_turn_merges_with_it(self):
         """A message that reaches a busy agent (another agent's, or one the user typed) is stored as a queued_command
         attachment inside the running turn; GOAT keeps it as conversation, and a run that refused the row could build
-        no such turn, so every later /compact failed with it."""
-        r = Rows()
-        r.user('Check the build', 'p1')
-        r.assistant('m1', {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'make'}}, 9)
-        r.result('tu1', 'built', 'p1')
-        r.add('attachment', attachment={'type': 'queued_command', 'prompt': 'Message from tui: run the tests too',
-                                        'commandMode': 'prompt'})
-        r.assistant('m2', {'type': 'text', 'text': 'Built, and the tests pass.'}, 5)
-        self.write_transcript(r.rows)
-        source = self.source()
-        turn = source.turns()[0]
-        self.assertEqual([leaf.kind for leaf in turn.leaves], ['tool_exchange', 'user_text', 'asst_text'])
-        self.assertIsInstance(source.merge(turn, list(turn.leaves), config.Builder(model='sonnet', effort='low')),
-                              merge.Merge)
-        # The message goes to Claude where it arrived, as Claude replays it.
-        self.assertEqual(self.calls()[-1]['kinds'][:5], ['user', 'assistant', 'user', 'attachment', 'assistant'])
+        no such turn, so every later /compact failed with it. Since mv2 submits a steer as the user (prompt.submit,
+        wait: false; claude-support measured the rows on Claude 2.1.337), only the attachment's origin changes, and
+        Claude adds a queue-operation row with no uuid: still one turn, the message where it arrived (the user's
+        choice to keep mid-turn messages in their turn)."""
+        steers = {'a peer message': {'origin': {'kind': 'peer', 'msg_id': 'm-1'}},
+                  "a steer mv2 submits as the user": {
+                      'origin': {'kind': 'plugin', 'name': 'multiverse', 'asUser': True}, 'source_uuid': 's-1',
+                      'delivery_id': 'd-1', 'timestamp': '2026-12-06T10:00:00Z', 'sentAs': 'system'}}
+        for name, extra in steers.items():
+            with self.subTest(name):
+                r = Rows()
+                r.user('Check the build', 'p1')
+                r.assistant('m1', {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'make'}}, 9)
+                r.result('tu1', 'built', 'p1')
+                r.add('attachment', attachment={'type': 'queued_command', 'prompt': 'Message from tui: run the tests too',
+                                                'commandMode': 'prompt', **extra})
+                r.rows.append({'type': 'queue-operation', 'operation': 'remove', 'reason': 'absorbed_mid_turn',
+                               'content': 'Message from tui: run the tests too', 'sessionId': r.rows[0].get('sessionId')})
+                r.assistant('m2', {'type': 'text', 'text': 'Built, and the tests pass.'}, 5)
+                self.write_transcript(r.rows)
+                source = self.source()
+                [turn] = source.turns()
+                self.assertEqual([leaf.kind for leaf in turn.leaves], ['tool_exchange', 'user_text', 'asst_text'])
+                self.assertEqual(turn.leaves[1].content['text'], 'Message from tui: run the tests too')
+                self.assertIsInstance(source.merge(turn, list(turn.leaves), config.Builder(model='sonnet', effort='low')),
+                                      merge.Merge)
+                # The message goes to Claude where it arrived, as Claude replays it.
+                self.assertEqual(self.calls()[-1]['kinds'][:5], ['user', 'assistant', 'user', 'attachment', 'assistant'])
 
     def test_a_merge_runs_claude_over_a_synthetic_session_it_then_deletes(self):
         """A merge runs once through mv2 with v1's context and instruction, the harness's env but never the agent's

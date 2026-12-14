@@ -2163,8 +2163,9 @@ class InstallTest(Fixture):
 
     def test_after_claudes_own_compaction_a_gap_behind_it_no_longer_matters(self):
         """Claude's own compaction (run while tree compaction was off) is how a broken transcript recovers, and its
-        summary is then the only record of what came before (COMPACTION-8, COMPACTION-10): dropping it loses that,
-        and misreading it fails every later compaction.
+        summary is then the only record of what is missing (COMPACTION-8, COMPACTION-10): dropping it loses that,
+        and misreading it fails every later compaction. It comes first: mv2 also gives what is left from before it,
+        here the end of a turn whose prompt is gone, and a conversation that opens with that makes no sense.
         Claude stores it after a typed /compact too, which the history keeps, so the summary joins that command."""
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
         for typed in (False, True):
@@ -2173,12 +2174,11 @@ class InstallTest(Fixture):
                 kept = r.rows[-4:]  # Claude keeps the last turn verbatim
                 stored = [row for index, row in enumerate(r.rows) if index != 2]  # the gap, in task 0
                 before = r.parent  # a boundary's logical parent is the row before the /compact that asked for it
-                if typed:
-                    r.user('/compact', 'pc')
+                command = r.user('/compact', 'pc')['uuid'] if typed else None
                 summary_id = str(uuid4())
-                boundary = r.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=before,
-                                 compactMetadata={'trigger': 'manual', 'preservedMessages': {
-                                     'anchorUuid': summary_id, 'uuids': [row['uuid'] for row in kept]}})
+                r.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=before,
+                      compactMetadata={'trigger': 'manual', 'preservedMessages': {
+                          'anchorUuid': summary_id, 'uuids': [row['uuid'] for row in kept]}})
                 summary = r.add('user', 'px', uuid=summary_id, isCompactSummary=True,
                                 message={'role': 'user', 'content': 'This session is being continued: tasks 0 to 2.'})
                 r.user('Task 3', 'p3')
@@ -2186,13 +2186,18 @@ class InstallTest(Fixture):
                 stored += r.rows[len(stored) + 1:]
                 self.write_transcript(stored)
                 live = [summary, *kept, *r.rows[-2:]]
-                turns = [turn for turn in self.source().turns() if not turn.dropped]
-                self.assertEqual([turn.prompt.content['text'] for turn in turns],
-                                 ['This session is being continued: tasks 0 to 2.', 'Task 2', 'Task 3'])
+                source = self.source()
+                turns = [turn for turn in source.turns() if not turn.dropped]
+                texts = [turn.prompt.content['text'] if turn.prompt else None for turn in turns]
+                self.assertEqual([texts[0], *texts[-2:]], ['This session is being continued: tasks 0 to 2.', 'Task 2', 'Task 3'])
+                held = {row['uuid'] for row in stored if row['type'] != 'system' and row['uuid'] in source.order} - {command}
+                self.assertEqual({ref for turn in turns for leaf in [turn.prompt, *turn.leaves] if leaf for ref in leaf.refs},
+                                 held)  # nothing mv2 gives is left out, the rest of tasks 0 and 1 between them included
                 code, events = self.install([{'handle': row['uuid'], 'role': row['type']} for row in live])
                 self.assertEqual(code, 0, events)
                 self.assertEqual(events[-1]['event'], 'result', events)
-                self.assertNotIn(boundary['uuid'], [event.get('message', {}).get('keep') for event in events])
+                self.assertEqual(next(event['message']['text'] for event in events if event['event'] == 'message'),
+                                 'This session is being continued: tasks 0 to 2.')
 
     def test_right_after_claudes_own_compaction_kept_its_last_turn_a_tree_compaction_still_reads_it_all(self):
         """Seen live (2026-11-13, Claude 2.1.323): an idle compaction keeps the last turn (preservedSegment), whose rows

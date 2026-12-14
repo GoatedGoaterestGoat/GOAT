@@ -511,7 +511,9 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   conversation (a row it never stored before 2026-11-09 14:03 UTC, …)". Such a
   record stays that way, so the notice also says what lets the session compact
   again: a new conversation (`/clear`), or tree compaction turned off for the
-  harness, which lets Claude compact it. The same happens when the pane runs
+  harness, which lets Claude compact it. Claude's summary then stands for what
+  is missing: later tree compactions keep it whole, first, before the turns that
+  are still stored, some of which it repeats. The same happens when the pane runs
   another Claude session than the one mv2 recorded for the agent (after an
   in-pane `/resume`): compaction can't read that session's record. Claude's own
   compaction never runs in its place while tree compaction is on.

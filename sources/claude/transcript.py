@@ -395,14 +395,16 @@ def _command_turn(turn_id, members) -> Turn:
 
 def turns(rows, summary=None, kinds=None, ours=frozenset()) -> list[Turn]:
     """The conversation's turns, oldest first, from mv2's history read (api.Row in history order), without the rows
-    any compaction added. `summary` is RowPage.summary: Claude's own summary the history starts from because what
-    came before it was never stored. It is then the only record of what came before, so it is a turn of its own,
-    first, its text the prompt and kept verbatim, wherever mv2's grouping put the row: in the preamble, or in the
-    /compact command turn whose run Claude's compaction answered (the history keeps that typed /compact, and a
-    command takes the compaction rows written while it is the latest turn). The rows of no prompt after it are its
-    leaves. `kinds` maps mv2's turn IDs to their kind (prompt, command, preamble). `ours` are the rows our own
-    installs wrote, by their records: they are left out before turns are gathered, whatever mv2 labels them, so a
-    turn mv2 opened at one keeps only the rows that are not ours (Claude's own /compact rows, stored after them)."""
+    any compaction added. `summary` is RowPage.summary: Claude's own summary, named when something before it was never
+    stored or is gone. It is then the only record of that, so it is a turn of its own, first, its text the prompt and
+    kept verbatim, wherever mv2's grouping put the row: in the preamble, or in the /compact command turn whose run
+    Claude's compaction answered (the history keeps that typed /compact, and a command takes the compaction rows
+    written while it is the latest turn). The rows of no prompt after it are its leaves. What is still stored from
+    before it comes next, though the summary covers that too: the rest of a turn whose prompt is missing can't come
+    first, or the conversation would open with a reply to nothing. `kinds` maps mv2's turn IDs to their kind (prompt,
+    command, preamble). `ours` are the rows our own installs wrote, by their records: they are left out before turns
+    are gathered, whatever mv2 labels them, so a turn mv2 opened at one keeps only the rows that are not ours
+    (Claude's own /compact rows, stored after them)."""
     if ours:
         rows = [row for row in rows if row.ref not in ours]
     head = next((row for row in rows if summary is not None and row.ref == summary), None)
@@ -417,10 +419,8 @@ def turns(rows, summary=None, kinds=None, ours=frozenset()) -> list[Turn]:
             if head is None:
                 result.append(_turn('preamble', None, members))
             else:
-                before = [row for row in members if place[id(row)] < place[id(head)]]
-                if before:
-                    lead.append(_turn('preamble', None, before))
                 lead.append(_turn(summary, head, [row for row in members if place[id(row)] > place[id(head)]]))
+                lead.append(_turn('preamble', None, [row for row in members if place[id(row)] < place[id(head)]]))
         else:
             result.append(_turn(turn_id, members[0], members[1:]))
     if head is not None and not lead:  # no rows of no prompt: the summary alone

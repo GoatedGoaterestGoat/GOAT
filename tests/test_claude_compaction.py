@@ -904,6 +904,23 @@ class MergeTest(Fixture):
                 # A cancel the person chose is no failed /compact; a refused read is.
                 self.assertEqual(item.read_text(), 'trees 4/5\n' if cancel else 'trees 4/5 · /compact failed\n')
 
+    def test_the_command_waits_for_its_tree_count_as_it_does_for_its_plan(self):
+        """mv2 compaction AGENT printed "trees": null beside a right plan on the first read of a large conversation
+        (qa-compaction, 8 of 27): its count gave up at the first busy moment, which a script reads as compaction off."""
+        from multiverse.plugins import api
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        self.write_transcript(conversation()[0].rows)
+        read, busy = api.Agent.transcript_turns, [api.TranscriptUnavailable('updating; retry shortly', retry=True)]
+
+        def turns(agent, **request):
+            if busy:
+                raise busy.pop()
+            return read(agent, **request)
+        with patch.object(api.Agent, 'transcript_turns', turns), \
+                patch.object(compaction('sources.claude'), '_wait', return_value=False):
+            result = compaction('command').run(self.root, agent=self.agent_dir.name, plan=True)
+        self.assertEqual((result['trees'], result['trees_missing']), (3, 1))  # of the 4 finished turns
+
     def test_a_refresh_someone_waits_on_never_waits_for_a_status_waiting_out_a_busy_transcript(self):
         """The reviewer's recheck: a patient status (settle, the worker) holds the publishing lock while it waits out
         a busy transcript for up to 60 s, so install's failure refresh, or the hook's under its 15 s limit, waited

@@ -163,9 +163,9 @@ def _interrupt_cancels(cancel, source):
 def _counts(target) -> dict:
     """`trees` and `turns`, as the status line says "trees N/M" (actions.counts), learned now; the status line's
     item and the stored copy the settings screen shows are written too. None while compaction is off or the
-    conversation cannot be read."""
+    conversation cannot be read; a busy moment is waited out, as by the plan beside them."""
     facts = {}
-    actions.status(target, emit=facts.update)
+    actions.status(target, emit=facts.update, patient=True)
     return {'trees': facts.get('trees') if 'turns' in facts else None, 'turns': facts.get('turns')}
 
 

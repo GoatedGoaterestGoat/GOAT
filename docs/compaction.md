@@ -347,6 +347,13 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
   subagent's own compaction is always left to Claude. With the plugin off, or
   the harness opted out, at launch there is no guard and Claude compacts as
   usual.
+- **"Summarize from here" and "Summarize up to here"**, in Claude's rewind list
+  (Esc twice), are Claude's own summaries, so they follow the same switch. While
+  tree compaction is on, Claude shows "Tree compaction is on, so Claude's own
+  summaries are blocked. Use /compact, or turn tree compaction off to use this."
+  (after words of its own), and the conversation stays as it was. Once it is off,
+  they work at once. Tree compaction turned on again later compacts the messages
+  they replaced, not Claude's summary of them.
 - **Idle compaction.** Claude Code 2.1.299 and later can compact a conversation
   of 200K tokens or more that has sat idle for about 54 minutes, before its
   prompt cache expires (on by default from 2.1.314; before, Anthropic switched it

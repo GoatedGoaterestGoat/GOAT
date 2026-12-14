@@ -10,9 +10,9 @@ import { oneOff, parseStatus, refused, registerCompaction, stopped } from '../ho
 type Spawned = { argv: readonly string[]; input?: string; env?: Record<string, string> }
 
 type Options = { enabled?: boolean; exit?: number | null; statuses?: object[]; stderr?: string; off?: boolean;
-                 env?: Record<string, string>; stuck?: boolean }
+                 env?: Record<string, string>; stuck?: boolean; guard?: number }
 
-// `statuses` answer the status and background runs in turn, the last one repeating.
+// `statuses` answer the status and background runs in turn, the last one repeating; `guard` is the guard's exit code.
 function world(on: On, events: object[], options: Options = {}) {
   mock.env(on, { MV2_PYTHON: '/python', MV2_AGENT_DIR: '/agent', ...(options.enabled === false ? {} : { MV2_COMPACTION: '1' }),
                  ...options.env })
@@ -29,7 +29,7 @@ function world(on: On, events: object[], options: Options = {}) {
   on('process.run', async ($, e) => {
     runs.push(e.argv)
     runEnvs.push(e.init?.env)
-    if (options.stuck && e.argv[5] === 'background') {  // as when the engine aborts a run past its timeoutMs
+    if (options.stuck && (e.argv[5] === 'background' || e.argv[5] === 'guard')) {  // as when the engine aborts a run past its timeoutMs
       throw new Error(`$.process.run(${e.argv[0]}) aborted: still running after ${e.init?.timeoutMs}ms`)
     }
     if (options.off) {  // mv2 refuses the plugin's helper: the plugin is off here now
@@ -39,7 +39,8 @@ function world(on: On, events: object[], options: Options = {}) {
     const asked = e.argv[5] === 'status' || e.argv[5] === 'background'
     const status = asked ? (reports.length > 1 ? reports.shift() : reports[0]) : undefined
     const stdout = status ? JSON.stringify({ event: 'status', ...status }) + '\n' : ''
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const exitCode = e.argv[5] === 'guard' ? options.guard ?? 0 : 0
+    return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   // The status-line item file, as the plugin's Python writes it.
   const writes: { path: string; text: string }[] = []
@@ -51,6 +52,7 @@ function world(on: On, events: object[], options: Options = {}) {
     core.push(e.trigger)
     return { messages: [{ role: 'user', text: 'Claude summary', toolUses: [] }] }
   })
+  on('classic.PreCompact', async () => ({ block: "the launch's guard" }))  // beneath this plugin, as Claude runs it
   on('session.id', async () => ({ value: 'live-session' }))
   on('classic.Stop', async () => ({}))
   on('classic.SessionStart', async () => ({}))
@@ -276,6 +278,30 @@ describe('session.compact', () => {
   })
 })
 
+describe('"Summarize from here" and "Summarize up to here"', () => {
+  // They run only PreCompact. Without this answer, or with one for the wrong case, Claude prints the guard's whole
+  // shell command, or blocks the options (and the /compact handed to Claude) after tree compaction was turned off.
+  const ours = "Tree compaction is on, so Claude's own summaries are blocked. Use /compact, or turn tree compaction " +
+    'off to use this.'
+  const cases: [string, { trigger?: 'manual' | 'auto'; agent_id?: string }, Options, string, number][] = [
+    ['on: blocked with a sentence for the person', {}, { guard: 2 }, ours, 1],
+    ['turned off since the launch, as for a /compact handed to Claude', {}, { guard: 0 }, "the launch's guard", 1],
+    ['the plugin turned off, so mv2 refuses the guard', {}, { off: true }, "the launch's guard", 1],
+    ['no answer from the guard in time', {}, { guard: 2, stuck: true }, "the launch's guard", 1],
+    ["a subagent's own compaction", { agent_id: 'sub-1' }, { guard: 2 }, "the launch's guard", 0],
+    ['an automatic compaction', { trigger: 'auto' }, { guard: 2 }, "the launch's guard", 0],
+    ['off at launch', {}, { guard: 2, enabled: false }, "the launch's guard", 0],
+  ]
+  for (const [name, input, options, block, asked] of cases) {
+    test(name, async ($, on) => {
+      const w = world(on, [], options)
+      const result = await $.classic.PreCompact({ trigger: 'manual', custom_instructions: null, ...input })
+      expect(result.block).toBe(block)
+      expect(w.runs).toEqual(asked ? [['/python', '-m', 'multiverse.plugins', 'run', 'compaction', 'guard']] : [])
+    })
+  }
+})
+
 describe('turn end', () => {
   test('starts the background builder with when the turn ended', async ($, on) => {
     const w = world(on, [])
@@ -412,9 +438,10 @@ describe('the helpers run the mv2 that launched the agent', () => {
     const w = world(on, success, { env: { MV2_SOURCE: '/mv2/src', PYTHONPATH: '/user/lib' } })
     await $.session.compact({ trigger: 'manual', messages: offered })
     await $.classic.Stop({ stop_hook_active: false })
+    await $.classic.PreCompact({ trigger: 'manual', custom_instructions: null })
     await w.clock.settle()
     expect(w.spawned[0]?.env?.PYTHONPATH).toBe('/mv2/src:/user/lib')
-    expect(w.runs.map((argv) => argv[5])).toEqual(expect.arrayContaining(['status', 'background']))
+    expect(w.runs.map((argv) => argv[5])).toEqual(expect.arrayContaining(['status', 'background', 'guard']))
     for (const env of w.runEnvs) expect(env?.PYTHONPATH).toBe('/mv2/src:/user/lib')
   })
 

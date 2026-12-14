@@ -135,6 +135,18 @@ class Rows:
         return self.add('system', subtype='compact_boundary', chained=False, logicalParentUuid=logical,
                         compactMetadata={'trigger': 'manual'})
 
+    def summarize_from(self, row, prompt):
+        """Claude's "Summarize from here" at `row`, as 2.1.346 stores it: a boundary that keeps the live rows before
+        it and counts the ones from it on, then Claude's summary."""
+        marks = [i for i, entry in enumerate(self.rows) if entry.get('subtype') == 'compact_boundary']
+        live = self.rows[marks[-1] if marks else 0:]
+        at = live.index(row)
+        kept, boundary = [entry['uuid'] for entry in live[:at]], self.boundary()
+        boundary['logicalParentUuid'] = kept[-1]
+        boundary['compactMetadata'].update(messagesSummarized=len(live) - at, preservedMessages={
+            'anchorUuid': boundary['uuid'], 'uuids': kept, 'allUuids': kept})
+        self.user("Claude's summary", prompt, isCompactSummary=True)
+
 
 def conversation():
     """Five real turns, two /compact command turns, Claude's own compaction and one of ours."""
@@ -263,6 +275,34 @@ class TranscriptTest(Fixture):
         self.assertEqual([row['uuid'] for row in recorded[0]['rows']], [ids['built']['uuid'], ids['copy']['uuid']])
         self.assertEqual(len(source.turns()), 7)
         self.assertEqual(len(Store(self.agent_dir).installed()), 1)
+
+    def test_the_turns_summarize_from_here_replaced_are_read_from_their_own_rows(self):
+        """Claude's "Summarize from here", used while tree compaction was off, leaves a summary this source never
+        reads, so the turns it replaced would be missing from the next tree compaction without a word. mv2 keeps them
+        on the history: each is read once and from its first rows (a tree built for it fits no others), also where
+        the summary began at a row one of our installs wrote."""
+        for name, installed in (('in a conversation never compacted', False), ('at a row our install wrote', True)):
+            with self.subTest(name):
+                r = Rows()
+
+                def say(text, prompt, **fields):
+                    asked = r.user(text, prompt, **fields)
+                    answer = r.assistant(f'm{len(r.rows)}', {'type': 'text', 'text': f'{text}, answered'}, 5)
+                    return asked, answer
+
+                said = [say(text, f'p{text}') for text in ('One', 'Two', 'Three')]
+                start = said[2][0]
+                if installed:
+                    self.save_payload((r.clock + timedelta(seconds=1)).isoformat(), 6, [{'stands_for': None}] * 6)
+                    r.boundary()
+                    start = [say(text, 'pc', origin=None) for text in ('One', 'Two', 'Three')][2][0]
+                    r.command('/compact', 'pc')
+                said.append(say('Four', 'pFour'))
+                r.summarize_from(start, 'ps')
+                said.append(say('Five', 'pFive'))
+                self.assertEqual([(turn.prompt.refs, [leaf.refs for leaf in turn.leaves])
+                                  for turn in self.read(r.rows) if not turn.dropped],
+                                 [((asked['uuid'],), [(answer['uuid'],)]) for asked, answer in said])
 
     def test_claudes_own_boundary_is_never_read_as_one_of_ours_however_its_summary_is_stored(self):
         """claude-support, with multiverse#40: Claude 2.1.319 stored attachment rows between its boundary and its

@@ -20,6 +20,10 @@ import type { EngineInterface, On, SessionCompactResult, SessionMessage } from '
 //   turned off, missing or broken, the harness turned off, settings it cannot
 //   use), Claude compacts at once, without a restart. A subagent's own
 //   compaction is left to Claude.
+// - classic.PreCompact: "Summarize from here" and "Summarize up to here" in
+//   Claude's rewind list run no session.compact, only this. While tree
+//   compaction is on they are blocked with a sentence for the person, in place
+//   of the launch's guard, whose whole command Claude would print.
 // - classic.Stop: the main conversation's turn has ended. The background tree
 //   builder is told when (its turn-end marker), so it builds that turn's tree
 //   at once. It returns at once when a builder is running (which takes the new
@@ -360,6 +364,25 @@ async function install($: EngineInterface, trigger: string, instructions: string
   return { messages: answer }
 }
 
+// What Claude shows for its rewind list's two summary options while tree compaction is on. A /compact never gets it:
+// session.compact answers every one, a failed one included, and the one it hands to Claude is for when it is off.
+const OWN_SUMMARIES = "Tree compaction is on, so Claude's own summaries are blocked. Use /compact, or turn tree " +
+  "compaction off to use this."
+
+// Whether the guard, asked as the launch's PreCompact hook asks it, refuses Claude's own compaction (exit 2): tree
+// compaction is on for this session now. No answer is a no: the launch's hook runs next and decides.
+async function guarded($: EngineInterface, input: unknown): Promise<boolean> {
+  const { enabled, python, env } = await config($)
+  if (!enabled || !python) return false
+  try {
+    const result = await $.process.run([python, ...HELPER, "guard"],
+      { stdin: JSON.stringify(input), timeoutMs: 15000, ...env })
+    return result.exitCode === 2
+  } catch {
+    return false
+  }
+}
+
 // The turn-end call (background) did not finish, as when it ran out of time. Nothing is lost: a builder it started
 // runs on, the next turn end or session start records every turn that has ended, and /compact builds whatever trees
 // are still missing. It never means a build failed.
@@ -437,6 +460,11 @@ export function registerCompaction(on: On) {
     const attempt = attemptOf.get(e)
     if (attempt !== undefined) $.clock.after(0, () => { refresh($, { failed: attempt }).catch(() => undefined) })
     return { skip: `mv2 compaction: ${next.error.kind === "timeout" ? "the hook ran out of time" : next.error.message ?? "failed"}` }
+  })
+
+  on("classic.PreCompact", async ($, e, next) => {
+    const own = e.trigger === "manual" && e.agent_id === undefined
+    return own && await guarded($, e) ? { block: OWN_SUMMARIES } : next(e)
   })
 
   // A new or resumed session: every turn so far has ended, so catch up on any

@@ -100,9 +100,9 @@ class CompactionSource(Protocol):
         (a status refresh, a screen).
 
         `live`, when given, is what the harness's install trigger passed in about
-        the session as it is live (see verify): the conversation is then the one
-        that ends at its newest message the record holds, so a branch the session
-        rewound away is not read as the conversation.
+        the session as it is live (see verify): the conversation is then the live
+        session's, with what the harness stored after the newest message `live`
+        names, and without a branch the session rewound away.
 
         Rows that a compaction added (summaries, copies of kept rows) are left
         out, so turns and their leaves keep the same identity across compactions.

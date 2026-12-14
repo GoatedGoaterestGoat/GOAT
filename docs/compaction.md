@@ -470,9 +470,13 @@ sets `MV2_COMPACTION=1` for the mod and adds a `PreCompact` hook to its settings
 - **History across compactions.** Claude keeps every row in the transcript and
   links each boundary to the conversation before it, so later compactions read
   the whole conversation as it was. GOAT reads it through mv2 (plugin API
-  1.14): mv2's history read follows those links back from the live session's
-  newest message, so right after a rewind, before a new prompt, the branch
-  rewound away is not read back, and labels every row. Rows labelled
+  1.14): mv2's history read follows those links back from the newest row and
+  labels every row. Claude's hook names only the live session's user and
+  assistant messages, so what Claude stored after the last of them counts as
+  live too: a `/multiverse inbox` run typed right before `/compact`, a message
+  that arrived while the agent worked and that it hasn't answered yet. Right
+  after a rewind, before a new prompt, the newest rows are the branch rewound
+  away; GOAT then reads from where the live session is. Rows labelled
   compaction (the boundary, Claude's summary, every row an install wrote) are
   left out. Each install's record (`installed.jsonl`) is matched from the rows
   after its boundary, a row counting only when it is the message delivered

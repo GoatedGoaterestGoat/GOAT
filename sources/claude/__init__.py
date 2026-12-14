@@ -304,12 +304,15 @@ class ClaudeCompaction:
                 raise TranscriptError("Claude's transcript kept changing while it was read; try again") from None
 
     def turns(self, live=None, patient=True):
-        """The conversation's turns from mv2's history read: from the live session's newest message (the last
-        handle session.compact offers) when given, else from the newest row. `patient`: a read mv2 refuses for
-        a moment is tried again for up to BUSY_SECONDS (else it fails at once); cancel() stops the waiting."""
+        """The conversation's turns from mv2's history read: from the newest row, or, when that is not where the
+        live session is (`live`: the messages session.compact offers; a rewind), from where it is. `patient`: a read
+        mv2 refuses for a moment is tried again for up to BUSY_SECONDS (else it fails at once); cancel() stops the
+        waiting."""
         handles = [entry.get('handle') for entry in live or [] if isinstance(entry, dict) and entry.get('handle')]
-        tip = handles[-1] if handles else None
-        page, found, rows = self._read(tip, patient)
+        page, found, rows = self._read(None, patient)
+        tip = transcript.live_tip(rows, handles) if handles else None
+        if tip is not None:
+            page, found, rows = self._read(tip, patient)
         unreadable = [row.ref for row in rows if row.data is None and row.label not in ('meta', 'compaction')]
         if unreadable:  # mv2 leaves out a body over 16 MiB: the turn it belongs to can't be told whole
             raise TranscriptError(f"Claude's transcript has a row too large to read ({unreadable[0]}), so its turn "

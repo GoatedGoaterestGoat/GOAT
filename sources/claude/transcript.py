@@ -428,6 +428,28 @@ def turns(rows, summary=None, kinds=None, ours=frozenset()) -> list[Turn]:
     return [turn for turn in lead + result if turn.prompt is not None or turn.leaves or turn.omitted or turn.dropped]
 
 
+def live_tip(rows, handles) -> str | None:
+    """The row to read the live session's history from, or None when `rows`, the history from the newest row, is it.
+    `handles` are the messages session.compact offers: every assistant row of the live session and every user row not
+    marked isMeta or isVirtual (2.1.337's source, 2.1.346 live), no other. So what Claude stored after the last one is
+    live too (an inbox run's system rows, a message that arrived mid-turn, /context's output), up to a row it would have
+    offered and didn't: the session rewound it away. A rewind goes to a message of the person's, a prompt, a shell
+    command or one that arrived mid-turn, never to a system row, so a mid-turn message before that row went with it."""
+    refs = [row.ref for row in rows]
+    tip, arrived = handles[-1], None  # arrived: the row before the first mid-turn message
+    if tip not in refs:  # on another branch, or never stored
+        return tip
+    offered = set(handles)
+    for row in rows[refs.index(tip) + 1:]:
+        unsaid = row.kind == 'user' and row.data is not None and (row.data.get('isMeta') or row.data.get('isVirtual'))
+        if row.kind in ('user', 'assistant') and row.ref not in offered and not unsaid:
+            return arrived or tip
+        if row.label == 'mid_turn':
+            arrived = arrived or tip
+        tip = row.ref or tip
+    return None
+
+
 def _claudes_own(path: list[dict], index: int, rows: dict) -> bool:
     """Whether the boundary at path[index] is Claude's own: its summary is the first isCompactSummary row whose
     parent chain reaches the boundary through attachment rows only (mv2's rule; Claude 2.1.319 stored instructions,

@@ -787,11 +787,7 @@ class MergeTest(Fixture):
             return page
         offered = [{'handle': row['uuid'], 'role': row['type']} for row in newer.rows if row['type'] in ('user', 'assistant')]
         with patch.object(source.agent, 'transcript_turns', side_effect=turns):
-            found = source.turns(offered)
-        self.assertNotIn('ONLY HISTORICAL CONTEXT', json.dumps([t.prompt.content for t in found if t.prompt]))
-        with self.assertRaises(pipeline.Uncovered):  # one history, before the compaction: the live messages it lacks
-            source.verify(offered)                  # fail this compaction, never render it without the summary
-        found = source.turns(offered)  # read again, it is the history after the compaction, summary first
+            found = source.turns(offered)  # the history before it lacks the live messages, so it is read from them
         source.verify(offered)
         payload = source.render(found, {turn.id: list(turn.leaves) for turn in found}, offered, set())
         self.assertIn('ONLY HISTORICAL CONTEXT', json.dumps(payload))
@@ -2271,6 +2267,60 @@ class InstallTest(Fixture):
         texts = ' '.join(str(event['message'].get('text')) for event in events if event['event'] == 'message')
         self.assertIn('Task 1', texts)
         self.assertNotIn('Task 2', texts)
+
+    def test_a_compaction_reads_what_claude_stored_after_the_last_message_it_hands_over(self):
+        """Claude hands session.compact its user and assistant rows only (2.1.346). An inbox run typed right before
+        /compact (qa-compaction's COMPACTION-12) and a steer that arrived right before an automatic compaction are
+        stored after the last of them: read back from that message, they were left out without a word, the steer
+        before the agent ever saw it. After a rewind with no new prompt the newest rows are the abandoned branch,
+        which must stay out, from the message rewound to: a steer is one too, though it is no row Claude hands over.
+        A meta row (/context's output, a command's caveat) is never handed over, live or not, so it starts no branch."""
+        def inbox(r):
+            r.add('system', subtype='local_command', content='<command-name>/multiverse</command-name>\n'
+                  '<command-message>multiverse</command-message>\n<command-args></command-args>')
+            r.add('system', subtype='local_command', content='<local-command-stdout>The review is on Friday</local-command-stdout>')
+
+        def context(r):
+            r.add('system', subtype='local_command', content='<command-name>/context</command-name>')
+            r.add('system', subtype='local_command', content='<local-command-stdout>usage</local-command-stdout>',
+                  isDisplayOnly=True)
+            r.user('## Context Usage', None, isMeta=True)
+            inbox(r)
+
+        def steer(r):
+            r.user('Wait for it', 'pw')
+            r.assistant('mw', {'type': 'tool_use', 'id': 'tw', 'name': 'Bash', 'input': {'command': 'sleep 9'}})
+            r.result('tw', 'slept', 'pw')
+            r.add('attachment', attachment={'type': 'queued_command', 'commandMode': 'prompt', 'prompt': 'Also mention TEAL',
+                                            'origin': {'kind': 'plugin', 'name': 'multiverse', 'asUser': True}})
+
+        def answer(r):
+            r.assistant('ma', {'type': 'text', 'text': 'Abandoned too'}, 5)
+
+        def shell(r):
+            r.user('<local-command-caveat>Abandoned caveat</local-command-caveat>', 'pa', isMeta=True)
+            r.user('<bash-input>echo Abandoned</bash-input>', 'pa')
+            answer(r)
+
+        for name, last, rewound, kept, left in (
+                ('an inbox run typed last', inbox, None, 'Friday', 'Abandoned'),
+                ('an inbox run typed after /context', context, None, 'Friday', 'Abandoned'),
+                ('a steer not yet answered', steer, None, 'TEAL', 'Abandoned'),
+                ('a rewind to a shell command after an inbox run', inbox, shell, 'Friday', 'Abandoned'),
+                ('a rewind to a steer the agent had answered', steer, answer, 'Wait for it', 'TEAL')):
+            with self.subTest(name):
+                r = self.tasks(1)
+                last(r)
+                live = len(r.rows)
+                if rewound:
+                    rewound(r)
+                self.write_transcript(r.rows)
+                turns = self.source().turns([{'handle': row['uuid'], 'role': row['type']} for row in r.rows[:live]
+                                             if row['type'] in ('user', 'assistant') and not row.get('isMeta')])
+                texts = json.dumps([leaf.content for turn in turns if not turn.dropped for leaf in [turn.prompt, *turn.leaves]])
+                self.assertIn(kept, texts)
+                self.assertNotIn(left, texts)
+                self.assertNotIn('Abandoned', texts)
 
     def test_a_pane_running_another_claude_session_fails_its_compaction(self):
         """After an in-pane /resume the live session isn't the one mv2 recorded, so compaction can't read it; it

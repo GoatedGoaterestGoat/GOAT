@@ -3,6 +3,7 @@
 A fake CompactionSource stands in for a harness, so these tests exercise exactly
 the protocol the generic code relies on, with no model or harness process.
 """
+import ast
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
-from compaction_support import BaseTest, compaction, configure
+from compaction_support import PLUGIN, BaseTest, compaction, configure
 from multiverse.store import write
 
 
@@ -257,6 +258,28 @@ class SettingsTest(AgentTest):
                                                   'harnesses.claude.colour', 'harnesses.claude.default.colour'])
         self.assertEqual(loaded.for_harness('codex').default.scheduler, 'uniform')  # what it knows still applies
         self.assertEqual(config.parse({'schema': 2}).unknown, ())
+
+
+class PublicApiTest(unittest.TestCase):
+    def test_goats_own_code_imports_only_mv2s_public_plugin_modules(self):
+        """GOAT's code imports only multiverse.plugins.api and, for its screen, multiverse.plugins.ui: any other mv2
+        module still imports today, so nothing fails until mv2 renames what GOAT reached into."""
+        public = {'multiverse.plugins.api', 'multiverse.plugins.ui'}
+        found = []
+        for path in sorted(PLUGIN.rglob('*.py')):
+            if 'tests' in path.relative_to(PLUGIN).parts:
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    names = [f'{node.module}.{alias.name}' if node.module in ('multiverse', 'multiverse.plugins') else node.module
+                             for alias in node.names]
+                else:
+                    continue
+                found += [f'{path.relative_to(PLUGIN)}: {name}' for name in names
+                          if (name == 'multiverse' or name.startswith('multiverse.')) and name not in public]
+        self.assertEqual(found, [])
 
 
 class ArgumentsTest(unittest.TestCase):

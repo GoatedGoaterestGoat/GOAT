@@ -19,6 +19,8 @@ import shutil
 import time
 from bisect import bisect_right
 
+from multiverse.plugins import api
+
 from .store import ensure, now, read, write
 
 RECORD = 'regroup.json'
@@ -64,13 +66,9 @@ def convert(store, every, wait=True) -> dict | None:
         return _convert(store, turns)
 
 
-def _api() -> str | None:
+def _api() -> str:
     """The plugin API version this conversion ran under (1.28 marks the regrouping), for the record."""
-    try:
-        from multiverse.plugins.loader import API_VERSION
-        return '.'.join(str(part) for part in API_VERSION)
-    except (ImportError, AttributeError):
-        return None
+    return '.'.join(str(part) for part in api.VERSION)
 
 
 def _unfinished(store):

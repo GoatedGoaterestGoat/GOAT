@@ -82,13 +82,19 @@ class SummaryFailed(BuildFailed):
 
 @dataclass(frozen=True)
 class Span:
-    """A summary's place: its level and the position of its first turn (0-based) among the conversation's turns."""
+    """A summary's place: its level and the position of its first turn (0-based) among the conversation's turns.
+
+    A summary built before the harness grouped turns as it does now is kept with the range its turns have now
+    (regroup.py): `length` is then its number of turns, and `parts` a kept higher summary's own children.
+    """
     level: int
     start: int
+    length: int | None = None
+    parts: tuple = ()
 
     @property
     def size(self) -> int:
-        return BLOCK * FAN_OUT ** (self.level - 1)
+        return self.length if self.length is not None else BLOCK * FAN_OUT ** (self.level - 1)
 
     @property
     def end(self) -> int:
@@ -115,6 +121,8 @@ class Span:
         return f'summary of turns {self.first}-{self.last}'
 
     def children(self) -> list['Span']:
+        if self.parts:
+            return list(self.parts)
         if self.level == 1:
             return []
         size = self.size // FAN_OUT
@@ -133,14 +141,37 @@ def usable(span: Span, completed: int) -> bool:
     return span.end + BLOCK <= completed
 
 
-def layout(completed: int) -> list[Span]:
-    """The summaries a compaction uses, in order from the first turn: at each position, the largest usable one."""
+@dataclass(frozen=True)
+class Frame:
+    """The summaries kept from before the harness grouped turns as it does now (regroup.py): `kept` cover the first
+    `origin` turns; the grid of 100-turn summaries starts after them. Empty for an agent with none."""
+    origin: int = 0
+    kept: tuple = ()
+
+    def at(self, position: int) -> list[Span]:
+        """The kept summaries that start at `position`, largest first."""
+        return sorted((span for span in self.kept if span.start == position), key=lambda span: -span.level)
+
+    def aligned(self, position: int, span: Span) -> bool:
+        """Whether a summary of the grid may start at `position`: on its own size, counted from the origin."""
+        return position >= self.origin and (position - self.origin) % span.size == 0
+
+
+def layout(completed: int, frame: Frame = Frame()) -> list[Span]:
+    """The summaries a compaction uses, in order from the first turn: at each position, the largest usable one; kept
+    ones first, then the grid."""
     spans, position = [], 0
+    while position < frame.origin:
+        found = next((span for span in frame.at(position) if usable(span, completed)), None)
+        if found is None:
+            return spans
+        spans.append(found)
+        position = found.end
     while usable(Span(1, position), completed):
         span = Span(1, position)
         while True:
             parent = Span(span.level + 1, position)
-            if position % parent.size or not usable(parent, completed):
+            if not frame.aligned(position, parent) or not usable(parent, completed):
                 break
             span = parent
         spans.append(span)
@@ -186,6 +217,7 @@ class Cache:
     def __init__(self, store):
         self.store = store
         self._records: dict[str, dict | None] = {}
+        self.frame = store.frame()
 
     def record(self, turns: list[Turn], span: Span) -> dict | None:
         """The span's summary if it is built and still holds, with its `tokens` as it is delivered; else None."""
@@ -222,10 +254,14 @@ class Cache:
         largest built summary at each position that ends by `end`. None when some part has none."""
         parts, position = [], 0
         while position < end:
-            level = 1
-            while position % Span(level + 1, 0).size == 0 and position + Span(level + 1, 0).size <= end:
-                level += 1
-            found = next(((span, record) for span in (Span(candidate, position) for candidate in range(level, 0, -1))
+            if position < self.frame.origin:
+                candidates = [span for span in self.frame.at(position) if span.end <= end]
+            else:
+                level = 1
+                while self.frame.aligned(position, Span(level + 1, 0)) and position + Span(level + 1, 0).size <= end:
+                    level += 1
+                candidates = [Span(candidate, position) for candidate in range(level, 0, -1)]
+            found = next(((span, record) for span in candidates
                           for record in [self.record(turns, span)] if record is not None), None)
             if found is None:
                 return None

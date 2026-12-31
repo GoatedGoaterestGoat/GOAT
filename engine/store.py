@@ -213,6 +213,13 @@ class Store:
     def install_lock(self) -> Held | None:
         return self._acquire(self.directory / 'install.lock', 'install')
 
+    def install_holder(self) -> dict | None:
+        return self._holder(self.directory / 'install.lock')
+
+    def regroup_lock(self) -> Held | None:
+        """Held while the summaries built under an earlier grouping of the turns are carried over (regroup.py)."""
+        return self._acquire(self.directory / 'regroup.lock', 'regroup')
+
     # Trees -----------------------------------------------------------------
 
     def tree_path(self, turn_id: str) -> Path:
@@ -242,6 +249,17 @@ class Store:
 
     def summary_lock(self, key: str, purpose: str) -> Held | None:
         return self._acquire(self.summaries / f'{_filename(key)}.lock', purpose)
+
+    def frame(self):
+        """The summaries kept from an earlier grouping of the turns (regroup.py), as a levels.Frame: empty when none."""
+        from .levels import Frame, Span
+        try:
+            value = read(self.directory / 'regroup.json')
+            def span(item):
+                return Span(item['level'], item['start'], item['length'], tuple(span(part) for part in item.get('parts', ())))
+            return Frame(value['origin'], tuple(span(item) for item in value['kept']))
+        except (OSError, ValueError, KeyError, TypeError):
+            return Frame()
 
     def load_summary(self, key: str, inputs: str) -> dict | None:
         """The stored summary of span `key`, or None when there is none, it is damaged, or it was built from other

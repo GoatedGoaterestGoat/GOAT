@@ -584,7 +584,7 @@ def worker(directory: str) -> int:
                 # Then the span summaries that have become usable (levels.py), oldest first, over the turns and
                 # count a compaction uses (ended_count), or the two would reject each other's. One that fails is
                 # recorded and left until BACKGROUND_RETRY_AFTER has passed, as a turn is; /compact builds it then.
-                summaries.ensure(conversation(every), levels.layout(ended_count(agent.source, every, marker)),
+                summaries.ensure(conversation(every), levels.layout(ended_count(agent.source, every, marker), store.frame()),
                                  wait=False, skip=recent)
             except Cancelled:
                 return 0

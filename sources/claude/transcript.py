@@ -333,15 +333,55 @@ def _content(row) -> bool:
     return not (row.label == 'injected' and _text_blob(row.data).lstrip().startswith(CAVEAT))
 
 
+def _joined(rest) -> list:
+    """The prompts Claude answered together with the turn's own: user rows mv2 labels mid_turn before the turn's first
+    reply. Claude stores each as its own row and sends them in one request; a queued steer is an attachment, and stays a
+    leaf."""
+    found = []
+    for row in rest:
+        kind = (row.data or {}).get('type')
+        if kind == 'assistant':
+            break
+        if kind == 'user' and row.label == 'mid_turn':
+            found.append(row)
+    return found
+
+
+def _prompt(rows) -> Leaf | None:
+    """The turn's prompt: one leaf for all the prompts it holds, each kept word for word as a part of its own."""
+    leaves = [leaf for leaf in (classify(row.data) for row in rows if row.data is not None) if leaf is not None]
+    if len(leaves) <= 1:
+        return leaves[0] if leaves else None
+    parts = [{'text': leaf.content.get('text', '') or '', 'images': leaf.content.get('images', 0)} for leaf in leaves]
+    return Leaf(leaves[0].kind, tuple(ref for leaf in leaves for ref in leaf.refs), sum(leaf.tokens for leaf in leaves),
+                leaves[0].preview, {'text': '\n\n'.join(part['text'] for part in parts if part['text']), 'parts': parts,
+                                    'images': sum(part['images'] for part in parts)},
+                images=sum(leaf.images for leaf in leaves))
+
+
 def _turn(turn_id, prompt, rest) -> Turn:
-    """A prompt turn (or the preamble, or Claude's summary): its prompt row's leaf, then its content's leaves."""
+    """A prompt turn (or the preamble, or Claude's summary): its prompt rows' leaf, then its content's leaves. Prompts
+    Claude answered together with the turn's own are part of its prompt, never summarized. `pieces` says how many turns
+    mv2 made of it before it grouped them so: one per prompt, or none for a scheduled task's firing, which was part of
+    the turn before."""
+    joined = _joined(rest) if prompt is not None else []
+    rest = [row for row in rest if not any(row is other for other in joined)]
     content = [row for row in rest if _content(row)]
-    estimates = thinking_estimates([row.data for row in ([prompt] if prompt is not None else []) + content])
+    estimates = thinking_estimates([row.data for row in ([prompt] if prompt is not None else []) + joined + content])
     leaves = [leaf for leaf in (classify(row.data) for row in content) if leaf is not None]
-    turn = Turn(turn_id, classify(prompt.data) if prompt is not None and prompt.data is not None else None,
-                pair_tools(leaves), omitted=sum(estimates.values()))
+    turn = Turn(turn_id, _prompt([prompt, *joined]) if prompt is not None else None, pair_tools(leaves),
+                omitted=sum(estimates.values()),
+                pieces=0 if _was_inside(prompt) else 1 + len(joined))
     discount_evictable(turn.leaves)
     return turn
+
+
+def _was_inside(prompt) -> bool:
+    """Whether mv2 read this prompt as part of the turn before until it made a scheduled task's firing a turn of its
+    own: Claude stored the firing's prompt hidden and without an origin (a visible /loop prompt, or one with an origin,
+    was a turn already)."""
+    data = (prompt.data or {}) if prompt is not None else {}
+    return getattr(prompt, 'source', None) == 'schedule' and bool(data.get('isMeta')) and not data.get('origin')
 
 
 def _caveat(row) -> bool:

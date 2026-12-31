@@ -377,6 +377,44 @@ class TranscriptTest(Fixture):
         self.assertFalse(source.storing(turns, marker))
         self.assertEqual([turn.id for turn in source.completed(turns, None)], [first, second])
 
+    def test_prompts_claude_answered_together_are_one_turn_that_keeps_each_word_for_word(self):
+        """mv2 reads prompts Claude answered in one request (queued while it was busy, notices delivered together, mv2's
+        deliveries sent at once) as one turn. Every one stays a prompt, word for word and sent back as Claude stored it
+        (the user, 2026-12-31): as leaves, a summary could shorten a lead's second instruction. Each turn also counts
+        the turns mv2 made of it before, which carries what was built over (regroup.py)."""
+        from multiverse.plugins import api
+
+        def user(ref, label, text, source=None, **fields):
+            return api.Row(cursor=ref, ref=ref, kind='user', label=label, turn='p', source=source,
+                           data={'uuid': ref, 'type': 'user', 'message': {'role': 'user', 'content': text}, **fields})
+
+        reply = api.Row(cursor='r', ref='r', kind='assistant', label='response', turn='p',
+                        data={'uuid': 'r', 'type': 'assistant',
+                              'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'done'}]}})
+        steer = api.Row(cursor='s', ref='s', kind='attachment', label='mid_turn', turn='p',
+                        data={'uuid': 's', 'type': 'attachment', 'attachment': {
+                            'type': 'queued_command', 'prompt': 'also this', 'commandMode': 'prompt'}})
+        for name, rows, prompts, leaves, pieces in (
+                ('one prompt', [user('p', 'prompt', 'First'), reply], ['First'], ['done'], 1),
+                ('a batch', [user('p', 'prompt', 'First'), user('j', 'mid_turn', 'Second'),
+                             user('k', 'mid_turn', 'Third'), reply], ['First', 'Second', 'Third'], ['done'], 3),
+                ('a steer after the reply stays a leaf', [user('p', 'prompt', 'First'), user('j', 'mid_turn', 'Second'),
+                                                          reply, steer], ['First', 'Second'], ['done', 'also this'], 2),
+                ('a prompt after the reply is no part of the prompt', [user('p', 'prompt', 'First'), reply,
+                                                                       user('j', 'mid_turn', 'Later')],
+                 ['First'], ['done', 'Later'], 1),
+                ('a hidden firing was part of the turn before', [user('p', 'prompt', 'tick', 'schedule', isMeta=True),
+                                                                reply], ['tick'], ['done'], 0),
+                ('a visible firing was a turn already', [user('p', 'prompt', '/loop tick', 'schedule'), reply],
+                 ['/loop tick'], ['done'], 1)):
+            with self.subTest(name):
+                [turn] = transcript.turns(rows, None, {'p': 'prompt'})
+                self.assertEqual(([part['text'] for part in turn.prompt.content.get('parts', [turn.prompt.content])],
+                                  [leaf.content.get('text') or leaf.content.get('prompt') for leaf in turn.leaves],
+                                  turn.pieces), (prompts, leaves, pieces))
+                messages = render.render([turn], {turn.id: list(turn.leaves)})['messages']
+                self.assertEqual([m['text'] for m in messages if m['role'] == 'user'][:len(prompts)], prompts)
+
     def test_a_command_turn_reads_the_same_whether_its_caveat_comes_before_it_or_opens_it(self):
         """mv2 starts a local command's turn at Claude's caveat row (queued-turn-events), before at its <command-name>
         row with the caveat in the turn before. Taking the caveat for the command made every /model or /context a
@@ -1822,6 +1860,47 @@ class DashboardDataTest(Fixture):
         self.assertEqual([turn.prompt.content['text'] for turn in agent.source.turns()], ['only in the agent home'])
 
 
+class UpdateTest(Fixture):
+    def test_mv2_updates_step_carries_summaries_over_once_and_never_waits(self):
+        """mv2 update runs it with a deadline (API 1.28): an idle agent's summaries are carried over, a busy one is left
+        for its next compaction, nothing starts past the deadline, and a failure is said once without stopping the
+        update. Waiting on a build would spend the update's time; a failure that stopped there would end it."""
+        support, regroup = compaction('support'), compaction('engine.regroup')
+        source_class = compaction('sources.claude').ClaudeCompaction
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        r, _ = conversation()
+        self.write_transcript(r.rows)
+        store = compaction('engine.store').Store(self.agent_dir)
+        store.trees.mkdir(parents=True, exist_ok=True)  # GOAT has built something here
+        later = lambda: time.monotonic() + 60
+        support.updated(self.root, time.monotonic())  # past the deadline: nothing starts
+        self.assertFalse(regroup.done(store))
+        with store.install_lock():  # a compaction is running: skipped, not waited on
+            support.updated(self.root, later())
+        self.assertFalse(regroup.done(store))
+        # Its next use converts it, and then tells mv2 the step's work is done here, so doctor stops naming it.
+        with patch.object(support.MV, 'update_done', create=True) as done:
+            self.source().turns()
+        self.assertTrue(regroup.done(store))
+        done.assert_called_once_with(self.root)
+        (store.directory / 'regroup.json').unlink()  # undone, for the update step below
+        with patch.object(source_class, 'turns', side_effect=OSError('no space left')):
+            with self.assertRaises(RuntimeError) as caught:
+                support.updated(self.root, later())
+        self.assertIn(self.agent_dir.name, str(caught.exception))
+        self.assertIn('no space left', (store.directory / 'build.log').read_text())
+        # Idle: carried over, through the step mv2 update runs (mv2 plugins migrate --apply), so it is GOAT's.
+        import contextlib, io
+        from multiverse.tools import plugins as tool
+        with contextlib.redirect_stderr(io.StringIO()):
+            tool.run(self.root, plugin_action='migrate', apply=True, recursive=True)
+        self.assertTrue(regroup.done(store))
+        record = (store.directory / 'regroup.json').read_text()
+        with contextlib.redirect_stderr(io.StringIO()):
+            tool.run(self.root, plugin_action='migrate', apply=True, recursive=True)
+        self.assertEqual((store.directory / 'regroup.json').read_text(), record)  # done once: never again
+
+
 class InstallTest(Fixture):
     def test_install_streams_the_compacted_conversation_for_the_hook(self):
         """End to end through Claude's source: the stream the hook reads (each message, then the result last), the
@@ -2066,15 +2145,16 @@ class InstallTest(Fixture):
 
     def test_every_span_summary_run_ends_on_a_reply_whatever_its_last_part(self):
         """COMPACTION-11: mv2's run takes messages that end with an assistant message. A higher summary's context is
-        all summaries (user messages), and a span can end on a prompt with no reply of its own (Claude stores queued
-        follow-ups as several prompts and one reply); both were refused at every attempt, so every later /compact
-        and --build failed for good."""
+        all summaries (user messages), and a span can end on a prompt with no reply of its own (one interrupted
+        before Claude replied); both were refused at every attempt, so every later /compact and --build failed for
+        good."""
         import time
         configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': False}}}})
         r = Rows()
         r.user('Task 0', 'p0')
-        r.user('And one more thing for task 0', 'q0')  # a follow-up queued while the agent worked: no reply of its own
-        r.assistant('m0', {'type': 'text', 'text': 'did task 0 and the follow-up'}, 5)
+        r.user('[Request interrupted by user]', 'p0', origin=None)  # stopped before any reply: a turn of a prompt alone
+        r.user('And one more thing for task 0', 'q0')
+        r.assistant('m0', {'type': 'text', 'text': 'did the follow-up'}, 5)
         for index in range(1, 11):
             r.user(f'Task {index}', f'p{index}')
             r.assistant(f'm{index}', {'type': 'text', 'text': f'did task {index}'}, 5)

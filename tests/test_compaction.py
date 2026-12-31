@@ -622,6 +622,153 @@ class LevelsTest(AgentTest):
             with self.subTest(completed=completed):
                 self.assertEqual([span.key for span in levels.layout(completed)], expected)
 
+    def test_a_conversion_stopped_after_any_write_ends_where_an_uninterrupted_one_does(self):
+        """mv2 update stops waiting at its deadline, so a large agent's conversion is cut off part-way, and it runs once
+        and records itself done: a restart that ended anywhere else would be wrong for good, and silently."""
+        regroup = compaction('engine.regroup')
+        old = [turn(f't{i}', 2) for i in range(450)]
+        for i in (50, 51, 99):
+            old[i] = Turn(f't{i}', old[i].prompt, [])
+        old[52] = Turn('t52', old[52].prompt, [old[52].leaves[0], leaf('f52', 5, 'user_text'), old[52].leaves[1]])
+        self.compact(FakeSource(old))
+        template = self.root / 'template'
+        shutil.copytree(self.root / 'state/agents/a', template)
+
+        def batch(first, count, leaves):
+            prompts = Leaf('user_text', tuple(f't{i}' for i in range(first, first + count)), 5 * count, '', {})
+            return Turn(f't{first}', prompts, list(leaves), pieces=count)
+        new = [*old[:50], batch(50, 3, old[52].leaves[:1]), Turn('f52', old[52].leaves[1], old[52].leaves[2:], pieces=0),
+               *old[53:99], batch(99, 2, old[100].leaves), *old[101:]]
+
+        def fresh():
+            directory = self.root / 'state/agents/a'
+            shutil.rmtree(directory)
+            shutil.copytree(template, directory)
+            return Store(directory)
+
+        def state(store):  # everything the conversion leaves, but when it ran and the backup's name
+            found = {}
+            for path in sorted(store.directory.rglob('*.json')):
+                if 'regroup-backup' in path.parts:
+                    continue
+                value = json.loads(path.read_text())
+                for key in ('at', 'backup', 'regrouped'):
+                    value.pop(key, None) if isinstance(value, dict) else None
+                found[str(path.relative_to(store.directory))] = value
+            return found
+        regroup.convert(fresh(), new)
+        expected = state(Store(self.root / 'state/agents/a'))
+        self.assertTrue(json.loads((self.root / 'state/agents/a/compaction/regroup.json').read_text())['done'])
+        writes, stops = [0], 0
+        for stop in range(1, 1000):
+            store = fresh()
+            writes[0] = 0
+
+            def counted(function):
+                def call(*args, **kwargs):
+                    result = function(*args, **kwargs)
+                    writes[0] += 1
+                    if writes[0] == stop:
+                        raise KeyboardInterrupt
+                    return result
+                return call
+            try:
+                with patch.object(regroup, 'write', counted(regroup.write)), \
+                        patch('shutil.copy2', counted(shutil.copy2)), patch('shutil.copytree', counted(shutil.copytree)), \
+                        patch('shutil.rmtree', counted(shutil.rmtree)), patch('os.replace', counted(os.replace)), \
+                        patch.object(Path, 'unlink', counted(Path.unlink)):
+                    regroup.convert(store, new)
+            except KeyboardInterrupt:
+                stops += 1
+                regroup.convert(store, new)  # the next use (or the next update) goes on
+                with self.subTest(stopped_after=stop):
+                    self.assertEqual(state(store), expected)
+                continue
+            break  # no write left to stop after
+        self.assertGreater(stops, 10)
+
+    def test_summaries_built_before_turns_were_regrouped_carry_over_once_and_nothing_is_built_again(self):
+        """mv2 now groups prompts Claude answered together as one turn and a hidden firing as its own. The user
+        (2026-12-31): nothing built is built again. A batch's reply tree moves to the batch's turn, block summaries keep
+        their text with the range their turns have now (one that split a batch ends before it), later ones go on from
+        there, and it happens once. Counting wrong would deliver a summary for other turns, or rebuild them all."""
+        regroup = compaction('engine.regroup')
+        old = [turn(f't{i}', 2) for i in range(1150)]
+        for i in (50, 51, 99):  # all but a batch's last prompt were turns with nothing to summarize
+            old[i] = Turn(f't{i}', old[i].prompt, [])
+        # A hidden firing was part of the turn it came in: its prompt row a leaf there. One came in a batch's last turn.
+        old[500] = Turn('t500', old[500].prompt, [old[500].leaves[0], leaf('f500', 5, 'user_text'), old[500].leaves[1]])
+        old[52] = Turn('t52', old[52].prompt, [old[52].leaves[0], leaf('f52', 5, 'user_text'), old[52].leaves[1]])
+        source = FakeSource(old)
+        self.compact(source)
+        merges, built = source.calls, len(source.summary_calls)
+        self.assertEqual(built, 11)  # ten 100-turn summaries and the one of turns 1-1000
+        store = Store(self.root / 'state/agents/a')
+
+        def batch(first, count, leaves=None):  # Claude answered these prompts together: one turn, the last one's reply
+            prompts = Leaf('user_text', tuple(f't{i}' for i in range(first, first + count)), 5 * count, '',
+                           {'parts': [{'text': f't{i}'} for i in range(first, first + count)]})
+            return Turn(f't{first}', prompts, list(old[first + count - 1].leaves if leaves is None else leaves),
+                        pieces=count)
+        new = [*old[:50], batch(50, 3, old[52].leaves[:1]), Turn('f52', old[52].leaves[1], old[52].leaves[2:], pieces=0),
+               *old[53:99], batch(99, 2), *old[101:500],
+               Turn('t500', old[500].prompt, old[500].leaves[:1]),
+               Turn('f500', old[500].leaves[1], old[500].leaves[2:], pieces=0), *old[501:]]
+        original = json.loads((store.summaries / '2-1-1000.json').read_text())['text']
+        saved, calls = levels.Cache.saved, []
+
+        def stopping(cache, span, record):  # stopped part-way, as an update's deadline may leave it
+            calls.append(span)
+            if len(calls) == 3:
+                raise KeyboardInterrupt
+            return saved(cache, span, record)
+        with patch.object(levels.Cache, 'saved', stopping), self.assertRaises(KeyboardInterrupt):
+            regroup.convert(store, new)
+        self.assertFalse(regroup.done(store))
+        stopped = json.loads((store.directory / 'regroup.json').read_text())['inside']
+        done = regroup.convert(store, new)  # starts again from what it saved
+        self.assertEqual((done['trees'], done['summaries'], done['before'], done['turns']), (2, 11, 1150, 1147))
+        # Their trees are built: each stays part of its turn, which still fits, and a first run (the batch's tree not
+        # moved yet) decides as a restarted one does.
+        self.assertEqual((stopped, done['inside']), (['f52', 'f500'], ['f52', 'f500']))
+        self.assertEqual(json.loads((store.summaries / '2-1-997.json').read_text())['text'], original)
+        self.assertIsNone(regroup.convert(store, new))  # once
+        # Another process finished it while this one waited for the lock: nothing is converted twice.
+        record = (store.directory / 'regroup.json').read_text()
+        (store.directory / 'regroup.json').write_text(json.dumps({**json.loads(record), 'done': False}))
+        lock = store.regroup_lock
+
+        def finished_meanwhile():
+            (store.directory / 'regroup.json').write_text(record)
+            return lock()
+        with patch.object(store, 'regroup_lock', finished_meanwhile), \
+                patch.object(regroup, '_convert', side_effect=AssertionError('converted twice')):
+            self.assertIsNone(regroup.convert(store, new))
+        frame = store.frame()
+        keys = [span.key for span in frame.kept if span.level == 1]
+        self.assertEqual(keys[:3], ['1-1-97', '1-98-197', '1-198-297'])  # the batch at 100-101 goes to the second
+        self.assertEqual(([span.key for span in levels.layout(1147, frame)], frame.origin), (['2-1-997'], 997))
+        self.assertEqual(levels.layout(1147 + 102, frame)[-1].key, '1-998-1097')  # the grid goes on from there
+        self.assertEqual([span.key for span in levels.layout(2097, frame)], ['2-1-997', '2-998-1997'])  # its own levels
+        # A gap in the old summaries: none after it is kept, since its place can't be told.
+        self.assertEqual([span.key for span in regroup._kept({(1, (1, 100)): {}, (1, (201, 300)): {}},
+                                                             list(range(1, 400)))], ['1-1-100'])
+        self.assertTrue(store.load_tree(new[50]))  # t52's tree, now the batch's
+        later = Turn('f2', leaf('f2', 5, 'user_text'), [leaf('f2-0')], pieces=0)  # a firing no built tree holds
+        grouped = regroup.apply(store, [*new, later])
+        self.assertEqual(([t.id for t in grouped].count('f500'), grouped[-1].id), (0, 'f2'))
+        self.assertTrue(store.load_tree(next(t for t in grouped if t.id == 't500')))
+        source = FakeSource(grouped[:-1])
+        payload, _ = self.compact(source)
+        self.assertEqual((source.calls, len(source.summary_calls)), (0, 0))  # nothing built again
+        self.assertTrue(payload['messages'][0]['text'].startswith('Summary of turns 1–997 of this conversation:'))
+        self.assertTrue((store.directory / 'regroup-backup').is_dir())
+        # Grouped as before: nothing carried over, nothing touched.
+        other = Store(self.root / 'state/agents/b')
+        write(other.directory / 'properties.json', {'id': 'b', 'name': 'b', 'harness': 'fake'})
+        self.assertEqual(regroup.convert(other, old[:10])['trees'], 0)
+        self.assertFalse((other.directory / 'regroup-backup').exists())
+
     def test_the_oldest_turns_are_delivered_as_a_summary_built_once_from_their_roots(self):
         """What replaces 100 turns: their summary first, the turns after it compacted as before; a summary built
         again on every compaction would spend a model call each time, and one kept after its turns changed would

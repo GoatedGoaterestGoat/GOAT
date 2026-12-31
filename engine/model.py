@@ -69,6 +69,11 @@ class Turn:
     `omitted` estimates the tokens of content the harness leaves out of
     compaction altogether (Claude: thinking): part of the conversation before a
     compaction, never after.
+
+    `pieces` is how many turns this one was before the harness grouped turns as
+    it does now (regroup.py): a batch of prompts answered together, one per
+    prompt; a turn that was part of the one before (a scheduled task's firing),
+    0. Summaries built under the old grouping are carried over by it once.
     """
     id: str
     prompt: Leaf | None
@@ -76,6 +81,7 @@ class Turn:
     root: Entry | None = None
     dropped: str | None = None
     omitted: int = 0
+    pieces: int = 1
 
     @property
     def tokens(self) -> int:

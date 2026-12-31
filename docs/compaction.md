@@ -29,7 +29,12 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
   no merge can separate them; left apart, Sonnet split about one pair in
   twelve in v1's cached trees, nearly always right between a call and its
   result. The prompt itself is always
-  kept verbatim. A turn the harness marks as not conversation (for Claude, a
+  kept verbatim. Prompts Claude answered together in one request (several
+  messages mv2 delivered at once, prompts queued while Claude was busy,
+  notices of background tasks delivered together) are one turn, as mv2 reads
+  them, and every one of them is its prompt: kept word for word, and sent back
+  as Claude stored them, one message each. A message you send while the agent
+  works (a steer) arrives after its reply has begun and is a leaf. A turn the harness marks as not conversation (for Claude, a
   display-only command such as `/compact`, `/context` or `/model`) is left out
   entirely: never summarized, never kept. The Claude mod's `/multiverse inbox`
   and `/multiverse send` runs are the exception: they carry the inbox it read
@@ -93,6 +98,22 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
     sections of Claude Code's own summary of an earlier part of a conversation.
     It leaves out what the harness puts around the conversation (reminders,
     account details, tool listings), which the agent still has.
+  - **When the turns are grouped anew.** mv2 now reads prompts Claude answered
+    together as one turn, and a scheduled task's firing that Claude stored
+    hidden as a turn of its own. Nothing built before is built again: GOAT
+    carries what it built over once per agent, without a model call. `mv2
+    update` does it in the universe it updates and its subverses, for each agent
+    not being built or compacted right then, within the time the update gives
+    plugins. Any other agent is converted the first time GOAT reads its turns;
+    until the last one there is, `mv2 doctor` names the update step if the
+    update failed or ran out of time. A batch's reply tree moves to the batch's turn.
+    Each span summary keeps its text, with the range its turns have now, so
+    "Summary of turns 1–100" may become "1–97". A summary that ended inside a
+    batch ends before it, and the next one takes the whole batch. Later
+    summaries go on from where the kept ones end, 100 turns each. A tree of a
+    turn a firing used to be part of is built again if a compaction needs it.
+    What it changes is copied to `regroup-backup/` first, and `regroup.json`
+    records it.
   - **How they are delivered.** Each summary is a user message, first in the
     compacted conversation, headed with the turns it covers: "Summary of turns
     601–700 of this conversation:". It covers both your requests and the agent's
@@ -237,6 +258,8 @@ recreates the folder.
 | `status.json` | The current activity, the last 20 errors and turns whose build failed. |
 | `turn-end.json` | Where the newest finished turn ended (the harness's marker). |
 | `installs/<id>.json`, `installed.jsonl` | What each compaction installed, so later reads can leave those rows out. |
+| `regroup.json` | That the summaries built before mv2 grouped turns as it does now were carried over, and the span summaries kept from then with the ranges they cover now. |
+| `regroup-backup/<time>/` | The trees and span summaries as they were before they were carried over. Undo by moving them back and removing `regroup.json`. |
 
 The native transcript is the source of every leaf, so it must be kept: Claude
 Code's `cleanupPeriodDays` should be large.

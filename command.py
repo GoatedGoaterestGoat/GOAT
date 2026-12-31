@@ -111,7 +111,7 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
                 if not failures:
                     summaries = levels.Summaries(builder)
                     try:
-                        summaries.ensure(turns, levels.layout(ended))
+                        summaries.ensure(turns, levels.layout(ended, builder.store.frame()))
                     except levels.SummaryFailed as error:
                         failures = {error.span.id: error.reason}
                     result['summaries_built'] = summaries.built

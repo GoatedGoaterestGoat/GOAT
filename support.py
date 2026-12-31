@@ -175,3 +175,59 @@ def open_agent(root, reference):
         raise ValueError(unsupported(agent.name, agent.harness))
     session = agent.session()
     return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, source(harness, session, agent))
+
+
+def updated(universe, deadline):
+    """mv2 update's step (API 1.28): carry each agent's summaries over to how mv2 groups turns now, once (regroup.py),
+    as far as `deadline` (a time.monotonic() value) allows. An agent that is converted already, being built or
+    compacted, or being converted by another process is skipped, never waited on; it, and any left when the time is up,
+    is converted the next time GOAT reads its turns. One that fails is logged in its build.log; the step raises once
+    for them all at the end, so mv2 says so in one line and the update goes on."""
+    import time
+    from pathlib import Path
+    from .engine import regroup
+    from .engine.store import Store
+    failed = []
+    for directory in sorted(Path(universe, 'state', 'agents').glob('*/compaction')):
+        if time.monotonic() > deadline - 5:
+            return
+        store = Store(directory.parent)
+        if store.gone or regroup.done(store) or store.worker_holder() or store.install_holder():
+            continue
+        if not (store.summaries.exists() or store.trees.exists()):
+            continue
+        try:
+            agent = open_agent(universe, directory.parent.name)
+        except ValueError:  # a harness with no compaction source
+            continue
+        try:
+            agent.source.regroup_wait = False
+            agent.source.turns(patient=False)  # converts it, unless another process is
+        except Exception as error:
+            failed.append(directory.parent.name)
+            try:
+                store.log(f'carrying the summaries over during mv2 update failed: {type(error).__name__}: {error}')
+            except Exception:
+                pass
+    if failed:
+        raise RuntimeError(f"could not carry over the summaries of {len(failed)} agent(s) ({', '.join(failed)}); "
+                           "each is tried again the next time it compacts, and its build.log says why")
+
+
+def settled(universe) -> bool:
+    """Once every agent here with GOAT data is converted (regroup.py), tell mv2 its update step's work is done (API
+    1.28), so mv2 doctor stops naming a step an update left unfinished. Called after a conversion at first use."""
+    from pathlib import Path
+    from .engine import regroup
+    from .engine.store import Store
+    for directory in Path(universe, 'state', 'agents').glob('*/compaction'):
+        store = Store(directory.parent)
+        if not store.gone and (store.summaries.exists() or store.trees.exists()) and not regroup.done(store):
+            return False
+    done = getattr(MV, 'update_done', None)
+    if done is not None:
+        try:
+            done(universe)
+        except Exception:  # its record can't be written: mv2 doctor keeps naming the step, nothing worse
+            return False
+    return True

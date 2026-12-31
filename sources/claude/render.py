@@ -96,9 +96,9 @@ def render(turns, frontiers, summaries=()) -> dict:
             counts['dropped'] += 1  # empty text, or a kind a built message cannot hold
 
     for turn in turns:
-        if turn.prompt is not None:
-            user_text(turn.prompt.content.get('text', '') or '', turn.prompt.content.get('images', 0),
-                      '_(no user prompt for this turn)_')
+        if turn.prompt is not None:  # prompts answered together go back as Claude stored them, one message each
+            for part in turn.prompt.content.get('parts') or [turn.prompt.content]:
+                user_text(part.get('text', '') or '', part.get('images', 0), '_(no user prompt for this turn)_')
         frontier = frontiers[turn.id]
         # Results still raw on this frontier, not yet delivered.
         coming = {entry.content.get('tool_use_id') for entry in frontier

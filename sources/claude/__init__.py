@@ -25,6 +25,7 @@ from multiverse.plugins import api
 
 from ...engine.build import Cancelled
 from ...engine.pipeline import CompactionError, Uncovered
+from ...engine import regroup
 from ...engine.protocol import MergeError
 from ...engine.store import Store, ensure
 from . import merge as merging
@@ -155,6 +156,7 @@ class ClaudeCompaction:
         self.harness_info, self.session, self.agent = harness, session, agent
         self.agent_dir = Path(session.directory)
         self.store = Store(self.agent_dir)
+        self.regroup_wait = True  # the update step never waits on another process's conversion (regroup.py)
         self.rows: dict = {}  # ref: api.Row with its body, for the first merge step
         self.rows_by_uuid: dict[str, dict] = {}
         self.order: list[str] = []
@@ -335,6 +337,14 @@ class ClaudeCompaction:
         result = transcript.turns(rows, self.summary, {turn.id: turn.kind for turn in found}, ours)
         self.ends = {turn.id: (turn.finished, _moment(turn.at)) for turn in found}
         self._rekey(result)
+        if not self.store.gone:
+            # Once: what was built while mv2 grouped turns differently carries over to how it groups them now. A
+            # failure is the read's: building on would rebuild what was built (the user, 2026-12-31).
+            converted = regroup.convert(self.store, result, wait=self.regroup_wait)
+            if converted is not None and self.regroup_wait:  # at first use: an update may have left it unfinished
+                from ... import support
+                support.settled(self.agent_dir.parents[2])
+            result = regroup.apply(self.store, result)
         return result
 
     def _rekey(self, turns):

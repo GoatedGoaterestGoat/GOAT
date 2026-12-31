@@ -88,7 +88,7 @@ def summary_plan(turns: list[Turn], ended: int | None, store: Store | None = Non
     level, whether it is built (and still holds, levels.Cache) and, when it is, its size."""
     cache = cache or (levels.Cache(store) if store is not None else None)
     rows = []
-    for span in levels.layout(ended or 0):
+    for span in levels.layout(ended or 0, store.frame() if store is not None else levels.Frame()):
         record = cache.record(turns, span) if cache is not None else None
         rows.append({'summary': span.key, 'level': span.level, 'first': span.first, 'last': span.last,
                      'built': record is not None, 'tokens': record['tokens'] if record else None})
@@ -108,7 +108,7 @@ def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None, ende
     turns that have ended, the oldest turns are planned as the span summaries that would stand for them: such a
     turn's row names its summary (`summary`, as 'first–last'), and it needs its tree only while no built summary
     covers it."""
-    spans = levels.layout(ended or 0)
+    spans = levels.layout(ended or 0, store.frame() if store is not None else levels.Frame())
     start = spans[-1].end if spans else 0
     cache = levels.Cache(store) if store is not None else None
     done = set().union(*(_summarized(turns, span, cache) for span in spans))
@@ -184,7 +184,7 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
     build.place(turns)
     # The oldest turns as span summaries, once enough turns have completed after them (levels.py); a summary
     # not built yet is built now, and one that cannot be built stops the compaction, as a tree does.
-    spans = levels.layout(ended_count(agent.source, every, store.turn_end()))
+    spans = levels.layout(ended_count(agent.source, every, store.turn_end()), store.frame())
     summaries = []
     if spans:
         try:

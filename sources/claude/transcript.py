@@ -434,7 +434,9 @@ def live_tip(rows, handles) -> str | None:
     marked isMeta or isVirtual (2.1.337's source, 2.1.346 live), no other. So what Claude stored after the last one is
     live too (an inbox run's system rows, a message that arrived mid-turn, /context's output), up to a row it would have
     offered and didn't: the session rewound it away. A rewind goes to a message of the person's, a prompt, a shell
-    command or one that arrived mid-turn, never to a system row, so a mid-turn message before that row went with it."""
+    command or one that arrived mid-turn, never to a system row, so a mid-turn message before that row went with it.
+    Only one stored as an attachment counts here: a prompt Claude answered together with the running one is a user row,
+    labelled mid_turn by mv2, and Claude offers it like any prompt."""
     refs = [row.ref for row in rows]
     tip, arrived = handles[-1], None  # arrived: the row before the first mid-turn message
     if tip not in refs:  # on another branch, or never stored
@@ -444,8 +446,8 @@ def live_tip(rows, handles) -> str | None:
         unsaid = row.kind == 'user' and row.data is not None and (row.data.get('isMeta') or row.data.get('isVirtual'))
         if row.kind in ('user', 'assistant') and row.ref not in offered and not unsaid:
             return arrived or tip
-        if row.label == 'mid_turn':
-            arrived = arrived or tip
+        if row.label == 'mid_turn' and row.kind not in ('user', 'assistant'):  # a prompt Claude answered with the
+            arrived = arrived or tip  # running one is caught above when rewound, and is live when Claude doesn't offer it
         tip = row.ref or tip
     return None
 

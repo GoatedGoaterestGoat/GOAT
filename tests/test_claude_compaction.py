@@ -240,6 +240,28 @@ class Fixture(BaseTest):
 
 
 class TranscriptTest(Fixture):
+    def test_a_rewind_cuts_before_a_mid_turn_attachment_but_never_before_a_prompt_answered_with_the_running_one(self):
+        """mv2 labels a prompt Claude answers together with the running one mid_turn (2.1.358 queued prompts, batches
+        of task notifications), like a queued steer. Only the steer, an attachment, may be what a rewind went to
+        without a user row showing it; taking the joined prompt for one would leave it out though it is live."""
+        from types import SimpleNamespace as Row
+        tip = compaction('sources.claude.transcript').live_tip
+
+        def row(ref, kind, label, meta=False):
+            return Row(ref=ref, kind=kind, label=label, data={'isMeta': True} if meta else {})
+
+        prompt, reply = row('P', 'user', 'prompt'), row('R', 'assistant', 'reply')
+        for name, rows, handles, expected in (
+            ('a queued steer, then its reply rewound away', [prompt, row('T', 'assistant', 'reply'),
+             row('S', 'attachment', 'mid_turn'), reply], ['P', 'T'], 'T'),
+            ('a joined prompt Claude doesn\'t offer, then a reply rewound away',
+             [prompt, row('J', 'user', 'mid_turn', meta=True), reply], ['P'], 'J'),
+            ('a rewind to a joined prompt', [prompt, row('A', 'attachment', 'injected'), row('J', 'user', 'mid_turn'),
+             reply], ['P'], 'A'),
+            ('nothing rewound', [prompt, row('S', 'attachment', 'mid_turn')], ['P'], None)):
+            with self.subTest(name):
+                self.assertEqual(tip(rows, handles), expected)
+
     def test_history_crosses_both_compactions_without_their_rows(self):
         """History is read across Claude's compactions and ours, leaving out every row a compaction added, recorded
         or not, and an install found later still gets its record; misreading either loses turns or feeds our

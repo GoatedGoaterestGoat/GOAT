@@ -104,9 +104,12 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
     carries what it built over once per agent, without a model call. `mv2
     update` does it in the universe it updates and its subverses, for each agent
     not being built or compacted right then, within the time the update gives
-    plugins. Any other agent is converted the first time GOAT reads its turns;
-    until the last one there is, `mv2 doctor` names the update step if the
-    update failed or ran out of time. A batch's reply tree moves to the batch's turn.
+    plugins. It uses no model, so it does this also where the builder's model
+    needs a `mv2 refresh --apply` before agents start. Any other agent is converted the first time GOAT reads its turns,
+    or with `mv2 plugins migrate --apply`; until the last one there is,
+    `mv2 doctor` names the update step and each agent it left, with why.
+    An `mv2 update` from an older mv2 does it too, since the older updater runs
+    this mv2's `mv2 plugins migrate --apply`. A batch's reply tree moves to the batch's turn.
     Each span summary keeps its text, with the range its turns have now, so
     "Summary of turns 1–100" may become "1–97". A summary that ended inside a
     batch ends before it, and the next one takes the whole batch. Later
@@ -259,7 +262,7 @@ recreates the folder.
 | `turn-end.json` | Where the newest finished turn ended (the harness's marker). |
 | `installs/<id>.json`, `installed.jsonl` | What each compaction installed, so later reads can leave those rows out. |
 | `regroup.json` | That the summaries built before mv2 grouped turns as it does now were carried over, and the span summaries kept from then with the ranges they cover now. |
-| `regroup-backup/<time>/` | The trees and span summaries as they were before they were carried over. Undo by moving them back and removing `regroup.json`. |
+| `regroup-backup/<time>/` | The trees and span summaries as they were before they were carried over. Undo by moving them back and removing `regroup.json`. The next conversion counts only the summaries moved back: one already carried over or built since is never counted again, and is used only where it still fits. |
 
 The native transcript is the source of every leaf, so it must be kept: Claude
 Code's `cleanupPeriodDays` should be large.

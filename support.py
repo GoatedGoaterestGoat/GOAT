@@ -164,54 +164,88 @@ def unsupported(name, harness) -> str:
     return f'{name} runs the {harness} harness, which does not support compaction: tree compaction works only for {families} agents'
 
 
+def _named(universe, ident) -> str:
+    """An agent's name for a message, with its ID if the name can't be read."""
+    try:
+        return MV.universe(universe).agent(ident).name
+    except Exception:
+        return ident
+
+
 def open_agent(root, reference):
     """An agent's compaction context (pipeline.Agent), found by name, ID or directory name.
 
-    ValueError (shown as a plain `mv2: ...`) for an agent of a harness with no compaction source."""
+    ValueError (shown as a plain `mv2: ...`) for an agent of a harness with no compaction source, and
+    config.Unusable (a ValueError too) for builder settings its harness won't run."""
+    agent, found = _agent_source(root, reference)
+    return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, found)
+
+
+class NoSource(ValueError):
+    """The agent's harness has no compaction source: nothing of GOAT's to do for it."""
+
+
+def _agent_source(root, reference):
+    """The agent (api.Agent) and its session's compaction source, its builder settings unchecked; NoSource for an
+    agent of a harness with no compaction source."""
     agent = MV.universe(root).agent(reference)
     # The home its launches use (API 1.12): a dashboard or the host may not share the agent's environment.
     harness = MV.harness_info(agent.universe.path, agent.harness, agent=agent)
     if _module(harness.family)[0] is None:
-        raise ValueError(unsupported(agent.name, agent.harness))
-    session = agent.session()
-    return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, source(harness, session, agent))
+        raise NoSource(unsupported(agent.name, agent.harness))
+    return agent, source(harness, agent.session(), agent)
 
 
 def updated(universe, deadline):
     """mv2 update's step (API 1.28): carry each agent's summaries over to how mv2 groups turns now, once (regroup.py),
-    as far as `deadline` (a time.monotonic() value) allows. An agent that is converted already, being built or
-    compacted, or being converted by another process is skipped, never waited on; it, and any left when the time is up,
-    is converted the next time GOAT reads its turns. One that fails is logged in its build.log; the step raises once
-    for them all at the end, so mv2 says so in one line and the update goes on."""
+    as far as `deadline` (a time.monotonic() value) allows. An agent with nothing to carry over (converted already, no
+    GOAT data, a harness with no compaction source) is passed by. Every other one it doesn't convert is named, with
+    why: one it leaves (being built or compacted, or carried over by another process, never waited on; or the time
+    was up) and one it can't open or convert (logged in its build.log), and the next agent is still tried. It raises
+    once for them all at the end, so mv2 says so in one line, doctor names the step until each converts the next time
+    GOAT reads its turns, and the update goes on. No skip is silent."""
     import time
     from pathlib import Path
     from .engine import regroup
     from .engine.store import Store
-    failed = []
+    failed, left = [], []
     for directory in sorted(Path(universe, 'state', 'agents').glob('*/compaction')):
-        if time.monotonic() > deadline - 5:
-            return
-        store = Store(directory.parent)
-        if store.gone or regroup.done(store) or store.worker_holder() or store.install_holder():
-            continue
-        if not (store.summaries.exists() or store.trees.exists()):
-            continue
+        ident = directory.parent.name
         try:
-            agent = open_agent(universe, directory.parent.name)
-        except ValueError:  # a harness with no compaction source
-            continue
-        try:
-            agent.source.regroup_wait = False
-            agent.source.turns(patient=False)  # converts it, unless another process is
-        except Exception as error:
-            failed.append(directory.parent.name)
+            store = Store(directory.parent)
+            if store.gone or regroup.done(store) or not (store.summaries.exists() or store.trees.exists()):
+                continue
+            if time.monotonic() > deadline - 5:  # each one still to do is named, not started
+                left.append((ident, "the update's time was up"))
+                continue
+            if store.worker_holder() or store.install_holder():
+                left.append((ident, 'it was being built or compacted'))
+                continue
             try:
-                store.log(f'carrying the summaries over during mv2 update failed: {type(error).__name__}: {error}')
+                # No builder check: carrying over uses no model, so builder settings the harness won't run yet (a
+                # model list from before mv2 knew the model) stop its launches until fixed, never this.
+                _, found = _agent_source(universe, ident)
+            except NoSource:  # nothing of GOAT's to carry over; any other refusal is this agent's failure, below
+                continue
+            found.regroup_wait = False
+            found.turns(patient=False)  # converts it, unless another process is
+            if not regroup.done(store):
+                left.append((ident, 'another process was carrying it over'))
+        except Exception as error:  # this agent's; the next is still tried
+            failed.append(_named(universe, ident))
+            try:
+                Store(directory.parent).log(f'carrying the summaries over during mv2 update failed: '
+                                            f'{type(error).__name__}: {error}')
             except Exception:
                 pass
+    said = []
     if failed:
-        raise RuntimeError(f"could not carry over the summaries of {len(failed)} agent(s) ({', '.join(failed)}); "
-                           "each is tried again the next time it compacts, and its build.log says why")
+        said.append(f"could not carry over the summaries of {', '.join(failed)} (each one's build.log says why)")
+    if left:
+        said.append('left ' + ', '.join(f'{_named(universe, ident)} ({why})' for ident, why in left))
+    if said:
+        raise RuntimeError('; '.join(said) + '; each is carried over the next time GOAT reads its turns, or with '
+                           'mv2 plugins migrate --apply')
 
 
 def settled(universe) -> bool:

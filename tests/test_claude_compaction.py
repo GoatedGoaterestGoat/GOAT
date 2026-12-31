@@ -1864,7 +1864,8 @@ class UpdateTest(Fixture):
     def test_mv2_updates_step_carries_summaries_over_once_and_never_waits(self):
         """mv2 update runs it with a deadline (API 1.28): an idle agent's summaries are carried over, a busy one is left
         for its next compaction, nothing starts past the deadline, and a failure is said once without stopping the
-        update. Waiting on a build would spend the update's time; a failure that stopped there would end it."""
+        update; every agent left is named. Waiting on a build would spend the update's time; a failure that stopped
+        there would end it; a silent skip would leave an agent unconverted with nothing saying so."""
         support, regroup = compaction('support'), compaction('engine.regroup')
         source_class = compaction('sources.claude').ClaudeCompaction
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
@@ -1873,10 +1874,18 @@ class UpdateTest(Fixture):
         store = compaction('engine.store').Store(self.agent_dir)
         store.trees.mkdir(parents=True, exist_ok=True)  # GOAT has built something here
         later = lambda: time.monotonic() + 60
-        support.updated(self.root, time.monotonic())  # past the deadline: nothing starts
+        with self.assertRaises(RuntimeError) as caught:  # past the deadline: nothing starts, and it says so
+            support.updated(self.root, time.monotonic())
+        self.assertIn("left worker (the update's time was up)", str(caught.exception))
         self.assertFalse(regroup.done(store))
-        with store.install_lock():  # a compaction is running: skipped, not waited on
+        with store.install_lock(), self.assertRaises(RuntimeError) as caught:  # a compaction runs: not waited on
             support.updated(self.root, later())
+        self.assertIn('left worker (it was being built or compacted)', str(caught.exception))
+        self.assertFalse(regroup.done(store))
+        with patch.object(regroup, 'convert', return_value=None), \
+                self.assertRaises(RuntimeError) as caught:  # what convert says while another process converts it
+            support.updated(self.root, later())
+        self.assertIn('left worker (another process was carrying it over)', str(caught.exception))
         self.assertFalse(regroup.done(store))
         # Its next use converts it, and then tells mv2 the step's work is done here, so doctor stops naming it.
         with patch.object(support.MV, 'update_done', create=True) as done:
@@ -1887,9 +1896,18 @@ class UpdateTest(Fixture):
         with patch.object(source_class, 'turns', side_effect=OSError('no space left')):
             with self.assertRaises(RuntimeError) as caught:
                 support.updated(self.root, later())
-        self.assertIn(self.agent_dir.name, str(caught.exception))
+        self.assertIn('could not carry over the summaries of worker (', str(caught.exception))  # by name
         self.assertIn('no space left', (store.directory / 'build.log').read_text())
-        # Idle: carried over, through the step mv2 update runs (mv2 plugins migrate --apply), so it is GOAT's.
+        # Idle: carried over, through the step mv2 update runs (mv2 plugins migrate --apply), so it is GOAT's. Also with
+        # a builder model the harness doesn't allow yet, as in a Silicon23 universe before its refresh: that stops
+        # launches, but carrying over uses no model, and skipping it would leave the update without saying so.
+        harness_json = self.root / 'harnesses/claude/harness.json'
+        value = read(harness_json)
+        value['settings']['models'] = {'claude-haiku-5-5': {}}
+        write(harness_json, value)
+        configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'model': 'claude-sonnet-5-5'}}}})
+        with self.assertRaises(compaction('engine.config').Unusable):
+            support.open_agent(self.root, self.agent_dir.name)  # what a launch or a compaction meets
         import contextlib, io
         from multiverse.tools import plugins as tool
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1899,6 +1917,26 @@ class UpdateTest(Fixture):
         with contextlib.redirect_stderr(io.StringIO()):
             tool.run(self.root, plugin_action='migrate', apply=True, recursive=True)
         self.assertEqual((store.directory / 'regroup.json').read_text(), record)  # done once: never again
+        # Opening an agent: a harness with no compaction source is nothing to do and stays quiet; any other refusal is
+        # that agent's failure, named, and the agent after it still converts. Taking a refusal for "no source" (both
+        # are ValueErrors) would skip an agent in silence; an error that ended the loop would leave the rest.
+        from multiverse.plugins import api
+        broken, codex = (self.root / 'state/agents' / f'00000000-0000-4000-8000-00000000000{n}' for n in (1, 2))
+        for directory, name, harness in ((broken, 'broken', 'claude'), (codex, 'coder', 'codex')):
+            write(directory / 'properties.json', {'id': directory.name, 'name': name, 'harness': harness})
+            (directory / 'compaction' / 'trees').mkdir(parents=True)
+        real = support.MV.harness_info
+
+        def info(root, harness, agent=None):
+            if agent is not None and agent.id == broken.name:
+                raise api.Error('harnesses/claude/harness.json is not valid JSON')
+            return real(root, harness, agent=agent)
+        (store.directory / 'regroup.json').unlink()  # undone, so the agent after the broken one has work again
+        with patch.object(support.MV, 'harness_info', info), self.assertRaises(RuntimeError) as caught:
+            support.updated(self.root, later())
+        self.assertIn('could not carry over the summaries of broken (', str(caught.exception))
+        self.assertNotIn('coder', str(caught.exception))
+        self.assertTrue(regroup.done(store))
 
 
 class InstallTest(Fixture):

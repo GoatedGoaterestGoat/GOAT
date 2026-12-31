@@ -603,6 +603,15 @@ def spans(instruction):
     return tuple(map(int, re.search(r'turns (\d+)–(\d+)', instruction).groups()))
 
 
+def built_before(directory):
+    """Write the span summaries under an agent's directory as a GOAT before turns were regrouped did: without the mark
+    of how the turns were counted (levels.GROUPING)."""
+    for path in Path(directory).glob('compaction/summaries/*.json'):
+        record = json.loads(path.read_text())
+        record.pop('grouping', None)
+        path.write_text(json.dumps(record))
+
+
 class LevelsTest(AgentTest):
     def compact(self, source):
         store = Store(self.root / 'state/agents/a')
@@ -631,6 +640,7 @@ class LevelsTest(AgentTest):
             old[i] = Turn(f't{i}', old[i].prompt, [])
         old[52] = Turn('t52', old[52].prompt, [old[52].leaves[0], leaf('f52', 5, 'user_text'), old[52].leaves[1]])
         self.compact(FakeSource(old))
+        built_before(self.root / 'state/agents/a')
         template = self.root / 'template'
         shutil.copytree(self.root / 'state/agents/a', template)
 
@@ -704,6 +714,7 @@ class LevelsTest(AgentTest):
         merges, built = source.calls, len(source.summary_calls)
         self.assertEqual(built, 11)  # ten 100-turn summaries and the one of turns 1-1000
         store = Store(self.root / 'state/agents/a')
+        built_before(self.root / 'state/agents/a')
 
         def batch(first, count, leaves=None):  # Claude answered these prompts together: one turn, the last one's reply
             prompts = Leaf('user_text', tuple(f't{i}' for i in range(first, first + count)), 5 * count, '',
@@ -763,6 +774,26 @@ class LevelsTest(AgentTest):
         self.assertEqual((source.calls, len(source.summary_calls)), (0, 0))  # nothing built again
         self.assertTrue(payload['messages'][0]['text'].startswith('Summary of turns 1–997 of this conversation:'))
         self.assertTrue((store.directory / 'regroup-backup').is_dir())
+        # Undone as the docs say, after one more summary was built: the files moved back beside the converted ones, and
+        # regroup.json removed. Converting again gives the same ranges and keeps the newer summary; one counted as now
+        # and counted again would be delivered for turns it doesn't cover.
+        now = [*grouped[:-1], *(turn(f'n{i}', 2) for i in range(102))]
+        source = FakeSource(now)
+        self.compact(source)
+        self.assertEqual(len(source.summary_calls), 1)  # turns 998-1097
+        backup = next((store.directory / 'regroup-backup').iterdir())
+        for path in (backup / 'summaries').glob('*.json'):
+            shutil.copy2(path, store.summaries / path.name)
+        (store.directory / 'regroup.json').unlink()
+        self.assertEqual(regroup.convert(store, now)['summaries'], 11)
+        frame = store.frame()
+        self.assertEqual(([span.key for span in frame.kept if span.level == 1][:3], frame.origin),
+                         (['1-1-97', '1-98-197', '1-198-297'], 997))
+        source = FakeSource(now)
+        payload, _ = self.compact(source)
+        self.assertEqual(len(source.summary_calls), 0)
+        self.assertTrue(payload['messages'][0]['text'].startswith('Summary of turns 1–997 of this conversation:'))
+        self.assertTrue(payload['messages'][1]['text'].startswith('Summary of turns 998–1097 of this conversation:'))
         # Grouped as before: nothing carried over, nothing touched.
         other = Store(self.root / 'state/agents/b')
         write(other.directory / 'properties.json', {'id': 'b', 'name': 'b', 'harness': 'fake'})

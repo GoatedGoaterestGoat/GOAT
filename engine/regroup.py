@@ -180,12 +180,12 @@ def _convert(store, turns) -> dict:
         if expected is None:  # its context or a part could not be carried over: build from here on
             break
         record = {**former, 'key': span.key, 'first': span.first, 'last': span.last, 'inputs': expected,
-                  'regrouped': {'from': former.get('key'), 'at': result['at']}}
+                  'grouping': levels.GROUPING, 'regrouped': {'from': former.get('key'), 'at': result['at']}}
         write(store.summaries / f'{span.key}.json', record)
         cache.saved(span, record)
         written[span.key] = span
     for path in store.summaries.glob('*.json') if store.summaries.exists() else ():
-        if path.stem not in written:
+        if path.stem not in written and not _counted_now(path):  # one counted as now stays, checked when used
             path.unlink()
     kept = [span for span in kept if span.key in written]
     origin = max((span.end for span in kept if span.level == 1), default=0)
@@ -196,12 +196,23 @@ def _convert(store, turns) -> dict:
     return result
 
 
+def _counted_now(path) -> bool:
+    try:
+        return 'grouping' in read(path)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _records(store) -> dict:
-    """The stored block summaries by (level, (first, last)), as the turns were counted when they were built."""
+    """The stored block summaries by (level, (first, last)), as the turns were counted when they were built. One
+    counted as now (carried over already, or built since) is never counted again: after a person undid a conversion,
+    the converted files may lie beside the ones moved back."""
     found = {}
     for path in store.summaries.glob('*.json') if store.summaries.exists() else ():
         try:
             record = read(path)
+            if 'grouping' in record:
+                continue
             found[(int(record['level']), (int(record['first']), int(record['last'])))] = record
         except (OSError, ValueError, KeyError, TypeError):
             continue

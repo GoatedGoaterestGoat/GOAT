@@ -34,6 +34,9 @@ from .protocol import MergeError, Part
 BLOCK = 100  # turns in a level-1 summary
 FAN_OUT = 10  # summaries of one level in a summary of the next
 WORDS = 2000  # the length a summary is asked to stay within, at every level
+# Written into every summary counted as mv2 groups turns since prompts Claude answered together became one turn, so
+# the one-time carry-over (regroup.py) never counts one of them again, even after a person undid it.
+GROUPING = 'answered together'
 
 SYSTEM_PROMPT = """\
 You summarize part of a conversation between a user and an AI agent. Your summary
@@ -383,7 +386,8 @@ class Summaries:
         self.reporter.progress(phase='summarizing', summary=span.key, where=span.where)
         text, model = self._summarize(span, parts, instruction)
         record = {'level': span.level, 'first': span.first, 'last': span.last, 'inputs': expected, 'text': text,
-                  'tokens': estimate_tokens(message(span, text)), 'harness': self.source.harness, 'model': model}
+                  'tokens': estimate_tokens(message(span, text)), 'harness': self.source.harness, 'model': model,
+                  'grouping': GROUPING}
         self.store.save_summary(span.key, record)
         self.cache.saved(span, record)
         self.built += 1

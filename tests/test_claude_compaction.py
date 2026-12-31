@@ -1315,7 +1315,9 @@ class AdapterTest(Fixture):
         harness_json = self.root / 'harnesses/claude/harness.json'
         value = read(harness_json)
         file = self.root / 'plugin-settings' / 'compaction.json'
-        value['settings']['models'] = {'claude-sonnet-5-5': {}, 'claude-haiku-5-5': {}}
+        # What the default builder `sonnet` is comes from mv2's table, which follows Claude Code (5.6 since 2.1.354).
+        sonnet = support.MV.universe(self.root).harness('claude').check('sonnet').model
+        value['settings']['models'] = {sonnet: {}, 'claude-haiku-5-5': {}}
         write(harness_json, value)
         # GOAT's default fallback, Sonnet 4.6, also where the file says null as GOAT's defaults file writes it (the user,
         # 2026-12-06): a universe whose models leave it out gets no note, so a fresh one like Silicon23's starts with
@@ -1339,14 +1341,13 @@ class AdapterTest(Fixture):
         self.assertIsNone(problem)
         self.assertTrue(any("fallback_model 'claude-sonnet-4-6' is not used" in note for note in notes), notes)
         # A build asks the same before a refused turn switches, so it never runs a model the harness won't run, nor
-        # the model itself again (`sonnet` is claude-sonnet-5-5 here).
+        # the model itself again (`sonnet` is the model allowed above).
         opened = support.open_agent(self.root, self.agent_dir.name)
         self.assertIn('claude-sonnet-4-6', opened.source.fallback_problem(opened.settings.builder) or '')
         allowed = dataclasses.replace(opened.settings.builder, fallback_model='claude-haiku-5-5')
         self.assertIsNone(opened.source.fallback_problem(allowed))
-        same = dataclasses.replace(opened.settings.builder, fallback_model='claude-sonnet-5-5')
-        self.assertEqual(opened.source.fallback_problem(same),
-                         'the backup model claude-sonnet-5-5 is the same model as sonnet here')
+        same = dataclasses.replace(opened.settings.builder, fallback_model=sonnet)
+        self.assertEqual(opened.source.fallback_problem(same), f'the backup model {sonnet} is the same model as sonnet here')
         # One the models leave out is "not allowed", also one that takes no effort (qa-compaction: claude-haiku-4-5 was
         # noted as taking no effort, which hid what to fix).
         configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'fallback_model': 'claude-haiku-4-5'}}}})
@@ -1511,9 +1512,10 @@ class AdapterTest(Fixture):
             configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {'model': 'claude-mythos-5'}}}})
             self.assertIn("model 'claude-mythos-5': claude-mythos-5 isn't offered on",
                           support.state(self.root, 'claude', 'claude')[1] or '')
-            # An effort the fallback doesn't offer only notes that the fallback isn't used (sonnet takes none here).
+        # An effort the fallback doesn't offer only notes that the fallback isn't used, where the model takes none.
+        with routed(bare[0]):
             configure(self.root, {'harnesses': {'claude': {'enabled': True, 'builder': {
-                'effort': 'extreme', 'fallback_model': 'claude-sonnet-4-6'}}}})
+                'model': bare[1], 'effort': 'extreme', 'fallback_model': 'claude-sonnet-4-6'}}}})
             notes = []
             self.assertIsNone(support.state(self.root, 'claude', 'claude', notes=notes)[1])
             self.assertIn("fallback_model 'claude-sonnet-4-6' is not used", ' '.join(notes))

@@ -34,7 +34,11 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
   notices of background tasks delivered together) are one turn, as mv2 reads
   them, and every one of them is its prompt: kept word for word, and sent back
   as Claude stored them, one message each. A message you send while the agent
-  works (a steer) arrives after its reply has begun and is a leaf. A turn the harness marks as not conversation (for Claude, a
+  works (a steer) arrives after its reply has begun and is a leaf. Messages at
+  the end of the newest turn that nothing has answered yet stay whole after
+  the rest of that turn, whatever the scheduler or budget, and their tokens
+  come off the budget first: summarized into the turn, the agent would go on
+  as if nothing had been asked. A turn the harness marks as not conversation (for Claude, a
   display-only command such as `/compact`, `/context` or `/model`) is left out
   entirely: never summarized, never kept. The Claude mod's `/multiverse inbox`
   and `/multiverse send` runs are the exception: they carry the inbox it read
@@ -107,7 +111,9 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
     plugins. It uses no model, so it does this also where the builder's model
     needs a `mv2 refresh --apply` before agents start. Any other agent is converted the first time GOAT reads its turns,
     or with `mv2 plugins migrate --apply`; until the last one there is,
-    `mv2 doctor` names the update step and each agent it left, with why.
+    `mv2 doctor` names each agent the update step left, with why: as a note
+    when it only left agents for later (plugin API 1.29; an older mv2 calls
+    it a failure), and as a failure when one could not be converted.
     An `mv2 update` from an older mv2 does it too, since the older updater runs
     this mv2's `mv2 plugins migrate --apply`. A batch's reply tree moves to the batch's turn.
     Each span summary keeps its text, with the range its turns have now, so

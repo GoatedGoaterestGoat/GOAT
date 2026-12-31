@@ -203,7 +203,8 @@ def updated(universe, deadline):
     why: one it leaves (being built or compacted, or carried over by another process, never waited on; or the time
     was up) and one it can't open or convert (logged in its build.log), and the next agent is still tried. It raises
     once for them all at the end, so mv2 says so in one line, doctor names the step until each converts the next time
-    GOAT reads its turns, and the update goes on. No skip is silent."""
+    GOAT reads its turns, and the update goes on. No skip is silent. When it only left agents, that is no failure:
+    it raises api.UpdateLater (1.29), which mv2 shows as a note; an mv2 without it gets the RuntimeError as before."""
     import time
     from pathlib import Path
     from .engine import regroup
@@ -243,6 +244,9 @@ def updated(universe, deadline):
         said.append(f"could not carry over the summaries of {', '.join(failed)} (each one's build.log says why)")
     if left:
         said.append('left ' + ', '.join(f'{_named(universe, ident)} ({why})' for ident, why in left))
+    later = getattr(api, 'UpdateLater', None)
+    if left and not failed and later is not None:  # mv2 adds that each is finished at its next use
+        raise later('; '.join(said))
     if said:
         raise RuntimeError('; '.join(said) + '; each is carried over the next time GOAT reads its turns, or with '
                            'mv2 plugins migrate --apply')

@@ -9,7 +9,7 @@ from .build import Build, Reporter
 from .config import Schedule, Settings
 from .model import Turn, estimate_tokens
 from .protocol import CompactionSource
-from .schedule import allocate, frontier_for, frontier_tokens, kept_raw, needs_tree
+from .schedule import allocate, frontier_for, frontier_tokens, kept_raw, needs_tree, unanswered
 from .store import Store
 
 
@@ -113,10 +113,14 @@ def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None, ende
     cache = levels.Cache(store) if store is not None else None
     done = set().union(*(_summarized(turns, span, cache) for span in spans))
     built = sum(row['tokens'] or 0 for row in summary_plan(turns, ended, store, cache))
-    shares, images = allocate(turns[start:], replace(schedule, budget=max(0, schedule.budget - built)))
+    planned, waiting = unanswered(turns[start:])
+    shares, images = allocate(planned, replace(schedule, budget=max(0, schedule.budget - built
+                                                                   - frontier_tokens(waiting))))
+    planned = {turn.id: turn for turn in planned}
     rows = []
     for position, turn in enumerate(turns):
-        has_tree = store.load_tree(turn) if store is not None else turn.root is not None
+        mine = planned.get(turn.id, turn)  # the newest turn without what nothing has answered yet
+        has_tree = store.load_tree(mine) if store is not None else mine.root is not None
         row = {'turn': turn.id, 'prompt': turn.prompt.preview if turn.prompt else '', 'leaves': len(turn.leaves),
                'tokens': turn.tokens, 'omitted': turn.omitted, 'has_tree': has_tree}
         if position < start:
@@ -124,8 +128,8 @@ def plan(turns: list[Turn], schedule: Schedule, store: Store | None = None, ende
             row.update(share=0, raw=False, summary=f'{span.first}–{span.last}', prompt_images=None,
                        needs_tree=position not in done and len(turn.leaves) > 1)
         else:
-            share = shares[turn.id]
-            row.update(share=share, raw=kept_raw(turn, share), needs_tree=needs_tree(turn, share),
+            share, cut = shares[turn.id], planned[turn.id]
+            row.update(share=share, raw=kept_raw(cut, share), needs_tree=needs_tree(cut, share),
                        prompt_images='kept' if turn.id in images else 'dropped' if turn.prompt and turn.prompt.images
                        else None)
         rows.append(row)
@@ -137,11 +141,13 @@ def preview(turns: list[Turn], schedule: Schedule, store: Store, ended: int | No
     after. `after_partial`: a summary or tree it needs is not built yet, so its size is left out of `tokens_after`."""
     rows = plan(turns, schedule, store, ended)
     summaries = summary_plan(turns, ended, store)
-    rest = turns[summaries[-1]['last']:] if summaries else turns
-    budget = max(0, schedule.budget - sum(row['tokens'] or 0 for row in summaries))
+    rest, waiting = unanswered(turns[summaries[-1]['last']:] if summaries else turns)
+    budget = max(0, schedule.budget - sum(row['tokens'] or 0 for row in summaries) - frontier_tokens(waiting))
     shares, images = allocate(rest, replace(schedule, budget=budget))
     before = sum((turn.prompt.tokens if turn.prompt else 0) + turn.tokens + turn.omitted for turn in turns)
-    after = sum(row['tokens'] or 0 for row in summaries)
+    after = sum(row['tokens'] or 0 for row in summaries) + frontier_tokens(waiting)
+    if waiting:
+        store.load_tree(rest[-1])
     partial = any(not row['built'] for row in summaries)
     for turn in rest:
         prompt = turn.prompt.tokens if turn.prompt else 0
@@ -192,9 +198,10 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
         except levels.SummaryFailed as error:
             raise CompactionError(f'Could not build the {error.span.where}: {error.reason}') from error
         summaries = [levels.message(span, texts[span.key]) for span in spans]
-    rest = turns[spans[-1].end:] if spans else turns
+    rest, waiting = unanswered(turns[spans[-1].end:] if spans else turns)
     summary_tokens = sum(estimate_tokens(text) for text in summaries)
-    shares, images = allocate(rest, replace(schedule, budget=max(0, schedule.budget - summary_tokens)))
+    kept = summary_tokens + frontier_tokens(waiting)
+    shares, images = allocate(rest, replace(schedule, budget=max(0, schedule.budget - kept)))
     for turn in rest:
         store.load_tree(turn)
     missing = [turn for turn in rest if needs_tree(turn, shares[turn.id]) and turn.root is None]
@@ -205,6 +212,8 @@ def compact(agent: Agent, offered, reporter: Reporter, cancel: threading.Event |
             reasons = '; '.join(f'{build.name(turn_id)}: {reason}' for turn_id, reason in failures.items())
             raise CompactionError(f'Could not build {len(failures)} summary tree(s): {reasons}')
     frontiers = {turn.id: frontier_for(turn, shares[turn.id]) for turn in rest}
+    if waiting:
+        frontiers[rest[-1].id] += waiting
     payload = agent.source.render(rest, frontiers, offered, images, summaries)
     prompts = sum(turn.prompt.tokens for turn in rest if turn.prompt)
     dropped_images = sum(turn.prompt.images for turn in rest if turn.prompt and turn.id not in images)

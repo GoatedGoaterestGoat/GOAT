@@ -10,6 +10,7 @@ keeps the frontier its tree expands to within its share.
 Expansion is fixed: start from the root and undo the most recent merge (the
 highest node ID) while the next undo still fits.
 """
+from dataclasses import replace
 from .config import Schedule
 from .model import Entry, Leaf, Node, Turn
 
@@ -110,6 +111,22 @@ def allocate(turns: list[Turn], schedule: Schedule) -> tuple[dict[str, int], set
     else:
         shares = proportional(turns, budget)
     return shares, keep
+
+
+def unanswered(turns: list[Turn]) -> tuple[list[Turn], list]:
+    """`turns` with the messages at the end of the newest turn that nothing has answered yet taken off, and those
+    messages. They stay whole after the rest of their turn, whatever the scheduler or budget: summarized into the
+    turn, the agent goes on as if nothing had been asked (COMPACTION-13). Once the turn goes on its leaves change,
+    so a tree built for the shorter turn never fits the longer one and is built again."""
+    if not turns:
+        return turns, []
+    newest = turns[-1]
+    cut = len(newest.leaves)
+    while cut and newest.leaves[cut - 1].kind == 'user_text':
+        cut -= 1
+    if cut == len(newest.leaves):
+        return turns, []
+    return [*turns[:-1], replace(newest, leaves=newest.leaves[:cut], root=None)], list(newest.leaves[cut:])
 
 
 def kept_raw(turn: Turn, share: int) -> bool:

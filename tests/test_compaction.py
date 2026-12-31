@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
 from compaction_support import PLUGIN, BaseTest, compaction, configure
+from multiverse.plugins import api
 from multiverse.store import write
 
 
@@ -610,6 +611,39 @@ class PipelineTest(AgentTest):
         pipeline.compact(self.agent(source), [], Reporter(Store(self.root / 'state/agents/a')))
         self.assertEqual(source.calls, 0)
 
+    def test_messages_nothing_has_answered_yet_stay_whole_whatever_the_budget(self):
+        """A steer that arrived after the newest turn's last reply is what the agent still has to answer: summarized
+        into its turn (k=0 or a tight budget, COMPACTION-13), the agent goes on as if nothing was asked."""
+        def newest(*kinds):
+            return Turn('tn', leaf('tn-prompt', 5, 'user_text'),
+                        [leaf(f'tn-{i}-{kind}', 100, kind) for i, kind in enumerate(kinds)])
+        for scheduler in ('last_k_raw', 'uniform', 'proportional', 'recency_boosted'):
+            for case, kinds, whole in (
+                    ('unanswered steer', ('text', 'tool_use', 'tool_result', 'user_text'), ['tn-3-user_text']),
+                    ('two unanswered', ('text', 'tool_use', 'user_text', 'user_text'),
+                     ['tn-2-user_text', 'tn-3-user_text']),
+                    ('answered steer', ('text', 'user_text', 'text', 'tool_use'), []),
+                    ('only steers', ('user_text', 'user_text'), ['tn-0-user_text', 'tn-1-user_text'])):
+                with self.subTest(scheduler=scheduler, case=case):
+                    older = turn('t0', 3)
+                    older.leaves.append(leaf('t0-steer', 100, 'user_text'))  # not the newest turn: summarized
+                    source = FakeSource([older, newest(*kinds)])
+                    agent = self.agent(source, config.Schedule(scheduler, 0, 0))
+                    pipeline.compact(agent, [], Reporter(Store(self.root / 'state/agents/a')))
+                    rendered = source.rendered['tn']
+                    kept = [entry.preview for entry in rendered if isinstance(entry, Leaf)]
+                    if not whole:  # nothing kept whole: the turn is one summary at this budget
+                        self.assertEqual(kept, [])
+                    self.assertEqual([getattr(e, 'preview', 'a summary') for e in rendered[len(rendered) - len(whole):]]
+                                     if whole else [], whole)
+                    if len(kinds) - len(whole) > 1:  # what was answered is still summarized at this budget
+                        self.assertIsInstance(rendered[0], Node)
+                        # --plan reads the same shorter turn, so it finds the tree this compaction built
+                        rows = pipeline.plan(source.turns(), config.Schedule(scheduler, 0, 0),
+                                             Store(self.root / 'state/agents/a'))
+                        self.assertEqual((rows[-1]['has_tree'], rows[-1]['needs_tree']), (True, True))
+                    self.assertNotIn('t0-steer', [e.preview for e in source.rendered['t0'] if isinstance(e, Leaf)])
+
     def test_omitted_content_counts_before_compaction_and_never_after(self):
         """tokens_after stands in for the agent's context on the dashboard after a compaction; counting the omitted
         thinking there would overstate it, plausibly."""
@@ -765,6 +799,9 @@ class LevelsTest(AgentTest):
         # Their trees are built: each stays part of its turn, which still fits, and a first run (the batch's tree not
         # moved yet) decides as a restarted one does.
         self.assertEqual((stopped, done['inside']), (['f52', 'f500'], ['f52', 'f500']))
+        # The record names the plugin API version it converted under, read from the public API (1.28 marks it).
+        self.assertEqual(json.loads((store.directory / 'regroup.json').read_text())['api'],
+                         '.'.join(str(part) for part in api.VERSION))
         self.assertEqual(json.loads((store.summaries / '2-1-997.json').read_text())['text'], original)
         self.assertIsNone(regroup.convert(store, new))  # once
         # Another process finished it while this one waited for the lock: nothing is converted twice.

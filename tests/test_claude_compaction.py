@@ -1866,6 +1866,7 @@ class UpdateTest(Fixture):
         for its next compaction, nothing starts past the deadline, and a failure is said once without stopping the
         update; every agent left is named. Waiting on a build would spend the update's time; a failure that stopped
         there would end it; a silent skip would leave an agent unconverted with nothing saying so."""
+        from multiverse.plugins import api
         support, regroup = compaction('support'), compaction('engine.regroup')
         source_class = compaction('sources.claude').ClaudeCompaction
         configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
@@ -1874,16 +1875,19 @@ class UpdateTest(Fixture):
         store = compaction('engine.store').Store(self.agent_dir)
         store.trees.mkdir(parents=True, exist_ok=True)  # GOAT has built something here
         later = lambda: time.monotonic() + 60
-        with self.assertRaises(RuntimeError) as caught:  # past the deadline: nothing starts, and it says so
+        with self.assertRaises(api.UpdateLater) as caught:  # past the deadline: nothing starts; a note, no failure
             support.updated(self.root, time.monotonic())
-        self.assertIn("left worker (the update's time was up)", str(caught.exception))
+        self.assertEqual(str(caught.exception), "left worker (the update's time was up)")
+        with patch.object(api, 'UpdateLater', None), self.assertRaises(RuntimeError) as caught:  # an mv2 before 1.29
+            support.updated(self.root, time.monotonic())
+        self.assertIn("left worker (the update's time was up); each is carried over", str(caught.exception))
         self.assertFalse(regroup.done(store))
-        with store.install_lock(), self.assertRaises(RuntimeError) as caught:  # a compaction runs: not waited on
+        with store.install_lock(), self.assertRaises(api.UpdateLater) as caught:  # a compaction runs: not waited on
             support.updated(self.root, later())
         self.assertIn('left worker (it was being built or compacted)', str(caught.exception))
         self.assertFalse(regroup.done(store))
         with patch.object(regroup, 'convert', return_value=None), \
-                self.assertRaises(RuntimeError) as caught:  # what convert says while another process converts it
+                self.assertRaises(api.UpdateLater) as caught:  # what convert says while another process converts it
             support.updated(self.root, later())
         self.assertIn('left worker (another process was carrying it over)', str(caught.exception))
         self.assertFalse(regroup.done(store))
@@ -1920,7 +1924,6 @@ class UpdateTest(Fixture):
         # Opening an agent: a harness with no compaction source is nothing to do and stays quiet; any other refusal is
         # that agent's failure, named, and the agent after it still converts. Taking a refusal for "no source" (both
         # are ValueErrors) would skip an agent in silence; an error that ended the loop would leave the rest.
-        from multiverse.plugins import api
         broken, codex = (self.root / 'state/agents' / f'00000000-0000-4000-8000-00000000000{n}' for n in (1, 2))
         for directory, name, harness in ((broken, 'broken', 'claude'), (codex, 'coder', 'codex')):
             write(directory / 'properties.json', {'id': directory.name, 'name': name, 'harness': harness})
@@ -1932,6 +1935,11 @@ class UpdateTest(Fixture):
                 raise api.Error('harnesses/claude/harness.json is not valid JSON')
             return real(root, harness, agent=agent)
         (store.directory / 'regroup.json').unlink()  # undone, so the agent after the broken one has work again
+        with patch.object(support.MV, 'harness_info', info), store.install_lock(), \
+                self.assertRaises(RuntimeError) as caught:  # one failed and one left: a failure, naming both
+            support.updated(self.root, later())
+        self.assertIn('could not carry over the summaries of broken (', str(caught.exception))
+        self.assertIn('left worker (it was being built or compacted)', str(caught.exception))
         with patch.object(support.MV, 'harness_info', info), self.assertRaises(RuntimeError) as caught:
             support.updated(self.root, later())
         self.assertIn('could not carry over the summaries of broken (', str(caught.exception))

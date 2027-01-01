@@ -382,7 +382,13 @@ When a turn ends and compaction is due, mv2 holds input and asks GOAT for
 the conversation at a specific transcript position. GOAT can finish missing
 summaries within the time and token limits mv2 supplies. It omits reasoning
 and previous checkpoints, preserves prompts, and keeps tool calls paired
-with their results. A gap or an incomplete kept pair stops compaction.
+with their results. A completed script that ran shell commands goes back
+as its source and output, without the record of the commands inside it.
+That is what the model saw in Codex's default exec mode, except that Codex
+rebuilds a script's leading `// @exec:` options line with its own spacing
+and key order. In direct mode the model would see that script in another
+form. A gap or an incomplete kept pair stops
+compaction, and so does any other script content a replacement can't carry.
 GOAT records its answer in `offers/`. Only mv2 can confirm installation.
 The adapter is responsible for restoring trusted setup and checking the
 session before mv2 releases held messages.

@@ -383,9 +383,35 @@ def _plain(value) -> bool:
     return True
 
 
+# Actions run inside a script whose record a kept copy leaves out: a comparison of the model's requests showed each
+# puts nothing into its input beyond the script's own output. Any other kind inside a script keeps it refused.
+SHOWN_IN_OUTPUT = frozenset({'shell'})
+
+
+def _without_actions(detail):
+    """A completed script's detail without the record of what ran inside it, where every action is a shell command
+    that ran to its end (answered by its own result, not interrupted, not left running in the background) and
+    carries nothing a replacement can't: the script's output already shows it. Else the detail as it is, which the
+    ban on nested tools refuses."""
+    N = api.normalized
+    if not (isinstance(detail, N.RunScriptDetail) and detail.outcome == 'completed' and detail.actions):
+        return detail
+    for action in detail.actions:
+        call, result = action.call, action.result
+        if call.tool not in SHOWN_IN_OUTPUT or call.unanswered or result is None or result.interruption is not None:
+            return detail
+        if not call.call_id or result.call_id != call.call_id:
+            return detail
+        finished = isinstance(result.detail, N.ShellDetail) and result.detail.state == 'completed'
+        if not finished or result.detail.task_id or not _plain((call.arguments, result.detail, result.content)):
+            return detail
+    return replace(detail, actions=())
+
+
 def _clean_exchange(call, result, turn_id):
     """A kept tool exchange as a replacement carries it: the public call and result only (no native payload), a
-    result's images noted in its text; anything else it can't carry fails the compaction, naming the call."""
+    result's images noted in its text, a completed script without the record of shell commands run inside it (the
+    model saw only the script and its output); anything else it can't carry fails the compaction, naming the call."""
     N = api.normalized
     images = sum(1 for part in result.body.content if getattr(part, 'kind', None) == 'image')
     content = tuple(part for part in result.body.content if getattr(part, 'kind', None) != 'image')
@@ -393,6 +419,8 @@ def _clean_exchange(call, result, turn_id):
         content += (N.TextPart(text=_note(images)),)
     used = replace(call.body, native=None)
     answered = replace(result.body, native=None, content=content)
+    if result.body.interruption is None:
+        answered = replace(answered, detail=_without_actions(answered.detail))
     if result.body.interruption is not None or not _plain(used.arguments) or not _plain((answered.detail, content)):
         raise NormalizedError(f'turn {turn_id} keeps the tool call {call.body.call_id}, whose '
                               + ('interrupted result' if result.body.interruption is not None else 'content')

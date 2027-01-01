@@ -225,6 +225,68 @@ class ReadRowsTest(unittest.TestCase):
         self.assertFalse(normalized._plain(MappingProxyType({'a': N.OpaquePayload(format='x', data=b'x')})))
 
 
+    def test_a_completed_script_goes_back_as_the_model_saw_it_without_its_inner_record(self):
+        """Codex's stock route runs every shell command in a script whose result records the command as a nested
+        call, which no replacement carries; refusing it stops nearly every Codex compaction, and dropping more than
+        that record would change what the model saw."""
+        N = api.normalized
+        source, output = 'await tools.exec_command({cmd: "printf hi"})', (N.TextPart(text='hi'),)
+        shell = N.ScriptAction(call=N.ToolCall(call_id='i', arguments=N.ShellArgs(command='printf hi')),
+                               result=N.ToolResult(call_id='i', detail=N.ShellDetail(state='completed', exit_code=0),
+                                                   content=output))
+        fetch = N.ScriptAction(call=N.ToolCall(call_id='w', arguments=N.WebFetchArgs(url='https://example.com')))
+        image = replace(shell, result=replace(shell.result, content=(N.ImagePart(mime_type='image/png'),)))
+        rejected = replace(shell, result=replace(shell.result, detail=None,
+                                                 interruption=N.Interruption(kind='rejected', by='user')))
+        background = replace(shell, result=replace(shell.result, detail=N.ShellDetail(state='running', task_id='42')))
+        failed = replace(shell, result=replace(shell.result, detail=N.ShellDetail(state='error')))
+
+        def render(outcome, actions, interruption=None):
+            detail = N.RunScriptDetail(outcome=outcome, wall_time_ms=12, cell_id='cell-1', actions=actions)
+            turn = N.Turn(id='t', entries=tuple(N.Entry(body=body, role=role, ref=ref) for body, role, ref in (
+                (N.Prompt(parts=(N.TextPart(text='run it'),), started_turn=True), 'user', 't'),
+                (N.ToolCall(call_id='c', arguments=N.RunScriptArgs(source=source)), 'assistant', 'c'),
+                (N.ToolResult(call_id='c', detail=detail, content=output, interruption=interruption), 'harness', 'r'),
+                (N.Text(parts=(N.TextPart(text='done'),)), 'assistant', 'a'))))
+            found = normalized.read_turn(turn)
+            entries = normalized.render([found], {found.id: list(found.leaves)})['entries']
+            return [api.normalized.entry_from_data(data) for data in entries]
+
+        written = render('completed', (shell,))
+        call, result = (entry.body for entry in written[1:3])
+        self.assertEqual((call.arguments.source, result.content, result.detail),
+                         (source, output, N.RunScriptDetail(outcome='completed', wall_time_ms=12, cell_id='cell-1')))
+        # Read back as the checkpoint's kept entries: the script shows without its record, and is never read again.
+        later = N.Turn(id='n', entries=(
+            N.Entry(body=N.Prompt(parts=(N.TextPart(text='next'),), started_turn=True), role='user', ref='n'),
+            N.Entry(body=N.Compaction(trigger='plugin', kept=tuple(written)), role='harness', ref='k')))
+        kept = [entry.body for entry in later.entries[1].body.kept if isinstance(entry.body, N.ToolResult)]
+        self.assertEqual([body.detail.actions for body in kept], [()])
+        self.assertEqual(normalized.read_turn(later).leaves, [])
+        for name, outcome, actions, interruption in (
+                ('an action of a kind not shown to carry nothing more', 'completed', (shell, fetch), None),
+                ('an action with content a replacement cannot carry', 'completed', (image,), None),
+                ('a command inside with no result', 'completed', (replace(shell, result=None),), None),
+                ('a command inside the person declined', 'completed', (rejected,), None),
+                ('a command inside interrupted after it finished', 'completed',
+                 (replace(shell, result=replace(shell.result, interruption=N.Interruption(kind='user'))),), None),
+                ('a command inside left running in the background', 'completed', (background,), None),
+                ('a command inside that failed', 'completed', (failed,), None),
+                ('a command inside finished but holding a background task', 'completed',
+                 (replace(shell, result=replace(shell.result, detail=N.ShellDetail(state='completed', task_id='7'))),),
+                 None),
+                ('a command inside answered by another call\'s result', 'completed',
+                 (replace(shell, result=replace(shell.result, call_id='other')),), None),
+                ('a command inside paired only by empty IDs', 'completed',
+                 (replace(shell, call=replace(shell.call, call_id=''), result=replace(shell.result, call_id='')),), None),
+                ('a command inside marked unanswered', 'completed',
+                 (replace(shell, call=replace(shell.call, unanswered=True)),), None),
+                ('a script that failed', 'failed', (shell,), None),
+                ('an interrupted script', 'completed', (shell,), N.Interruption(kind='user'))):
+            with self.subTest(name), self.assertRaisesRegex(normalized.NormalizedError, 'tool call c'):
+                render(outcome, actions, interruption)
+
+
 class ReadGuardTest(unittest.TestCase):
     def test_a_gap_on_any_page_or_a_turn_named_twice_fails_the_read(self):
         """Turns are keyed by ID, so a second turn of one ID silently replaces the first; and a gap on any page, not

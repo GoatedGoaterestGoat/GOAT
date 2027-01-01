@@ -88,6 +88,8 @@ def run(root=None, *, agent, scheduler=None, budget=None, k=None, recency_ratio=
               'builder': settings_file.describe(target.settings)['builder'], **_counts(target),
               'activity': status.get('activity'), **_failed(status.get('failures', {})),
               'recent_errors': status.get('errors', [])[-5:]}
+    if target.settings.options:  # a harness's own settings (Codex's trigger_percent); read by its next launch
+        result.update(settings=dict(target.settings.options), settings_apply='next launch')
     if not (plan or build):
         return result
     every = target.source.turns()
@@ -234,6 +236,8 @@ def overview(root=None):
         rows.append({'name': name, 'supported': family is not None, 'enabled': settings.enabled,
                      'default': settings.default.settings(), 'builder': settings_file.describe(settings)['builder'],
                      'defaults': defaults, 'options': [key for key in defaults if key not in settings_file.BUILDER],
+                     'settings': {key: {'value': settings.options.get(key, default), 'default': default}
+                                  for key, (_, default) in settings_file._options_for(root, name).items()},
                      'problem': state[1]})
     members, note = [], None
     try:

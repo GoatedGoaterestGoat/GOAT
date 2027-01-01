@@ -196,6 +196,35 @@ class CodexTest(BaseTest):
                     with self.assertRaisesRegex(api.Error, 'trigger_percent.*1 to 75'):
                         plugin.history_preflight('codex', self.root, family='codex')
 
+    def test_a_harness_setting_is_shown_and_edited_apart_from_its_builder(self):
+        """A setting that saves and launches but shows nowhere can't be checked or changed; shown among the builder's
+        it reads as a build setting, and Claude, which has none, must look as before."""
+        screens = compaction('screens')
+        configure(self.root, {'harnesses': {'codex': {'enabled': True, 'builder': {'model': MODEL},
+                                                      'trigger_percent': 72}}})
+        shown = plugin.command.run(self.root, agent=self.directory.name)
+        self.assertEqual((shown['settings'], shown['settings_apply']), ({'trigger_percent': 72}, 'next launch'))
+        overview = plugin.command.overview(self.root)
+        rows = {row['name']: row for row in overview['harnesses']}
+        self.assertEqual(rows['codex']['settings'], {'trigger_percent': {'value': 72, 'default': 65}})
+        self.assertEqual(rows['claude']['settings'], {})
+        sections = dict(screens.sections(overview))
+        own = [item for item in sections['Harness codex'] if item.key == 'codex.trigger_percent']
+        self.assertEqual([(item.label, item.group, item.initial) for item in own],
+                         [('trigger percent (next launch)', None, '72')])
+        self.assertFalse([item for item in sections['Harness claude'] if 'trigger' in item.key])
+        fields = [item for items in sections.values() for item in items]
+        values = {item.key: item.initial for item in fields}
+        for value, refused in (('70', False), ('76', True)):
+            with self.subTest(value=value):
+                edited = screens.apply_changes(overview['file'], fields, {**values, 'codex.trigger_percent': value})
+                self.assertEqual(edited['harnesses']['codex']['trigger_percent'], int(value))
+                if refused:
+                    with self.assertRaisesRegex(ValueError, 'trigger_percent.*1 to 75'):
+                        plugin.check_settings(support.MV, edited, self.root)
+                else:
+                    plugin.check_settings(support.MV, edited, self.root)
+
     def test_grant_for_an_opted_in_harness(self):
         """An act grant could let an opted-in agent start without protection or block an unrelated harness."""
         from multiverse.plugins import config

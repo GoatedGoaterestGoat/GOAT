@@ -129,6 +129,11 @@ def sections(overview):
         name = entry['name']
         own = [field(f'{name}.enabled', ('harnesses', name, 'enabled'), 'enabled', 'choice', data,
                      options=((None, 'follow universe settings'), *BOOL_OPTIONS))]
+        for key, setting in entry.get('settings', {}).items():  # the harness's own, apart from its builder
+            default = setting['default']
+            kind = 'choice' if isinstance(default, bool) else 'int' if isinstance(default, int) else 'text'
+            own.append(field(f'{name}.{key}', ('harnesses', name, key), f"{key.replace('_', ' ')} (next launch)",
+                             kind, data, default, BOOL_OPTIONS if kind == 'choice' else ()))
         own += scheduler_fields(f'{name}.default', ('harnesses', name, 'default'), data, config.Schedule().settings(),
                                 mode=(('harnesses', name, 'default'), 'follow universe settings'))
         own += builder_fields(entry, data)

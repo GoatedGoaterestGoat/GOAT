@@ -369,6 +369,9 @@ If GOAT is on for a Codex harness, launching an agent there requires
 At the end of a turn, GOAT compacts when usage reaches **65%** of the
 context window Codex reports. Set `harnesses.<name>.trigger_percent` to a
 whole number from 1 to 75 to change that threshold on the next launch.
+`mv2 compaction AGENT`, `mv2 compaction` in the dashboard's settings and the
+harness's section of the settings screen show it, marked as applying at the
+next launch.
 The default leaves room for a long turn to finish before Codex tries to
 compact on its own. A single turn can still cross both thresholds. The
 trigger is independent of the token budget for the compacted history.

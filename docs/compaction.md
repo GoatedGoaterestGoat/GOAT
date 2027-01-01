@@ -394,8 +394,12 @@ with their results. A completed script that ran shell commands goes back
 as its source and output, without the record of the commands inside it.
 That is what the model saw in Codex's default exec mode, except that Codex
 rebuilds a script's leading `// @exec:` options line with its own spacing
-and key order. In direct mode the model would see that script in another
-form. A gap or an incomplete kept pair stops
+and key order. With `[features.code_mode] experimental_show_cell_overhead`
+on, its wall-time line also loses the split into code-mode time and
+overhead and is rounded to tenths of a second; the shell output is
+unchanged. In direct mode the model would see that script in another
+form, so mv2 refuses such a checkpoint: "A kept Codex script requires an
+exec-mode checkpoint target." A gap or an incomplete kept pair stops
 compaction, and so does any other script content a replacement can't carry.
 GOAT records its answer in `offers/`. Only mv2 can confirm installation.
 The adapter is responsible for restoring trusted setup and checking the

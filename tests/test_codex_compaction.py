@@ -210,8 +210,15 @@ class CodexTest(BaseTest):
         self.assertEqual(rows['claude']['settings'], {})
         sections = dict(screens.sections(overview))
         own = [item for item in sections['Harness codex'] if item.key == 'codex.trigger_percent']
-        self.assertEqual([(item.label, item.group, item.initial) for item in own],
-                         [('trigger percent (next launch)', None, '72')])
+        self.assertEqual([(item.label, item.group, item.initial, item.help) for item in own],
+                         [('trigger percent', None, '72', "Applies at the agent's next launch.")])
+        # Labels fit the screen's 22-column label column; Codex, off until turned on, never reads as following GOAT.
+        labels = [item.label for items in dict(screens.sections(overview)).values() for item in items]
+        self.assertEqual([label for label in labels if len(label) > 22], [])
+        unset = {name: dict(item.options)[None] for name, items in sections.items() for item in items
+                 if item.key.endswith('.enabled')}
+        self.assertEqual((unset['Harness codex'], unset['Harness claude']),
+                         ('off unless turned on here', 'follow universe settings'))
         self.assertFalse([item for item in sections['Harness claude'] if 'trigger' in item.key])
         fields = [item for items in sections.values() for item in items]
         values = {item.key: item.initial for item in fields}

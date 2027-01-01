@@ -91,12 +91,14 @@ def builder_fields(entry, data):
     base = ('harnesses', name, 'builder')
     group = f'{name}.builder'
 
-    def make(key, label, kind, path=None, options=()):
+    def make(key, label, kind, path=None, options=(), help=''):
         path = path or (key,)
         return field(f'{name}.builder.{".".join(path)}', (*base, *path), label, kind, data,
-                     lookup(defaults, path) if lookup(defaults, path) is not MISSING else '', options, group=group)
+                     lookup(defaults, path) if lookup(defaults, path) is not MISSING else '', options, group=group,
+                     help=help)
 
-    fields = [make('model', 'model', 'text'), make('fallback_model', 'fallback (null: default, false: none)', 'nullable'),
+    fields = [make('model', 'model', 'text'), make('fallback_model', 'fallback model', 'nullable',
+                                                    help='null: the harness\'s default backup; false: none'),
               make('effort', 'effort', 'text')]
     if 'transport_retries' in entry.get('defaults', {}):  # a harness that stores it under the neutral name
         fields.append(make('transport_retries', 'transport retries', 'int'))
@@ -127,13 +129,15 @@ def sections(overview):
     found = [('All harnesses', shared)]
     for entry in overview.get('harnesses', ()):
         name = entry['name']
+        # A harness added later (Codex) is off until its own section turns it on; the others follow GOAT being on.
+        unset = 'off unless turned on here' if entry.get('opt_in') else 'follow universe settings'
         own = [field(f'{name}.enabled', ('harnesses', name, 'enabled'), 'enabled', 'choice', data,
-                     options=((None, 'follow universe settings'), *BOOL_OPTIONS))]
+                     options=((None, unset), *BOOL_OPTIONS))]
         for key, setting in entry.get('settings', {}).items():  # the harness's own, apart from its builder
             default = setting['default']
             kind = 'choice' if isinstance(default, bool) else 'int' if isinstance(default, int) else 'text'
-            own.append(field(f'{name}.{key}', ('harnesses', name, key), f"{key.replace('_', ' ')} (next launch)",
-                             kind, data, default, BOOL_OPTIONS if kind == 'choice' else ()))
+            own.append(field(f'{name}.{key}', ('harnesses', name, key), key.replace('_', ' '), kind, data, default,
+                             BOOL_OPTIONS if kind == 'choice' else (), help='Applies at the agent\'s next launch.'))
         own += scheduler_fields(f'{name}.default', ('harnesses', name, 'default'), data, config.Schedule().settings(),
                                 mode=(('harnesses', name, 'default'), 'follow universe settings'))
         own += builder_fields(entry, data)
@@ -232,6 +236,7 @@ class CompactionScreen(SchedulerScreen):
         self.scope_name = name or universe_name(root)
         self.overview = None
         self.reloading = False
+        self.helps = {}  # field key: its help line
 
     def compose(self):
         with Vertical(id="compaction-dialog"):
@@ -266,7 +271,7 @@ class CompactionScreen(SchedulerScreen):
         self.overview = overview
         body = self.query_one("#compaction-body", VerticalScroll)
         await body.remove_children()
-        self.fields, self.rows, self.widgets = [], {}, {}
+        self.fields, self.rows, self.widgets, self.helps = [], {}, {}, {}
         problem = overview.get('problem')
         self.query_one("#compaction-problem").display = bool(problem)
         self.query_one("#compaction-problem", Static).update(f"The compaction settings cannot be used: {problem}" if problem else "")
@@ -286,6 +291,21 @@ class CompactionScreen(SchedulerScreen):
         table.add_columns("Agent", "Harness", "Scheduler", "Trees", "State")
         self.fill_agents()
         self.refresh_rows()
+
+    def field_rows(self, items):
+        """FieldScreen's rows, each field with help followed by its help line (FieldScreen draws none)."""
+        rows = []
+        for item, row in zip(items, super().field_rows(items)):
+            rows.append(row)
+            if item.help:
+                self.helps[item.key] = Static(item.help, classes="fhelp", markup=False)
+                rows.append(self.helps[item.key])
+        return rows
+
+    def refresh_rows(self):
+        super().refresh_rows()
+        for key, line in self.helps.items():  # a help line shows and hides with its field
+            line.display = self.rows[key].display
 
     def fill_agents(self):
         note = self.overview.get('agents_note')  # compaction is off here: no agents to list

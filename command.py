@@ -234,6 +234,7 @@ def overview(root=None):
         settings = loaded.for_harness(name, defaults)
         state = support.state(root, name, family, loaded) if family is not None and not problem else (None, None)
         rows.append({'name': name, 'supported': family is not None, 'enabled': settings.enabled,
+                     'opt_in': family in settings_file.OPT_IN,
                      'default': settings.default.settings(), 'builder': settings_file.describe(settings)['builder'],
                      'defaults': defaults, 'options': [key for key in defaults if key not in settings_file.BUILDER],
                      'settings': {key: {'value': settings.options.get(key, default), 'default': default}

@@ -291,6 +291,30 @@ class CompactionScreenTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("escape")
             await self.until(pilot, lambda: "saved" in str(self.app.query_one("#status", Static).render()), "the status line")
 
+    async def test_a_fields_help_is_drawn_under_it_once(self):
+        """The explanations that don't fit a label (the fallback's null and false, a harness setting applying at the
+        next launch) live in help lines, which FieldScreen doesn't draw: without them they silently vanish."""
+        shown = self.backend.compaction_overview
+
+        def with_codex(root):
+            found = shown(root)
+            found["harnesses"].append({"name": "codex", "supported": True, "enabled": False, "opt_in": True,
+                                       "default": {"scheduler": "last_k_raw", "budget": 0, "k": 2}, "builder": {},
+                                       "defaults": {}, "options": [], "problem": None,
+                                       "settings": {"trigger_percent": {"value": 65, "default": 65}}})
+            return found
+        self.enterContext(patch.object(self.backend, "compaction_overview", with_codex))
+        async with self.app.run_test(size=(100, 40)) as pilot:
+            screen = await self.open(pilot)
+            lines = [str(line.render()) for line in screen.query(".fhelp")]
+            for text, count in (("Applies at the agent's next launch.", 1),
+                                ("null: the harness's default backup; false: none", 2)):  # claude's and codex's
+                self.assertEqual(lines.count(text), count, lines)
+            with patch.object(screen, "applies", lambda item, values: item.key != "codex.trigger_percent"):
+                screen.refresh_rows()  # a field that stops applying takes its help line with it
+                self.assertEqual((screen.rows["codex.trigger_percent"].display,
+                                  screen.helps["codex.trigger_percent"].display), (False, False))
+
     async def test_targets_the_selected_scope(self):
         """With a subverse selected, every overview the screen asks for is that subverse's; the root's settings shown
         (and saved) instead would be believed to be the subverse's."""

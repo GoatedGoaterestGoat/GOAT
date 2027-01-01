@@ -1230,6 +1230,22 @@ class AdapterTest(Fixture):
         self.assertIn('compaction', str(caught.exception))
         return str(caught.exception)
 
+    def test_codex_threshold_leaves_claude_on_its_own_compaction_hook(self):
+        """Enabling a Codex threshold in the same universe must never give Claude a turn-end trigger."""
+        def launch(**others):
+            configure(self.root, {'harnesses': {'claude': {'enabled': True}, **others}})
+            command = self.adapter.spawn(LaunchContext('spawn', self.values()))
+            self.assertNotIn('history', command.plugins)
+            self.assertNotIn('history_policy', command.plugins)
+            self.assertEqual(command.environment['MV2_COMPACTION'], '1')
+            return self.settings(command)['hooks']['PreCompact'], command.plugins['plugins']['compaction']['added']
+
+        expected = launch()
+        for options in ({}, {'trigger_percent': 75}):
+            with self.subTest(options=options):
+                codex = {'enabled': True, 'builder': {'model': 'gpt-6.1-terra'}, **options}
+                self.assertEqual(launch(codex=codex), expected)
+
     def test_a_launch_carries_compaction_only_while_it_is_on_and_otherwise_clears_its_old_item(self):
         """On, a launch carries the guard, MV2_COMPACTION and the plugin's Claude directory; off for this launch
         (opted out) none of them; off or not converted, no stale status item an earlier launch left (63cb144)."""

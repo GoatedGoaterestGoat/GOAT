@@ -176,6 +176,27 @@ class CodexTest(BaseTest):
                                 harness.launch_plan(candidate, checks=harness.LaunchChecks())
                             self.assertIn('compaction', refused.exception.broken)
 
+    def test_grant_for_an_opted_in_harness(self):
+        """An act grant could let an opted-in agent start without protection or block an unrelated harness."""
+        from multiverse.plugins import config
+
+        class Protected(harness.LaunchChecks):
+            def history(self, name):
+                pass
+
+        info = harness.LaunchInfo(self.root, self.directory.name, 'worker', 'resume', 'codex', 'codex', None, True)
+        self.assertEqual(harness.launch_plan(info, checks=Protected()).history, 'compaction')
+        config.set_grant(self.root, 'compaction', 'act')
+        other = harness.launch_plan(replace(info, harness='ordinary'), checks=harness.LaunchChecks())
+        self.assertIsNone(other.history)
+        self.assertNotIn('compaction', other.record()['plugins'])
+        with self.assertRaises(harness.BrokenPlugins) as refused:
+            harness.launch_plan(info, checks=Protected())
+        self.assertIn('mv2 plugins grant compaction rewrite', refused.exception.broken['compaction'])
+        self.assertEqual((self.pages, self.calls), ([], []))
+        config.set_grant(self.root, 'compaction', 'rewrite')
+        self.assertEqual(harness.launch_plan(info, checks=Protected()).history, 'compaction')
+
     def test_migration_cannot_grant_checkpoint_writes(self):
         """A pre-plugin global switch must never authorize an append to a Codex session or its alias."""
         with patch.object(plugin, '_universe_harnesses', return_value={'codex': 'codex', 'alias': 'codex'}):

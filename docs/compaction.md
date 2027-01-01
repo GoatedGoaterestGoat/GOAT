@@ -353,6 +353,11 @@ model catalog and a supported model and effort. A backup the harness cannot
 run is skipped. Codex ignores `builder.transport_retries`. Use
 `builder.turn_retries` to retry failed turns.
 
+If GOAT is on for a Codex harness, launching an agent there requires
+`rewrite` access. If you previously granted GOAT only `act`, run
+`mv2 plugins grant compaction rewrite` in that universe. Codex harnesses
+with GOAT off can still start.
+
 The launch requires mv2 to support a protected checkpoint for that session.
 A normal shared Codex service cannot guarantee exclusive access. If the
 harness cannot protect the session, launch fails while this setting is on.

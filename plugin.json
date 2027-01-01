@@ -20,7 +20,7 @@
     "updated"
   ],
   "access": {
-    "request": "act",
+    "request": "rewrite",
     "minimum": "act",
     "why": "Builds summary trees with the configured model and replaces conversation context for Claude and explicitly enabled Codex harnesses"
   },

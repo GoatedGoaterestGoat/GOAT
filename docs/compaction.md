@@ -159,6 +159,14 @@ its transcripts and models are its own: `builder` exists only under
 `harnesses.<name>`. The harness supplies the defaults of its model, fallback
 model, effort and own options, and checks them.
 
+Replacing what an agent's model sees needs the plugin's `rewrite` access level.
+A universe with no recorded grant has it from the plugin's request. Where a
+person recorded a lower grant, Claude agents at `act` still start, but each
+compaction fails with `run mv2 plugins grant compaction rewrite`, never falling
+back to the harness's own, and the background builder waits, spending nothing,
+until the level is there. Where the universe's access ceiling holds the plugin
+lower, raise the ceiling first. `mv2 doctor` says which, first.
+
 ```json
 {
   "schema": 2,

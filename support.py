@@ -210,6 +210,23 @@ class NoSource(ValueError):
     """The agent's harness has no compaction source: nothing of GOAT's to do for it."""
 
 
+REWRITE = 'rewrite'  # the access level replacing an agent's history needs (plugin API 1.30)
+
+
+def short_of_rewrite(root) -> str | None:
+    """Why GOAT may not replace an agent's history in universe `root`: it is on here below the rewrite level (a person
+    recorded a lower grant, or a ceiling holds it), in words naming the fix; None at rewrite, or where it is off (the
+    off paths say that) or the level can't be read (the install, and mv2's dispatcher, judge it then)."""
+    try:
+        level = MV.access(root) if MV is not None else None
+    except Exception:
+        return None
+    if level is None or level == REWRITE:
+        return None
+    return (f"compaction can't replace this session's history here: it has {level} access and needs rewrite; "
+            'run mv2 plugins grant compaction rewrite')
+
+
 def answered() -> list[str]:
     """The harness families whose source reads mv2's normalized transcript: GOAT answers mv2's request for their
     agents' history (engine/history.py)."""

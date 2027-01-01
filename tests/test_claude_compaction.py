@@ -2226,6 +2226,38 @@ class InstallTest(Fixture):
         with patch.dict(os.environ, {'MV2_AGENT_DIR': str(self.agent_dir)}):
             return entry.guard(json.dumps(event))
 
+    def test_below_the_rewrite_level_a_compaction_fails_with_the_fix_and_the_builder_waits(self):
+        """A person who recorded a lower grant chose to be asked before histories are replaced: compacting anyway, or
+        handing over to Claude's own, would override that choice, and a builder spending on trees nothing can install
+        wastes tokens unseen."""
+        configure(self.root, {'harnesses': {'claude': {'enabled': True}}})
+        support = compaction('support')
+        r = self.tasks()
+        self.write_transcript(r.rows)
+        live = [{'handle': row['uuid'], 'role': row['type']} for row in r.rows]
+        log = Store(self.agent_dir).directory / 'build.log'
+        with patch.object(support.MV, 'access', lambda universe=None: 'act'):
+            for trigger in ('manual', 'auto'):
+                with self.subTest(trigger=trigger):
+                    events = []
+                    code = entry.install(str(self.agent_dir), {'trigger': trigger, 'offered': live}, events.append)
+                    self.assertEqual(code, 1, events)
+                    self.assertEqual([event['event'] for event in events
+                                      if event['event'] in ('message', 'result', 'unavailable', 'failed')], ['failed'])
+                    self.assertIn('it has act access and needs rewrite; run mv2 plugins grant compaction rewrite',
+                                  events[-1]['message'])
+                    self.assertEqual(self.guard(), 2)  # Claude's own stays refused: never a fallback
+            with patch.object(entry, 'worker', return_value=0) as worker:
+                entry.settle(str(self.agent_dir))
+                entry.settle(str(self.agent_dir))
+            worker.assert_not_called()
+            self.assertEqual(log.read_text().count('the background builder waits'), 1)  # said once
+        with patch.object(support.MV, 'access', lambda universe=None: 'rewrite'), \
+                patch.object(entry, 'worker', return_value=0) as worker:
+            entry.settle(str(self.agent_dir))
+        worker.assert_called_once()
+        self.assertIn('the background builder builds again', log.read_text())
+
     def test_a_transcript_missing_part_of_the_session_fails_that_compaction_and_claude_never_compacts_instead(self):
         """GOAT issue #2: installing from a transcript that doesn't cover the live session would replace the
         conversation with its tail, and handing the compaction to Claude ran the summary a person with tree

@@ -385,6 +385,17 @@ class HistoryAnswerTest(Fixture):
         self.assertIn('more than the 3', answer.reason)
         self.assertIn('leaves no room', history.answer(self.request(id='r3', budget=api.Budget(10, setup=10))).reason)
 
+    def test_below_the_rewrite_level_the_answer_declines_with_the_fix(self):
+        """mv2 asks for rewrite before it asks GOAT; this second guard keeps a lower grant from replacing a history
+        should that check ever be skipped."""
+        support = compaction('support')
+        history = compaction('engine.history')
+        with self.faked(), patch.object(support.MV, 'access', lambda universe=None: 'act'):
+            answer = history.answer(self.request())
+        self.assertIsInstance(answer, api.Decline)
+        self.assertIn('needs rewrite; run mv2 plugins grant compaction rewrite', answer.reason)
+        self.assertEqual((self.runs, self.installs()), ([], []))
+
     def test_entries_the_harness_cannot_take_are_declined_not_installed(self):
         """mv2 would refuse them anyway; GOAT says which, and records nothing."""
         history = compaction('engine.history')

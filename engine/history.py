@@ -44,6 +44,9 @@ def answer(request):
         return api.Decline(str(error))
     if not agent.settings.enabled:
         return api.Decline(f'tree compaction is off for the {agent.harness} harness')
+    short = support.short_of_rewrite(agent.root)
+    if short:  # mv2's dispatcher asks for rewrite first; this is the second guard
+        return api.Decline(short)
     available = request.budget.available if request.budget is not None else None
     if available is not None and available <= 0:
         return api.Decline(f'the {agent.harness} harness leaves no room for a compacted conversation')

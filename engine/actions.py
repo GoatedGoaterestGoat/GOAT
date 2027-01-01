@@ -181,6 +181,9 @@ def _install(directory: str, request: dict, emit) -> int:
     _quietly(agent.store.note_attempt, attempt)  # before the lock: one waiting on it is already the newest
     if not agent.settings.enabled:
         return unavailable(off_reason(agent.harness))
+    short = support.short_of_rewrite(agent.root)
+    if short:  # on, but not allowed to replace the history here: fail, and never hand over to the harness's own
+        return fail(short)
     try:
         changes = settings_file.parse_arguments(request.get('instructions'))
         if changes:
@@ -293,10 +296,32 @@ def settle(directory: str, marker: str | None = None, sleep=time.sleep, clock=ti
         except (OSError, ValueError, KeyError):  # an unreadable transcript: status says so
             break
         sleep(SETTLE_POLL)
-    building = agent.settings.builder.background and agent.store.worker_holder() is None
+    short = support.short_of_rewrite(agent.root) if agent.settings.builder.background else None
+    building = agent.settings.builder.background and not short and agent.store.worker_holder() is None
     if not status(agent, emit=lambda event: None, building=building, marker=marker, only_for=marker, patient=True):
         return 0  # a newer turn end's settle publishes, and builds, instead
-    return worker(directory) if agent.settings.builder.background else 0
+    if not agent.settings.builder.background:
+        return 0
+    if short:  # nothing built now could be installed here: no tokens on trees, one note until the level changes
+        _note_once(agent.store, short)
+        return 0
+    _note_once(agent.store, None)
+    return worker(directory)
+
+
+def _note_once(store, short):
+    """Say in build.log, once, that the background builder waits for the rewrite level (`short`), and that it
+    builds again (None) once it has it."""
+    flag = store.directory / 'builder-waits.txt'
+    try:
+        if short and not flag.exists():
+            store.log(f'the background builder waits: {short}')
+            flag.write_text(short + '\n')
+        elif not short and flag.exists():
+            flag.unlink()
+            store.log('the background builder builds again: compaction has the rewrite level here')
+    except OSError:
+        pass
 
 
 def line(facts: dict, compact_failed: bool = False) -> str:

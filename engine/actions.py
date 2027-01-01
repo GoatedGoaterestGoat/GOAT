@@ -275,7 +275,8 @@ def background(directory: str, marker: str | None = None, emit=None) -> int:
             subprocess.Popen([sys.executable, '-m', 'multiverse.plugins', '-u', str(agent.root), 'run', 'compaction',
                               'settle', '--agent-dir', str(agent.directory), *(['--turn-ended', marker] if marker else [])],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
-        started = agent.settings.builder.background and store.worker_holder() is None
+        started = (agent.settings.builder.background and store.worker_holder() is None
+                   and not support.short_of_rewrite(agent.root))  # below rewrite, settle builds nothing
     status(agent, emit, building=started, marker=marker, cached=True)
     return 0
 

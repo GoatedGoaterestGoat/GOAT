@@ -2247,7 +2247,10 @@ class InstallTest(Fixture):
                     self.assertIn('it has act access and needs rewrite; run mv2 plugins grant compaction rewrite',
                                   events[-1]['message'])
                     self.assertEqual(self.guard(), 2)  # Claude's own stays refused: never a fallback
-            with patch.object(entry, 'worker', return_value=0) as worker:
+            with patch.object(entry, 'worker', return_value=0) as worker, patch.object(entry.subprocess, 'Popen'):
+                said = []
+                entry.background(str(self.agent_dir), None, said.append)  # a turn end: never "building" meanwhile
+                self.assertFalse(any(event.get('building') for event in said), said)
                 entry.settle(str(self.agent_dir))
                 entry.settle(str(self.agent_dir))
             worker.assert_not_called()

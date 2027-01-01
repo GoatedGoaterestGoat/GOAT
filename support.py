@@ -31,6 +31,8 @@ def _family(root, name):
 
 
 config.OPT_IN.update(family for family, (module, _) in SOURCES.items() if getattr(module, 'OPT_IN', False))
+config.SECTION_OPTIONS.update({family: dict(module.SECTION_OPTIONS) for family, (module, _) in SOURCES.items()
+                               if getattr(module, 'SECTION_OPTIONS', None)})
 config.FAMILY = _family
 
 

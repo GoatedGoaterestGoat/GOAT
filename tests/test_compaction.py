@@ -237,6 +237,34 @@ class SettingsTest(AgentTest):
                         else:
                             self.assertIsNone(said)
 
+    def test_a_setting_a_source_adds_is_known_and_checked_only_for_its_familys_harnesses(self):
+        """A harness's own setting (Codex's trigger) must be read where its source declares it, with its default and its
+        check, and stay an unknown key elsewhere: read anywhere, a typo in another section would silently apply."""
+        def percent(value, where):
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 75:
+                raise ValueError(f'{where} must be a whole number from 1 to 75')
+            return value
+        families = {'terra': 'codex'}
+        with patch.object(config, 'SECTION_OPTIONS', {'codex': {'trigger_percent': (percent, 65)}}), \
+                patch.object(config, 'FAMILY', lambda root, name: families.get(name, name)):
+            rows = [  # (harness sections, harness, its options, unknown keys)
+                ({'codex': {'trigger_percent': 50}}, 'codex', {'trigger_percent': 50}, []),
+                ({}, 'codex', {'trigger_percent': 65}, []),  # the default
+                ({'terra': {'trigger_percent': 40}}, 'terra', {'trigger_percent': 40}, []),  # a Codex alias
+                ({'claude': {'trigger_percent': 50}}, 'claude', {}, ['harnesses.claude.trigger_percent']),
+            ]
+            for harnesses, harness, options, unknown in rows:
+                with self.subTest(harnesses=harnesses):
+                    value = {'schema': 2, 'harnesses': harnesses}
+                    write(self.root / config.SETTINGS, value)
+                    for loaded in (config.load(self.root), config.parse(value, self.root)):
+                        self.assertEqual(loaded.for_harness(harness).options, options)
+                        self.assertEqual(list(loaded.unknown), unknown)
+                    self.assertEqual(list(config.written(value, self.root).unknown), unknown)
+            for bad in (0, 76, True, '50'):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'harnesses.codex: trigger_percent must be'):
+                    config.parse({'schema': 2, 'harnesses': {'codex': {'trigger_percent': bad}}}, self.root)
+
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
         """Layered resolution (harness defaults, the file's builder, a harness's own default replacing the shared one,
         opt-outs) is easy to get subtly wrong, and a wrong value just builds differently."""

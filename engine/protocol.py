@@ -4,7 +4,10 @@ A harness supports tree compaction by implementing CompactionSource for its
 sessions; support.SOURCES maps the harness family to that implementation
 (Claude: sources/claude). A harness whose adapter reads its sessions in mv2's
 normalized form needs only a descriptor over sources/normalized, which reads,
-builds and renders the same way for every such harness. The generic code in engine/ calls only the members
+builds and renders the same way for every such harness. A source module may also
+declare SECTION_OPTIONS ({key: (check, default)}): settings its harnesses'
+sections take beside enabled, default and builder, known only for harnesses of
+its family and read as config.Settings.options. The generic code in engine/ calls only the members
 below; reading a native transcript, running a model and installing the result
 stay in the harness's own source.
 

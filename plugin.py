@@ -269,7 +269,7 @@ def check_settings(mv, settings, root):
         if standing and settings is not None and settings.enabled:  # mv2 shows it in info, settings and doctor
             notes.append(support.standing_note(root, name, standing))
     unknown = support.unknown(loaded, families)
-    added = sorted(set(unknown) - set(support.unknown(config.written(support.on_disk(root)), families)))
+    added = sorted(set(unknown) - set(support.unknown(config.written(support.on_disk(root), root), families)))
     if added:
         raise ValueError(f'compaction has no setting {", ".join(added)} (check its name)')
     # The settings' notes (plugin API 1.15): each ignored key, and a fallback model the harness won't run.

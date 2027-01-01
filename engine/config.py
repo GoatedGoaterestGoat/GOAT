@@ -64,6 +64,21 @@ RENAMED = {'claude_max_retries': 'transport_retries'}
 # or without a universe to ask, the name is taken as the family.
 OPT_IN: set = set()
 FAMILY = None
+# The settings a family's source adds to its harness sections, beside enabled, default and builder: {family: {key:
+# (check, default)}}, where check(value, where) returns the value or raises ValueError. support.py fills it from each
+# source's SECTION_OPTIONS; a key is known only in a section of a harness of that family.
+SECTION_OPTIONS: dict = {}
+
+
+def _options_for(root, name) -> dict:
+    """The added settings of harness `name`'s family (SECTION_OPTIONS), found through the universe at `root`."""
+    family = name
+    if FAMILY is not None and root is not None:
+        try:
+            family = FAMILY(root, name) or name
+        except Exception:
+            family = name
+    return SECTION_OPTIONS.get(family, {})
 SCHEDULE = ('scheduler', 'budget', 'k', 'recency_ratio', 'recency_half_life', 'image_mode')
 RATE_LIMIT, WAIT_SECONDS = ('retries', 'wait_seconds'), ('first', 'multiplier', 'max')
 
@@ -134,10 +149,12 @@ class Builder:
 
 @dataclass(frozen=True)
 class Settings:
-    """What one harness's sessions use."""
+    """What one harness's sessions use; `options` are the settings its family's source adds (SECTION_OPTIONS),
+    each its written value or its default."""
     enabled: bool = False
     default: Schedule = field(default_factory=Schedule)
     builder: Builder = field(default_factory=Builder)
+    options: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -169,6 +186,11 @@ class Config:
         settings = _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
         if name and override.get('enabled') is not True and self.family(name) in OPT_IN:
             settings = replace(settings, enabled=False)  # on only where its own section turns it on
+        declared = _options_for(self.root, name) if name else {}
+        if declared:
+            where = f'harnesses.{name}'
+            settings = replace(settings, options={key: (check(override[key], f'{where}: {key}') if key in override
+                                                        else default) for key, (check, default) in declared.items()})
         return replace(settings, builder=replace(settings.builder, fallback_named=named))
 
     def family(self, name: str) -> str:
@@ -206,7 +228,7 @@ def _merge(base, override):
     return result
 
 
-def _set_aside(value):
+def _set_aside(value, root=None):
     """The settings without the keys GOAT doesn't know, and those keys' dotted paths (Config.unknown). Known keys
     with bad values are still refused by parse; builder options are each harness's own (Config.for_harness)."""
     unknown = []
@@ -224,7 +246,7 @@ def _set_aside(value):
         harnesses = {}
         for name, override in top['harnesses'].items():
             where = f'harnesses.{name}.'
-            override = keep(override, SECTION, where)
+            override = keep(override, (*SECTION, *_options_for(root, name)), where)
             if isinstance(override, dict) and 'default' in override:
                 override['default'] = keep(override['default'], SCHEDULE, where + 'default.')
             builder = override.get('builder') if isinstance(override, dict) else None
@@ -239,12 +261,12 @@ def _set_aside(value):
     return top, unknown
 
 
-def written(value) -> Config:
+def written(value, root=None) -> Config:
     """Which keys the settings hold, their values unchecked: what unknown keys they have, also in a file whose other
-    values parse would refuse."""
+    values parse would refuse. `root` is the universe they are for, as for parse."""
     if not isinstance(value, dict):
         return Config()
-    kept, unknown = _set_aside(value)
+    kept, unknown = _set_aside(value, root)
     harnesses = kept.get('harnesses') if isinstance(kept.get('harnesses'), dict) else {}
     return Config({}, {name: item for name, item in harnesses.items() if isinstance(item, dict)}, 1, tuple(unknown))
 
@@ -428,7 +450,7 @@ def parse(value, root=None) -> Config:
     `root` is the universe they are for: an opt-in family's harness under another name is known only through it."""
     if isinstance(value, dict) and 'builder' in value:
         raise ValueError('builder settings belong to one harness: move them to harnesses.<name>.builder')
-    value, unknown = _set_aside(value) if isinstance(value, dict) else (value, [])
+    value, unknown = _set_aside(value, root) if isinstance(value, dict) else (value, [])
     value = _fields(value, ('schema', *SHARED, 'harnesses'), 'compaction settings')
     schema = value.get('schema', 1)
     if schema not in (1, 2):
@@ -440,16 +462,16 @@ def parse(value, root=None) -> Config:
     if not isinstance(harnesses, dict):
         raise ValueError('harnesses must map harness names to settings')
     for name, override in harnesses.items():
-        _fields(override, SECTION, f'harnesses.{name}')
+        _fields(override, (*SECTION, *_options_for(root, name)), f'harnesses.{name}')
     shared = {key: value[key] for key in SHARED if key in value}
     if schema == 2:
         shared['enabled'] = True  # the plugin is on wherever these settings are read
-    config = Config(shared, dict(harnesses), schema, tuple(unknown))
-    # Report a mistake in any section now, not when that harness first compacts.
+    config = Config(shared, dict(harnesses), schema, tuple(unknown), root)
+    # Report a mistake in any section now, not when that harness first compacts (its family's options included).
     _settings(config.shared, 'compaction settings')
     for name in harnesses:
         config.for_harness(name)
-    return replace(config, root=root)
+    return config
 
 
 class Unusable(ValueError):

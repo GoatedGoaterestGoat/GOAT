@@ -10,9 +10,9 @@ conversation the oldest turns are replaced by **span summaries** of 100 turns
 and more, so a conversation of any length compacts to a bounded size.
 
 The algorithm is Multiverse v1's (`multiverse-plugin/vendor/compaction`), with
-the same parser, merge prompts, schedulers and expansion. What changed is the
-delivery: v1 rewrote the live transcript, while mv2 answers the harness's own
-compaction (for Claude, a `session.compact` hook). It is the `compaction`
+the same parser, merge prompts, schedulers and expansion. Claude uses its
+`session.compact` hook. For Codex, mv2 asks for a replacement after a turn
+ends and checks it before changing the session. GOAT is the `compaction`
 plugin, in its own repository (GOAT), which an mv2 checkout includes as its
 `plugins/compaction` submodule: its engine (`engine/`) is independent of any
 harness, each harness family has a source
@@ -148,9 +148,8 @@ mv2 only through the plugin API (`multiverse.plugins.api`, and
 Compaction is the `compaction` plugin. `plugins.json` turns it on or off
 for a universe or subverse (`mv2 plugins enable compaction`, or the dashboard's
 Plugins screen), and `plugin-settings/compaction.json` configures it. While it
-is on it applies to every harness that supports it (today Claude), and
-`harnesses.<name>.enabled: false` turns one harness off. A harness whose
-support is added later is off until its own `harnesses.<name>.enabled: true`
+is on it applies to Claude unless you set `harnesses.<name>.enabled: false`.
+Codex is off until its own `harnesses.<name>.enabled: true`
 turns it on, so it can't start refusing that harness's launches in a universe
 that already uses GOAT. A harness with no default builder model asks you to set
 `harnesses.<name>.builder.model` before it builds. The scheduler
@@ -220,8 +219,8 @@ migrate --apply`), with a one-line notice: the plugin is turned on in
 harness of the universe that can compact, as the old file resolved it (so
 converting never turns a harness on or off: with an old file of top-level off
 and `claude` on, a `claude-opus` harness stays off); and the
-old file goes to the universe's trash. A harness added later follows the
-plugin's switch. The plugin itself never
+old file goes to the universe's trash. Codex and its aliases stay off during
+conversion. Each needs an explicit opt-in after migration. The plugin itself never
 reads `compaction.json`. Until it is converted (a conversion that failed, say,
 because the file is invalid), agents that would use compaction don't start in that
 universe, and saving settings is refused. In an agent that is already running, the
@@ -279,7 +278,7 @@ Code's `cleanupPeriodDays` should be large.
 
 ## Compacting a session
 
-When the session compacts, the harness runs the plugin's `install` helper
+On Claude Code, the harness runs the plugin's `install` helper
 action (`python -m multiverse.plugins run compaction install`). It allocates the budget, builds any tree still missing (or waits for
 the background builder working on that turn), expands the trees and streams the
 result back. Turns kept whole never wait for a tree. Progress, retries and
@@ -342,6 +341,31 @@ Configure: its settings screen, where Enter on an agent opens that agent's).
 Where compaction is off, the screen still shows and saves its settings, so it
 can be set up before it is turned on; from plugin API 1.13 it lists no agents
 there until compaction is on.
+
+## Codex
+
+GOAT is off by default on Codex. Each harness definition has its own
+switch, even when several use the Codex adapter. In the compaction settings,
+set `harnesses.<name>.builder.model` to an allowed model and explicitly set
+`harnesses.<name>.enabled` to `true`. There is no default Codex builder.
+You can save the settings while GOAT is off. Launch requires a working
+model catalog and a supported model and effort. A backup the harness cannot
+run is skipped. Codex ignores `builder.transport_retries`. Use
+`builder.turn_retries` to retry failed turns.
+
+The launch requires mv2 to support a protected checkpoint for that session.
+A normal shared Codex service cannot guarantee exclusive access. If the
+harness cannot protect the session, launch fails while this setting is on.
+Changing the setting cannot convert an existing shared conversation.
+
+When a turn ends and compaction is due, mv2 holds input and asks GOAT for
+the conversation at a specific transcript position. GOAT can finish missing
+summaries within the time and token limits mv2 supplies. It omits reasoning
+and previous checkpoints, preserves prompts, and keeps tool calls paired
+with their results. A gap or an incomplete kept pair stops compaction.
+GOAT records its answer in `offers/`. Only mv2 can confirm installation.
+The adapter is responsible for restoring trusted setup and checking the
+session before mv2 releases held messages.
 
 ## Claude Code
 

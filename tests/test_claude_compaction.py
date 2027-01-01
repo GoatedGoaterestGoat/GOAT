@@ -1271,12 +1271,12 @@ class AdapterTest(Fixture):
             launch()
         self.assertFalse(item.exists())
 
-    def test_a_broken_compaction_counts_only_for_claude_agents(self):
+    def test_a_broken_compaction_counts_only_for_supported_harnesses(self):
         """mv2 trusts the harnesses a manifest names only from its plugin API 1.23: declaring an older one passes every
-        other test, and a compaction that fails to load then keeps Codex, Pi and Antigravity agents from starting too."""
+        other test, and a compaction that fails to load then keeps Pi and Antigravity agents from starting too."""
         from multiverse.plugins import manifest
         mine = manifest.load(PLUGIN)
-        self.assertEqual([family for family in manifest.FAMILIES if mine.launches(family)], ['claude'])
+        self.assertEqual([family for family in manifest.FAMILIES if mine.launches(family)], ['claude', 'codex'])
 
     def test_settings_that_cannot_be_read_or_are_unconverted_never_start_an_agent(self):
         """With a file GOAT can't use, or a compaction.json not converted yet, an agent that started would run without
@@ -1732,7 +1732,7 @@ class DashboardDataTest(Fixture):
             with self.assertRaises(ValueError) as caught:
                 command.run(self.root, agent=self.agent_dir.name)
         self.assertNotIsInstance(caught.exception, pipeline.CompactionError)
-        self.assertIn('does not support compaction: tree compaction works only for Claude agents', str(caught.exception))
+        self.assertIn('does not support compaction: tree compaction works only for Claude and Codex agents', str(caught.exception))
 
     @unittest.skipUnless(hasattr(__import__('multiverse.plugins.api', fromlist=['api']), 'AccessDenied'),
                          'a plugin that is off is denied its agents from plugin API 1.13')
@@ -1743,7 +1743,7 @@ class DashboardDataTest(Fixture):
         command = compaction('command')
         plugins_config.set_enabled(self.root, 'compaction', False)
         view = command.overview(self.root)
-        self.assertEqual([row['name'] for row in view['harnesses'] if row['supported']], ['claude'])
+        self.assertEqual([row['name'] for row in view['harnesses'] if row['supported']], ['claude', 'codex'])
         self.assertEqual((view['agents'], view['agents_note']), ([], command.OFF_HERE))  # this universe has one
         saved = command.save_settings(self.root, {'harnesses': {'claude': {'enabled': True, 'default': {'k': 3}}}})
         self.assertEqual(saved['agents_note'], command.OFF_HERE)

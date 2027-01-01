@@ -12,6 +12,7 @@ compaction.json (the manifest's settings.legacy) is converted on first use
 natively.
 """
 from datetime import datetime
+from functools import partial
 import json
 from pathlib import Path
 import re
@@ -62,6 +63,15 @@ def launch(info):
                             problem=f'Compaction fails until this is fixed: {problem}' if problem else None)
 
 
+def history_preflight(harness, universe, *, family):
+    """Resolve opt-in by definition name before either a plain or a bridged launch can start."""
+    settings, problem = state(universe, harness, family, require_catalog=True)
+    if problem:
+        raise api.Error(problem)
+    if not settings.enabled:
+        raise api.Error(f'Tree compaction was turned off for {harness}')
+
+
 def _clear_item(info):
     """Compaction is off for this launch, so its hooks will not rewrite the agent's status-line item: remove the
     one an earlier launch left ("trees 51/52 · building" would otherwise stay on the line)."""
@@ -75,6 +85,18 @@ def capability(mv, info):
     """Whether this session compacts with trees, and why not; every harness answers, as core's own capabilities do."""
     if builder_support(info.family) is None:
         return api.Capability('unavailable', 'This harness has no tree compaction')
+    if info.family in support.answered():
+        settings, problem = state(info.universe, info.harness, info.family)
+        if problem:
+            return api.Capability('error', problem)
+        if not settings.enabled:
+            return api.Capability('unavailable', f'Off for {info.harness} in the compaction settings')
+        if info.state != 'running' or info.history != 'compaction':
+            return api.Capability('unavailable', 'Needs a qualified launch with protected session storage')
+        why = _not_in_launch(info, 'history')
+        if why:
+            return api.Capability('unavailable', why)
+        return api.Capability('supported', mechanism='idle-checkpoint')
     if not mv.harness_info(info.universe, info.harness).bridge:
         return api.Capability('unavailable', 'Needs the multiverse mod: remove "inbox_bridge": false from harness.json')
     settings, problem = state(info.universe, info.harness, info.family)
@@ -92,7 +114,7 @@ def capability(mv, info):
     return api.Capability('supported', mechanism='claude-mod-session-compact')
 
 
-def _not_in_launch(info):
+def _not_in_launch(info, marker='claude_settings'):
     """Why the running launch has no tree compaction, from compaction's own entry in its plugins record, or None.
 
     Its fallback note can hold other plugins' problems and the harness's own notes,
@@ -105,7 +127,7 @@ def _not_in_launch(info):
     mine = record.get('compaction')
     if not isinstance(mine, dict):
         return 'compaction was not on when this session launched'
-    if 'claude_settings' in (mine.get('added') or []):
+    if marker in (mine.get('added') or []):
         return None
     return mine.get('problem') or mine.get('reason') or 'compaction was not on when this session launched'
 
@@ -257,7 +279,7 @@ def check_settings(mv, settings, root):
 def migrate(data, source):
     """compaction.json (schema 1) as plugin-settings/compaction.json, and whether the plugin is on.
 
-    Converting never turns a harness on or off. Every harness the old file names,
+    A harness requiring opt-in stays off. Every other harness the old file names,
     and every harness of the universe being converted that can compact, gets
     `harnesses.<name>.enabled` written out as the old file resolved it (its
     `harnesses.<name>.enabled`, else its top-level `enabled`, off by default).
@@ -268,8 +290,12 @@ def migrate(data, source):
     if source != 'legacy':
         raise ValueError(f'no migration from compaction settings version {source}')
     old = config.parse(data, _universe_root())
-    names = sorted({'claude', *old.harnesses, *_universe_harnesses()})
-    enabled = {name: old.for_harness(name).enabled for name in names}
+    families = _universe_harnesses()
+    inherited = {name for name, family in families.items() if family not in config.OPT_IN}
+    names = sorted({'claude', *old.harnesses, *inherited})
+    # A legacy switch predates protected storage. It cannot grant permission to change a Codex file.
+    enabled = {name: families.get(name, name) not in config.OPT_IN and old.for_harness(name).enabled
+               for name in names}
     on = any(enabled.values())
     settings = {'schema': 2}
     if 'default' in data:
@@ -292,9 +318,9 @@ def _universe_root():
 def _universe_harnesses():
     """The harnesses that can compact in the universe being converted (mv2 sets it as the current one)."""
     try:
-        return list(command._harnesses(support.MV.universe().path))
+        return command._harnesses(support.MV.universe().path)
     except Exception:  # no universe here: the old file's own names still get their switch
-        return []
+        return {}
 
 
 def register(mv: api.Plugin):
@@ -311,7 +337,7 @@ def register(mv: api.Plugin):
     if support.answered():  # the history of an agent whose harness installs a replacement (engine/history.py)
         from .engine import history
         for family in support.answered():
-            mv.history.replace(family, history.answer)
+            mv.history.replace(family, history.answer, preflight=partial(history_preflight, family=family))
     mv.cli.command('compaction', command.configure, command.run)
     for name in ACTIONS:
         mv.helper.action(name, lambda arguments, name=name: actions.main([name, *arguments]))

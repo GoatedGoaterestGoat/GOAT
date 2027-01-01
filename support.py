@@ -11,13 +11,13 @@ from pathlib import Path
 
 from multiverse.plugins import api
 from .engine import config, pipeline
-from .sources import claude
+from .sources import claude, codex
 
 # The api.Plugin that register() received; set before anything calls into the plugin.
 MV = None
 
 # Each harness family with a compaction source: its module (in sources/) and the class.
-SOURCES = {'claude': (claude, 'ClaudeCompaction')}
+SOURCES = {'claude': (claude, 'ClaudeCompaction'), 'codex': (codex, 'CodexCompaction')}
 
 
 def _family(root, name):
@@ -75,7 +75,7 @@ def unknown_lines(root, paths) -> list[str]:
     return [f'{config.path(root)}: {unknown_note(path)}' for path in paths]
 
 
-def state(root, harness, family, loaded=None, notes=None):
+def state(root, harness, family, loaded=None, notes=None, *, require_catalog=False):
     """(settings, None) for a harness in the universe at `root`; (None, why) when the file can't be used for it; or
     (settings, why) when the file is fine but the harness won't run its builder's model or effort now (a model the
     harness doesn't allow, an effort the model doesn't take, as after harness.json's models changed). Compaction stays
@@ -115,7 +115,14 @@ def state(root, harness, family, loaded=None, notes=None):
         return None, f'{where}: {error}'
     found = []
     try:
-        check(settings.builder, _harness(root, harness), found)
+        target = _harness(root, harness)
+        if require_catalog and target is None:
+            raise ValueError(f'cannot check the builder for {harness}')
+        check(settings.builder, target, found)
+    except (api.AccessDenied, api.ModelsUnavailable) as error:
+        # Settings can be saved while the plugin is off. Launch and dispatch must prove the builder.
+        if require_catalog:
+            return settings, f'{where}: cannot check the builder for {harness}: {error}'
     except ValueError as error:
         return settings, f'{where}: {error}'
     if notes is not None:
@@ -173,7 +180,7 @@ def source(harness, session, agent=None):
 
 
 # How each harness family with a compaction source is named to a person.
-FAMILY_NAMES = {'claude': 'Claude'}
+FAMILY_NAMES = {'claude': 'Claude', 'codex': 'Codex'}
 
 
 def unsupported(name, harness) -> str:
@@ -235,6 +242,18 @@ def _agent_source(root, reference):
     return agent, source(harness, agent.session(), agent)
 
 
+def _needs_regroup(universe, store):
+    """Normalized sources started after the grouping change. Their trees never need the legacy conversion."""
+    from .engine import regroup
+    if store.gone or regroup.done(store) or not (store.summaries.exists() or store.trees.exists()):
+        return False
+    try:
+        agent = MV.universe(universe).agent(store.directory.parent.name)
+        return _family(universe, agent.harness) not in answered()
+    except api.Error:
+        return True  # Keep a failed lookup visible to the update step.
+
+
 def updated(universe, deadline):
     """mv2 update's step (API 1.28): carry each agent's summaries over to how mv2 groups turns now, once (regroup.py),
     as far as `deadline` (a time.monotonic() value) allows. An agent with nothing to carry over (converted already, no
@@ -253,7 +272,7 @@ def updated(universe, deadline):
         ident = directory.parent.name
         try:
             store = Store(directory.parent)
-            if store.gone or regroup.done(store) or not (store.summaries.exists() or store.trees.exists()):
+            if not _needs_regroup(universe, store):
                 continue
             if time.monotonic() > deadline - 5:  # each one still to do is named, not started
                 left.append((ident, "the update's time was up"))
@@ -295,11 +314,10 @@ def settled(universe) -> bool:
     """Once every agent here with GOAT data is converted (regroup.py), tell mv2 its update step's work is done (API
     1.28), so mv2 doctor stops naming a step an update left unfinished. Called after a conversion at first use."""
     from pathlib import Path
-    from .engine import regroup
     from .engine.store import Store
     for directory in Path(universe, 'state', 'agents').glob('*/compaction'):
         store = Store(directory.parent)
-        if not store.gone and (store.summaries.exists() or store.trees.exists()) and not regroup.done(store):
+        if _needs_regroup(universe, store):
             return False
     done = getattr(MV, 'update_done', None)
     if done is not None:

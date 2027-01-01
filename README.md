@@ -3,7 +3,9 @@
 The `compaction` plugin for [Multiverse 2.0](https://github.com/GoatedGoaterestGoat/multiverse) (mv2).
 When an agent's context fills, mv2 answers the harness's own compaction with a
 compacted conversation built from per-turn summary trees, in place of the
-harness's single summary. Claude Code is the first harness it supports.
+harness's single summary. Claude Code uses its live compaction hook.
+Codex requires an explicitly enabled harness and a launch that mv2 can
+protect through a checkpoint and restart.
 [docs/compaction.md](docs/compaction.md) explains the algorithm, the settings and
 the limits.
 
@@ -35,7 +37,7 @@ While this repository has no hosted copy, the submodule's URL is a local path.
 Current Git refuses local submodule URLs by default, so initialize it with
 `git -c protocol.file.allow=always submodule update --init plugins/compaction`.
 
-It needs mv2 with plugin API 1.23 or later; mv2 refuses it with a reason otherwise.
+It needs mv2 with plugin API 1.30 or later; mv2 refuses it with a reason otherwise.
 
 ## Layout
 
@@ -44,6 +46,8 @@ It needs mv2 with plugin API 1.23 or later; mv2 refuses it with a reason otherwi
 | `plugin.json`, `plugin.py` | The manifest and `register()`, which wires everything to mv2 |
 | `engine/` | The harness-independent algorithm: settings, schedulers, trees, building, compacting, the helper actions |
 | `sources/claude/` | Claude Code's source: its turns from mv2's transcript read, the context of each merge mv2 runs, rendering the compacted conversation |
+| `sources/normalized/` | Builds and renders from mv2's normalized turns |
+| `sources/codex.py` | Codex builder settings and model checks |
 | `claude/` | The Claude plugin directory mv2 loads into each Claude session: the `session.compact` hook, progress and the status-line triggers |
 | `command.py`, `screens.py` | `mv2 compaction` and the settings screens under the dashboard's `P` |
 | `defaults/settings.json` | The settings defaults (`plugin-settings/compaction.json` in a universe) |
@@ -53,7 +57,7 @@ The plugin reaches mv2 only through `multiverse.plugins.api` and
 
 ## Tests
 
-The tests run against mv2 (plugin API 1.23 or later, as the plugin itself needs): the
+The tests run against mv2 (plugin API 1.30 or later, as the plugin itself needs): the
 enclosing checkout when this is its submodule, else the `multiverse` package
 installed in the environment.
 

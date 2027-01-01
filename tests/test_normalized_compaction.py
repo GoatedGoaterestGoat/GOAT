@@ -261,3 +261,135 @@ class ReadGuardTest(unittest.TestCase):
                             source.turns()
                     else:
                         self.assertEqual([found.id for found in source.turns()], ['a', 'b'])
+
+
+class HistoryAnswerTest(Fixture):
+    """GOAT's answer to mv2's request for an agent's history (engine/history.py), with a normalized source standing
+    for the agent's harness and the model's runs faked at the harness."""
+
+    def setUp(self):
+        super().setUp()
+        if not hasattr(api, 'HistoryRequest'):
+            self.skipTest('needs plugin API 1.30')
+        support = compaction('support')
+
+        class Answering(normalized.NormalizedCompaction):
+            harness = 'claude'
+            builder_defaults = {'model': 'm'}
+            _check = staticmethod(lambda builder, harness=None, notes=None: None)
+        module = type('Descriptor', (), {'Answering': Answering, 'BUILDER_DEFAULTS': {'model': 'm'},
+                                         'check_builder': staticmethod(lambda *a: None)})
+        self.enterContext(patch.dict(support.SOURCES, {'claude': (module, 'Answering')}))
+        compaction('engine.config')  # settings: every turn summarized, so a turn with no tree needs a run
+        from compaction_support import configure
+        configure(self.root, {'schema': 2, 'default': {'scheduler': 'last_k_raw', 'k': 0, 'budget': 0}})
+        rows = ClaudeRows()
+        rows.prompt('task')
+        rows.response(tool=('c1', 'Bash', {'command': 'ls'}))
+        rows.tool_result('c1', 'a.txt')
+        rows.response('done')
+        rows.turn_end()
+        self.write_transcript(rows.rows)
+        self.agent = support.MV.universe(self.root).agent(self.agent_dir.name)
+        self.runs = []
+
+    def request(self, seconds=5.0, **fields):
+        import threading
+        import time
+        return api.HistoryRequest(id=fields.pop('id', 'r1'), agent=self.agent, mode='idle', reason='manual',
+                                  tip=None, generation=None, budget=fields.pop('budget', api.Budget(100000)),
+                                  kinds=fields.pop('kinds', frozenset({'prompt', 'text', 'tool_call', 'tool_result'})),
+                                  deadline=time.monotonic() + seconds, cancel=threading.Event(), **fields)
+
+    def faked(self, block=False, started=None):
+        def run_once(harness, messages, **request):
+            self.runs.append(request)
+            if started is not None:
+                started()
+            if block:  # a real call still going: it ends only when its cancel event is set
+                request['cancel'].wait(10)
+                raise api.RunError('cancelled', kind='cancelled')
+            return api.Reply(text='{"start": 0, "end": 2, "summary": "listed and done"}')
+        return patch.object(api.Harness, 'run_once', run_once)
+
+    def installs(self):
+        """What the answers wrote: installs/ (never, as only mv2 knows what it installed) and offers/."""
+        folder = self.agent_dir / 'compaction'
+        return sorted(folder.glob('installs/*.json')) + sorted(folder.glob('offers/*.json'))
+
+    def test_a_turn_without_a_tree_is_built_within_the_request_and_installed(self):
+        """A compaction must never install a turn it couldn't summarize: the tree of a turn that just ended is built
+        in the answer (a run under spend, never later than the deadline), and the install is recorded once."""
+        history = compaction('engine.history')
+        with self.faked():
+            answer = history.answer(self.request())
+        self.assertIsInstance(answer, api.Replacement, getattr(answer, 'reason', ''))
+        self.assertEqual(len(self.runs), 1)
+        self.assertLessEqual(self.runs[0]['timeout'], 5.0)  # no run outlives the request
+        self.assertEqual([entry.kind for entry in answer.entries], ['prompt', 'text'])
+        self.assertEqual([path.parent.name for path in self.installs()], ['offers'])  # an offer, never an install
+
+    def test_at_the_deadline_a_run_still_going_stops_and_nothing_is_installed_or_tried_again(self):
+        """A model run left going past the deadline, or a retry after it, would install late or spend for nothing;
+        either the deadline or mv2's cancel must stop it, with a Decline and no install."""
+        import time
+        history = compaction('engine.history')
+        for how in ('deadline', 'cancel'):
+            with self.subTest(how=how):
+                self.runs.clear()
+                # The deadline case leaves the read several times what it takes; mv2's cancel comes during the run.
+                request = self.request(seconds=6 if how == 'deadline' else 60)
+                started = time.monotonic()
+                with self.faked(block=True, started=request.cancel.set if how == 'cancel' else None):
+                    answer = history.answer(request)
+                self.assertIsInstance(answer, api.Decline)
+                self.assertIn('deadline', answer.reason)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assertEqual(len(self.runs), 1)  # no retry after the stop
+                self.assertTrue(self.runs[0]['cancel'].is_set())
+                self.assertEqual(self.installs(), [])
+        self.assertIsInstance(history.answer(self.request(seconds=-1)), api.Decline)  # expired: nothing runs
+        self.assertEqual(len(self.runs), 1)
+        self.runs.clear()
+        request = self.request(seconds=60)
+        with self.faked(started=request.cancel.set):  # the run answers just as mv2 stops waiting
+            answer = history.answer(request)
+        self.assertIsInstance(answer, api.Decline)
+        self.assertEqual((len(self.runs), self.installs()), (1, []))  # a late result is never installed
+
+    def test_the_room_the_harness_leaves_is_the_answers_budget(self):
+        """An answer larger than the harness can take would be refused after the builds it paid for; GOAT compacts to
+        that room, keeps whole what the settings promise to (last_k_raw's newest turns), and says so when it doesn't
+        fit."""
+        import json
+        from compaction_support import configure
+        history = compaction('engine.history')
+        configure(self.root, {'schema': 2, 'default': {'scheduler': 'last_k_raw', 'k': 0, 'budget': 5000}})
+        with self.faked():
+            answer = history.answer(self.request(budget=api.Budget(2000, setup=500, margin=500)))
+        self.assertIsInstance(answer, api.Replacement, getattr(answer, 'reason', ''))
+        [offer] = self.installs()
+        self.assertEqual(json.loads(offer.read_text())['stats']['scheduler']['budget'], 1000)  # capped to the room
+        configure(self.root, {'schema': 2, 'default': {'scheduler': 'last_k_raw', 'k': 1, 'budget': 0}})
+        self.runs.clear()
+        with self.faked():  # the newest turn stays whole, as last_k_raw promises: it doesn't fit, and nothing is run
+            answer = history.answer(self.request(id='r4', budget=api.Budget(6)))
+        self.assertIsInstance(answer, api.Decline)
+        self.assertIn('more than the 6', answer.reason)
+        self.assertIn('lower k', answer.reason)  # and what fixes it
+        self.assertEqual(len(self.runs), 0)
+        configure(self.root, {'schema': 2, 'default': {'scheduler': 'last_k_raw', 'k': 0, 'budget': 0}})
+        with self.faked():
+            answer = history.answer(self.request(id='r2', budget=api.Budget(3)))
+        self.assertIsInstance(answer, api.Decline)
+        self.assertIn('more than the 3', answer.reason)
+        self.assertIn('leaves no room', history.answer(self.request(id='r3', budget=api.Budget(10, setup=10))).reason)
+
+    def test_entries_the_harness_cannot_take_are_declined_not_installed(self):
+        """mv2 would refuse them anyway; GOAT says which, and records nothing."""
+        history = compaction('engine.history')
+        with self.faked():
+            answer = history.answer(self.request(kinds=frozenset({'prompt'})))
+        self.assertIsInstance(answer, api.Decline)
+        self.assertIn("can't take text", answer.reason)
+        self.assertEqual(self.installs(), [])

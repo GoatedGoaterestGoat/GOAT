@@ -19,6 +19,7 @@ so two processes never build the same turn, and a caller that needs a turn
 another process is building can wait for it.
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import replace
 import json
 import sys
@@ -330,7 +331,10 @@ class Build:
                 self.reporter.error(turn, str(error), kind='failed', retrying=False)
 
         with ThreadPoolExecutor(max_workers=self.settings.concurrency) as pool:
-            futures = [pool.submit(guarded, position, turn) for position, turn in enumerate(pending, 1)]
+            # Each worker runs in a copy of this thread's context: mv2 bounds the model runs of a plugin answering its
+            # history request there (plugin API 1.30), and a worker outside it would escape the deadline.
+            futures = [pool.submit(contextvars.copy_context().run, guarded, position, turn)
+                       for position, turn in enumerate(pending, 1)]
             cancelled = None
             for future in futures:
                 try:

@@ -215,6 +215,7 @@ class NormalizedCompaction:
         self.harness_info, self.session, self.agent = harness, session, agent
         self.store = Store(Path(session.directory))
         self.tip, self.generation = tip, generation
+        self.deadline = None  # a time.monotonic() no run may outlive (a history request's), or None
         self.ends: dict[str, str | None] = {}  # turn ID: how it ended (None while it runs)
         self._runs: set[threading.Event] = set()
         self._lock = threading.Lock()
@@ -238,6 +239,11 @@ class NormalizedCompaction:
         return effort  # the run judges a model that takes none, and says so
 
     def run_once(self, messages, **request):
+        if self.deadline is not None:  # no run starts after the deadline, and none outlives it
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise api.RunError("the request's deadline has passed", kind='cancelled')
+            request['timeout'] = min(request.get('timeout') or left, left)
         harness = self._harness()
         if harness is None:
             raise api.RunError('This agent has no harness to run', kind='unavailable')

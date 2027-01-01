@@ -308,6 +308,10 @@ def register(mv: api.Plugin):
     mv.settings.check(lambda settings, root: check_settings(mv, settings, root))
     mv.settings.migrate(migrate)
     mv.updated(support.updated)  # summaries carried over once to how mv2 groups turns now (regroup.py)
+    if support.answered():  # the history of an agent whose harness installs a replacement (engine/history.py)
+        from .engine import history
+        for family in support.answered():
+            mv.history.replace(family, history.answer)
     mv.cli.command('compaction', command.configure, command.run)
     for name in ACTIONS:
         mv.helper.action(name, lambda arguments, name=name: actions.main([name, *arguments]))

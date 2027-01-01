@@ -203,6 +203,27 @@ class NoSource(ValueError):
     """The agent's harness has no compaction source: nothing of GOAT's to do for it."""
 
 
+def answered() -> list[str]:
+    """The harness families whose source reads mv2's normalized transcript: GOAT answers mv2's request for their
+    agents' history (engine/history.py)."""
+    from .sources.normalized import NormalizedCompaction
+    return sorted(family for family, (module, name) in SOURCES.items()
+                  if isinstance(getattr(module, name, None), type) and issubclass(getattr(module, name), NormalizedCompaction))
+
+
+def open_request(request):
+    """The compaction context (pipeline.Agent) for mv2's history request: its source reads at the request's tip
+    and generation, and no model run outlives its deadline; NoSource for a harness without a normalized source."""
+    agent = request.agent
+    harness = MV.harness_info(agent.universe.path, agent.harness, agent=agent)
+    if harness.family not in answered():
+        raise NoSource(unsupported(agent.name, agent.harness))
+    module, name = _module(harness.family)
+    found = getattr(module, name)(harness, agent.session(), agent, tip=request.tip, generation=request.generation)
+    found.deadline = request.deadline
+    return pipeline.open_agent(agent.universe.path, agent.directory, agent.harness, found)
+
+
 def _agent_source(root, reference):
     """The agent (api.Agent) and its session's compaction source, its builder settings unchecked; NoSource for an
     agent of a harness with no compaction source."""

@@ -499,6 +499,16 @@ class Store:
         write(path, {**payload, 'install_id': install_id, 'created_at': now()})
         return install_id, path
 
+    def save_offer(self, request_id: str, payload: dict) -> Path:
+        """What GOAT answered mv2's history request `request_id` with (engine/history.py), in offers/. Only mv2 knows
+        whether it was installed, so nothing here counts an offer as an install."""
+        self._writable()
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,120}', request_id or ''):
+            raise ValueError('Invalid request ID')
+        path = self.directory / 'offers' / f'{request_id}.json'
+        write(path, {**payload, 'request': request_id, 'created_at': now()})
+        return path
+
     def load_install(self, install_id: str) -> dict:
         if not re.fullmatch(r'[0-9a-f-]{36}', install_id):
             raise ValueError('Invalid install ID')

@@ -456,6 +456,22 @@ class BuildTest(AgentTest):
         self.assertIn('failed: claude exited 1', log)
         self.assertNotIn('failed: failed:', log)
 
+    def test_every_build_worker_runs_in_the_callers_context(self):
+        """mv2 bounds the model runs of a plugin answering its history request through the calling thread's context
+        (plugin API 1.30): a worker thread outside it would run past the request's deadline, unseen."""
+        import contextvars
+        bound = contextvars.ContextVar('bound', default=None)
+        seen = []
+
+        class Seeing(FakeSource):
+            def merge(self, turn, frontier, builder):
+                seen.append(bound.get())
+                return super().merge(turn, frontier, builder)
+        source = Seeing([turn('t1', 3), turn('t2', 3)])
+        bound.set('the request')
+        Build(source, self.store, replace(FAST, concurrency=2), self.reporter).turns(source.turns())
+        self.assertEqual(seen, ['the request'] * 4)
+
     def test_a_tree_is_built_merge_by_merge_and_cached(self):
         """Each merge replaces exactly the span the model chose and the stored tree reloads to the same nodes; otherwise
         a summary silently stands over other leaves."""

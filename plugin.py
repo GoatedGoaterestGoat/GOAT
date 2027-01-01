@@ -235,7 +235,7 @@ def check_settings(mv, settings, root):
     checks accept. A key GOAT doesn't know is ignored, but one these settings add (`mv2 plugins settings --set`, which
     checks before writing) is refused, being a typo at the moment of typing. Returns the notes, one per ignored key,
     which mv2 plugins info and settings show (API 1.15; an older core ignores them)."""
-    loaded = config.parse(settings)
+    loaded = config.parse(settings, root)
     if loaded.schema != 2:
         raise ValueError('plugin-settings/compaction.json is "schema": 2')
     families, notes = _families(mv, root), []
@@ -267,7 +267,7 @@ def migrate(data, source):
     """
     if source != 'legacy':
         raise ValueError(f'no migration from compaction settings version {source}')
-    old = config.parse(data)
+    old = config.parse(data, _universe_root())
     names = sorted({'claude', *old.harnesses, *_universe_harnesses()})
     enabled = {name: old.for_harness(name).enabled for name in names}
     on = any(enabled.values())
@@ -279,6 +279,14 @@ def migrate(data, source):
                                                                   if key != 'enabled'}}
                              for name in names}
     return settings, on
+
+
+def _universe_root():
+    """The universe being converted, or None where there is none."""
+    try:
+        return support.MV.universe().path
+    except Exception:
+        return None
 
 
 def _universe_harnesses():

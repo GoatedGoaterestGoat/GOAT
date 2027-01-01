@@ -221,7 +221,7 @@ def overview(root=None):
         except (OSError, ValueError) as error:
             problem = f'{path}: {error}'
     try:
-        loaded = settings_file.parse(written if path.exists() else {'schema': 2})
+        loaded = settings_file.parse(written if path.exists() else {'schema': 2}, root)
     except ValueError as error:
         loaded, problem = settings_file.Config(), problem or f'{path}: {error}'
     families = _harnesses(root)
@@ -275,7 +275,7 @@ def save_settings(root=None, value=None):
     path = settings_file.path(root)
     if isinstance(value, dict) and 'schema' not in value:
         value = {'schema': 2, **value}
-    loaded = settings_file.parse(value)
+    loaded = settings_file.parse(value, root)
     if loaded.schema != 2:
         raise ValueError(f'{path} holds schema 2 settings')
     for name, family in _harnesses(root).items():

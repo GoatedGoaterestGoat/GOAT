@@ -194,6 +194,49 @@ class SettingsTest(AgentTest):
                         if isinstance(value, dict) and value else {at})
             self.assertLessEqual(keys(shipped), keys(defaults))
 
+    def test_an_opt_in_harness_is_on_only_where_its_own_section_turns_it_on(self):
+        """A source added for another harness would otherwise be on in every universe that uses GOAT today, refusing
+        its launches there; and a harness with no default builder model must say to choose one, not build with none."""
+        support = compaction('support')
+        families = {'terra': 'codex'}
+        rows = [  # (settings for harnesses, harness, on)
+            ({}, 'claude', True),  # Claude stays on with the plugin
+            ({}, 'codex', False),
+            ({'codex': {'enabled': True}}, 'codex', True),
+            ({'codex': {'enabled': False}}, 'codex', False),
+            ({'codex': {'builder': {'model': 'x'}}}, 'codex', False),  # builder settings alone don't turn it on
+            ({}, 'terra', False),  # a Codex harness under another name
+            ({'terra': {'enabled': True}}, 'terra', True),
+        ]
+        with patch.object(config, 'OPT_IN', {'codex'}), patch.object(config, 'FAMILY', lambda root, name: families.get(name, name)):
+            for harnesses, harness, on in rows:
+                with self.subTest(harnesses=harnesses, harness=harness):
+                    write(self.root / config.SETTINGS, {'schema': 2, 'harnesses': harnesses})
+                    self.assertEqual(config.load(self.root).for_harness(harness).enabled, on)
+            # Settings parsed before they are written (a settings edit, the screen, a refusal) know the alias too.
+            parsed = config.parse({'schema': 2}, self.root)
+            self.assertFalse(parsed.for_harness('terra').enabled)
+            self.assertTrue(config.parse({'schema': 2, 'harnesses': {'terra': {'enabled': True}}}, self.root)
+                            .for_harness('terra').enabled)
+        # A harness with no default builder model: off, nothing to say (or every universe using GOAT gets a problem);
+        # on, it asks for one; given one, it's fine.
+        checked = []
+        descriptor = SimpleNamespace(BUILDER_DEFAULTS={'effort': 'low'}, check_builder=lambda *a: checked.append(a))
+        sources = {**support.SOURCES, 'fake': (descriptor, 'X')}
+        rows = [({}, True, None), ({'enabled': True}, False, 'harnesses.fake.builder: model: choose the model'),
+                ({'enabled': True, 'builder': {'model': 'm'}}, True, None)]
+        with patch.object(support, 'SOURCES', sources), patch.object(config, 'OPT_IN', {'fake'}):
+            for section, usable, problem in rows:
+                with self.subTest(section=section):
+                    write(self.root / config.SETTINGS, {'schema': 2, 'harnesses': {'fake': section}})
+                    for loaded in (None, config.parse({'schema': 2, 'harnesses': {'fake': section}}, self.root)):
+                        settings, said = support.state(self.root, 'fake', 'fake', loaded)
+                        self.assertEqual(settings is not None, usable)
+                        if problem:
+                            self.assertIn(problem, said)
+                        else:
+                            self.assertIsNone(said)
+
     def test_each_harness_has_its_own_builder_and_may_replace_the_shared_settings(self):
         """Layered resolution (harness defaults, the file's builder, a harness's own default replacing the shared one,
         opt-outs) is easy to get subtly wrong, and a wrong value just builds differently."""

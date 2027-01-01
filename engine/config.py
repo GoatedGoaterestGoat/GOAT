@@ -57,6 +57,13 @@ BUILDER = ('model', 'fallback_model', 'effort', 'transport_retries', 'background
 # Builder fields stored under another name, read as theirs: {stored name: field}. Claude's settings keep
 # claude_max_retries, which a GOAT before 469dd94 also reads, so a downgrade keeps compaction on.
 RENAMED = {'claude_max_retries': 'transport_retries'}
+
+# The harness families whose compaction source is turned on only by their own harnesses.<name>.enabled: true, never by
+# the plugin being on (support.py fills it from each source's OPT_IN): a source added later then starts refusing no
+# launch in a universe that uses GOAT today. FAMILY(root, name) is a harness's family, set by support.py; without it,
+# or without a universe to ask, the name is taken as the family.
+OPT_IN: set = set()
+FAMILY = None
 SCHEDULE = ('scheduler', 'budget', 'k', 'recency_ratio', 'recency_half_life', 'image_mode')
 RATE_LIMIT, WAIT_SECONDS = ('retries', 'wait_seconds'), ('first', 'multiplier', 'max')
 
@@ -142,6 +149,7 @@ class Config:
     # Dotted paths of the keys GOAT doesn't know, set aside: a file a newer GOAT wrote keeps an older one working, and
     # mv2 doctor and the settings screen name them, so a typo stays visible (the user's rule, 2026-10-30).
     unknown: tuple = ()
+    root: object = None  # the universe the settings were loaded from, None for parsed ones
 
     def for_harness(self, name: str, defaults: dict | None = None) -> Settings:
         """One harness's settings; `defaults` are its builder defaults (CompactionSource.builder_defaults), whose
@@ -159,7 +167,18 @@ class Config:
             unknown = set(self.unknown_options(name, defaults))
             merged['builder'] = {key: value for key, value in merged['builder'].items() if key not in unknown}
         settings = _settings(merged, f'harnesses.{name}' if name in self.harnesses else 'compaction settings')
+        if name and override.get('enabled') is not True and self.family(name) in OPT_IN:
+            settings = replace(settings, enabled=False)  # on only where its own section turns it on
         return replace(settings, builder=replace(settings.builder, fallback_named=named))
+
+    def family(self, name: str) -> str:
+        """Harness `name`'s family, or the name itself where it can't be had."""
+        if FAMILY is None or self.root is None:
+            return name
+        try:
+            return FAMILY(self.root, name) or name
+        except Exception:
+            return name
 
     def unknown_options(self, name: str, defaults: dict) -> list[str]:
         """The builder options harness `name` has written that its source doesn't have (none of its defaults)."""
@@ -404,8 +423,9 @@ def _settings(value, where) -> Settings:
         turn_retries=_integer(builder.get('turn_retries', 3), f'{where}: builder.turn_retries'), rate_limit=rate_limit))
 
 
-def parse(value) -> Config:
-    """Settings as written: schema 2 (plugin-settings/compaction.json) or schema 1 (compaction.json, the default)."""
+def parse(value, root=None) -> Config:
+    """Settings as written: schema 2 (plugin-settings/compaction.json) or schema 1 (compaction.json, the default).
+    `root` is the universe they are for: an opt-in family's harness under another name is known only through it."""
     if isinstance(value, dict) and 'builder' in value:
         raise ValueError('builder settings belong to one harness: move them to harnesses.<name>.builder')
     value, unknown = _set_aside(value) if isinstance(value, dict) else (value, [])
@@ -429,7 +449,7 @@ def parse(value) -> Config:
     _settings(config.shared, 'compaction settings')
     for name in harnesses:
         config.for_harness(name)
-    return config
+    return replace(config, root=root)
 
 
 class Unusable(ValueError):
@@ -460,7 +480,7 @@ def load(root) -> Config:
         raise NotConverted(NOT_CONVERTED)
     file = path(root)
     try:
-        return parse(json.loads(file.read_text()) if file.exists() else {'schema': 2})
+        return parse(json.loads(file.read_text()) if file.exists() else {'schema': 2}, root)
     except ValueError as error:
         raise Unusable(f'{file}: {error}') from error
 

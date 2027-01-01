@@ -20,6 +20,20 @@ MV = None
 SOURCES = {'claude': (claude, 'ClaudeCompaction')}
 
 
+def _family(root, name):
+    """A harness's family, for the settings (config.FAMILY): an opt-in family's harness under another name too."""
+    if MV is None:
+        return None
+    try:
+        return getattr(MV.universe(root).harness(name).info, 'family', None)
+    except api.Error:
+        return None
+
+
+config.OPT_IN.update(family for family, (module, _) in SOURCES.items() if getattr(module, 'OPT_IN', False))
+config.FAMILY = _family
+
+
 def _module(family):
     return SOURCES.get(family, (None, None))
 
@@ -91,6 +105,10 @@ def state(root, harness, family, loaded=None, notes=None):
             return None, (f'{config.path(root)}: harnesses.{harness}.builder: {field}: this harness stores it as {name} '
                           '(an older GOAT reads only that name)')
     where = f'{config.path(root)}: harnesses.{harness}.builder'
+    if not settings.enabled and not defaults.get('model'):  # off, and no default of its own: nothing to check yet
+        return settings, None
+    if not settings.builder.model:  # a source with no default model: the person chooses one
+        return None, f'{where}: model: choose the model that builds trees for this harness (it has no default)'
     try:
         check(settings.builder)  # what the file alone says
     except ValueError as error:
@@ -139,7 +157,7 @@ def refusal(root, harness, family, loaded, notes=None):
     if not problem or settings is None:
         return problem
     try:
-        current = config.parse(on_disk(root)).for_harness(harness, builder_support(family)[0]).builder
+        current = config.parse(on_disk(root), root).for_harness(harness, builder_support(family)[0]).builder
     except ValueError:
         return problem
     return problem if current != settings.builder else None

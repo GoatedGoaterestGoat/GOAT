@@ -149,7 +149,11 @@ Compaction is the `compaction` plugin. `plugins.json` turns it on or off
 for a universe or subverse (`mv2 plugins enable compaction`, or the dashboard's
 Plugins screen), and `plugin-settings/compaction.json` configures it. While it
 is on it applies to every harness that supports it (today Claude), and
-`harnesses.<name>.enabled: false` turns one harness off. The scheduler
+`harnesses.<name>.enabled: false` turns one harness off. A harness whose
+support is added later is off until its own `harnesses.<name>.enabled: true`
+turns it on, so it can't start refusing that harness's launches in a universe
+that already uses GOAT. A harness with no default builder model asks you to set
+`harnesses.<name>.builder.model` before it builds. The scheduler
 `default` is shared by every harness, and `harnesses.<name>` (by its directory
 under `harnesses/`) may replace it. Tree building belongs to one harness, since
 its transcripts and models are its own: `builder` exists only under

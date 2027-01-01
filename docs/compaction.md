@@ -363,8 +363,15 @@ run is skipped. Codex ignores `builder.transport_retries`. Use
 
 If GOAT is on for a Codex harness, launching an agent there requires
 `rewrite` access. If you previously granted GOAT only `act`, run
-`mv2 plugins grant compaction rewrite` in that universe. Codex harnesses
-with GOAT off can still start.
+`mv2 plugins grant compaction rewrite` in that universe or set
+`harnesses.<name>.enabled` to `false` to launch that definition without GOAT.
+
+At the end of a turn, GOAT compacts when usage reaches **65%** of the
+context window Codex reports. Set `harnesses.<name>.trigger_percent` to a
+whole number from 1 to 75 to change that threshold on the next launch.
+The default leaves room for a long turn to finish before Codex tries to
+compact on its own. A single turn can still cross both thresholds. The
+trigger is independent of the token budget for the compacted history.
 
 The launch requires mv2 to support a protected checkpoint for that session.
 A normal shared Codex service cannot guarantee exclusive access. If the

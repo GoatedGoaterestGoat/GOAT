@@ -7,6 +7,15 @@ OPT_IN = True
 BUILDER_DEFAULTS = {}  # The person chooses which model may build trees.
 
 
+def _trigger_percent(value, where):
+    if type(value) is not int or not 1 <= value <= 75:
+        raise ValueError(f'{where} must be a whole number from 1 to 75')
+    return value
+
+
+SECTION_OPTIONS = {'trigger_percent': (_trigger_percent, 65)}
+
+
 def _check_model(harness, model, effort):
     result = harness.check(model, effort=effort)
     if not result.ok:

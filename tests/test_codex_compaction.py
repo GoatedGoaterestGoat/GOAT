@@ -163,18 +163,38 @@ class CodexTest(BaseTest):
                         definitions = {'claude': {'enabled': True}}
                         if active:
                             definitions[active] = {'enabled': True, 'builder': {'model': MODEL}}
+                            if active == 'my-codex':
+                                definitions[active]['trigger_percent'] = 75
                         configure(self.root, {'harnesses': definitions})
                         seen = []
                         candidate = replace(info, harness=name, bridge=bridge)
                         plan = harness.launch_plan(candidate, checks=Protected())
                         self.assertEqual(seen, ['compaction'] if active == name else [])
                         self.assertEqual('compaction' in plan.plugins, active == name)
+                        percent = 75 if name == 'my-codex' else 65
+                        expected = {'trigger_percent': percent} if active == name else None
+                        self.assertEqual(plan.history_policy, expected)
+                        self.assertEqual(plan.record().get('history_policy'), expected)
                         if active == name:
                             self.assertEqual(plan.record()['history'], 'compaction')
                             self.assertIn('history', plan.plugins['compaction']['added'])
                             with self.assertRaises(harness.BrokenPlugins) as refused:
                                 harness.launch_plan(candidate, checks=harness.LaunchChecks())
                             self.assertIn('compaction', refused.exception.broken)
+
+    def test_trigger_percent(self):
+        """A bad threshold could let the native trigger fire before the next idle checkpoint."""
+        for value, valid in [(1, True), (52, True), (75, True), (True, False), (False, False),
+                             (0, False), (76, False), (65.0, False), ('65', False), (None, False)]:
+            with self.subTest(value=value):
+                own = {'enabled': True, 'builder': {'model': MODEL}, 'trigger_percent': value}
+                configure(self.root, {'harnesses': {'codex': own}})
+                if valid:
+                    policy = plugin.history_preflight('codex', self.root, family='codex')
+                    self.assertEqual(policy, api.HistoryPolicy(trigger_percent=value))
+                else:
+                    with self.assertRaisesRegex(api.Error, 'trigger_percent.*1 to 75'):
+                        plugin.history_preflight('codex', self.root, family='codex')
 
     def test_grant_for_an_opted_in_harness(self):
         """An act grant could let an opted-in agent start without protection or block an unrelated harness."""

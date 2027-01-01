@@ -70,6 +70,8 @@ def history_preflight(harness, universe, *, family):
         raise api.Error(problem)
     if not settings.enabled:
         raise api.Error(f'Tree compaction was turned off for {harness}')
+    if 'trigger_percent' in settings.options:
+        return api.HistoryPolicy(trigger_percent=settings.options['trigger_percent'])
 
 
 def _clear_item(info):
